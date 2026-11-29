@@ -46,6 +46,7 @@ data:
     {{- end }}
     {{- $runtimeScalars := dict }}
     {{- $tenantQuotas := dict }}
+    {{- $interfaces := dict }}
     {{- range $key, $value := (.Values.runtime | default dict) }}
       {{- if or (eq $key "tenantQuotas") (eq $key "tenant_quotas") }}
         {{- if kindIs "map" $value }}
@@ -54,6 +55,10 @@ data:
               {{- $_ := set $tenantQuotas $qk $qv }}
             {{- end }}
           {{- end }}
+        {{- end }}
+      {{- else if eq $key "interfaces" }}
+        {{- if kindIs "map" $value }}
+          {{- $interfaces = $value }}
         {{- end }}
       {{- else if not (kindIs "map" $value) }}
         {{- $_ := set $runtimeScalars $key $value }}
@@ -71,5 +76,23 @@ data:
     [runtime.tenant_quotas]
     {{- range $key, $value := $tenantQuotas }}
     {{ $key }} = {{ $value | toJson }}
+    {{- end }}
+    {{- end }}
+    {{- range $iface, $policy := $interfaces }}
+    {{- if kindIs "map" $policy }}
+
+    [runtime.interfaces.{{ $iface | toJson }}]
+    {{- range $pk, $pv := $policy }}
+      {{- if and (ne $pk "pool_tiers") (not (kindIs "slice" $pv)) (not (kindIs "map" $pv)) }}
+    {{ $pk }} = {{ $pv | toJson }}
+      {{- end }}
+    {{- end }}
+    {{- range $tier := ($policy.pool_tiers | default list) }}
+
+    [[runtime.interfaces.{{ $iface | toJson }}.pool_tiers]]
+    {{- range $tk, $tv := $tier }}
+    {{ $tk }} = {{ $tv | toJson }}
+    {{- end }}
+    {{- end }}
     {{- end }}
     {{- end }}

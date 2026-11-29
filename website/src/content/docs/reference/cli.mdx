@@ -32,7 +32,8 @@ When `--console-listen` / `[console]` is enabled:
 | Endpoint | Auth | Purpose |
 |---|---|---|
 | `GET /healthz` | Public | Process liveness (`204`). |
-| `GET /readyz` | Public | Leader & journal readiness (`204` ready, `503` standby/draining). |
+| `GET /readyz` | Public | Leader & journal readiness (`204` ready, `503` standby/draining; includes `X-Anyserve-Role` and `X-Anyserve-Leader` on standby). |
+| `GET /leaderz` | Public | Strict active-leader probe (`204` active leader, `503` standby/fenced). |
 | `GET /api/info` | Public | Auth requirement & optional token portal URL. |
 | `GET /metrics` | Operator only | Prometheus text exposition format. |
 | `GET/PUT /api/settings`, `POST /api/settings/reset` | Operator only | Read, update, or reset live runtime settings. |

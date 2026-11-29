@@ -7,7 +7,7 @@
 {{- fail "replicaCount must be 1 unless journal.backend=postgres and journal.enabled=true" }}
 {{- end }}
 apiVersion: apps/v1
-kind: StatefulSet
+kind: {{ if $postgres }}Deployment{{ else }}StatefulSet{{ end }}
 metadata:
   name: {{ include "anyserve.fullname" . }}
   labels:
@@ -15,8 +15,18 @@ metadata:
     app.kubernetes.io/component: control-plane
 spec:
   replicas: {{ .Values.replicaCount }}
-  podManagementPolicy: {{ if $postgres }}Parallel{{ else }}OrderedReady{{ end }}
-  serviceName: {{ include "anyserve.fullname" . }}
+  {{- if $postgres }}
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      # Standbys intentionally return 503 on /readyz until they acquire scheduler_lease,
+      # so maxUnavailable must allow replacing the active leader once new standbys are warm.
+      maxUnavailable: 100%
+  {{- else }}
+  podManagementPolicy: OrderedReady
+  serviceName: {{ include "anyserve.fullname" . }}-headless
+  {{- end }}
   selector:
     matchLabels:
       {{- include "anyserve.selectorLabels" . | nindent 6 }}
@@ -51,6 +61,12 @@ spec:
               containerPort: {{ .Values.service.httpPort }}
           {{- if $postgres }}
           env:
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+            - name: ANYSERVE_ADVERTISE_ENDPOINT
+              value: "http://$(POD_IP):{{ .Values.service.httpPort }}"
             - name: ANYSERVE_DATABASE_URL
               valueFrom:
                 secretKeyRef:
@@ -62,14 +78,28 @@ spec:
             - secretRef:
                 name: {{ include "anyserve.secretName" . }}
           {{- end }}
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: {{ .Values.probes.startup.periodSeconds }}
+            timeoutSeconds: {{ .Values.probes.startup.timeoutSeconds }}
+            failureThreshold: {{ .Values.probes.startup.failureThreshold }}
           livenessProbe:
             httpGet:
               path: /healthz
               port: http
+            periodSeconds: {{ .Values.probes.liveness.periodSeconds }}
+            timeoutSeconds: {{ .Values.probes.liveness.timeoutSeconds }}
+            failureThreshold: {{ .Values.probes.liveness.failureThreshold }}
           readinessProbe:
             httpGet:
               path: /readyz
               port: http
+            periodSeconds: {{ .Values.probes.readiness.periodSeconds }}
+            timeoutSeconds: {{ .Values.probes.readiness.timeoutSeconds }}
+            failureThreshold: {{ .Values.probes.readiness.failureThreshold }}
+            successThreshold: {{ .Values.probes.readiness.successThreshold }}
           volumeMounts:
             - name: config
               mountPath: /etc/anyserve
@@ -94,9 +124,29 @@ spec:
       tolerations:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-      {{- with .Values.affinity }}
+      {{- if .Values.affinity }}
       affinity:
-        {{- toYaml . | nindent 8 }}
+        {{- toYaml .Values.affinity | nindent 8 }}
+      {{- else if and $postgres (gt (int .Values.replicaCount) 1) (eq .Values.ha.podAntiAffinity "soft") }}
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                labelSelector:
+                  matchLabels:
+                    {{- include "anyserve.selectorLabels" . | nindent 20 }}
+                    app.kubernetes.io/component: control-plane
+                topologyKey: kubernetes.io/hostname
+      {{- else if and $postgres (gt (int .Values.replicaCount) 1) (eq .Values.ha.podAntiAffinity "hard") }}
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchLabels:
+                  {{- include "anyserve.selectorLabels" . | nindent 18 }}
+                  app.kubernetes.io/component: control-plane
+              topologyKey: kubernetes.io/hostname
       {{- end }}
   {{- if $sqlite }}
   volumeClaimTemplates:

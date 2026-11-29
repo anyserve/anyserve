@@ -1,0 +1,36 @@
+{
+	admin off
+	auto_https off
+}
+
+# HTTP / WebSocket / Web Console proxy routed strictly to the active leader (/readyz -> 204).
+:8080 {
+	reverse_proxy cp1:3001 cp2:3001 {
+		lb_policy first
+		health_uri /readyz
+		health_interval 1s
+		health_timeout 1s
+		health_status 204
+		fail_duration 2s
+		lb_try_duration 6s
+		lb_try_interval 250ms
+	}
+}
+
+# Native HTTP/2 (h2c) gRPC proxy routed to the active leader via HTTP /readyz health checks.
+:50052 {
+	reverse_proxy h2c://cp1:50052 h2c://cp2:50052 {
+		lb_policy first
+		health_uri /readyz
+		health_port 3001
+		health_interval 1s
+		health_timeout 1s
+		health_status 204
+		fail_duration 2s
+		lb_try_duration 6s
+		lb_try_interval 250ms
+		transport http {
+			versions h2c
+		}
+	}
+}

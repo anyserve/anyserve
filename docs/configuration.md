@@ -316,10 +316,12 @@ For leader-standby high availability, select `backend="postgres"`, omit `path`, 
 `lease_duration_ms=5000` (500–300,000 ms), `poll_interval_ms=100` (10 ms up to half
 the lease), and `max_connections=8` (at least 2, plus dedicated write and lease
 connections). `full_sync=false` and the embedded SQLite `max_bytes` cap are rejected
-for PG. PostgreSQL uses schema v4 (`scheduler_lease`, `jobs`, `objects`, `workers`),
-migrating v3 schemas in place while rejecting legacy v1/v2 schemas at startup. `--journal PATH` explicitly selects SQLite and
-`--ephemeral` disables persistence. See
-[PG deployment](deployment.md#postgresql-high-availability) for failover and routing.
+for PG. PostgreSQL uses schema v5 (`scheduler_lease` with `advertise_endpoint`,
+`jobs`, `objects`, `workers`, `cluster_settings`), migrating v3 and v4 schemas
+in place while rejecting legacy v1/v2 schemas at startup. `--journal PATH`
+explicitly selects SQLite and `--ephemeral` disables persistence. See
+[PG deployment](deployment.md#postgresql-high-availability) and
+[HA architecture](ha-architecture.md) for failover, fencing, and routing.
 
 For evicted durable jobs, Console previews read at most 4 KiB per inline output
 directly from the journal, preserving the original size without reserving

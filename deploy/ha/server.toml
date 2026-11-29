@@ -1,0 +1,21 @@
+[server]
+grpc_host = "0.0.0.0"
+grpc_port = 50052
+
+[console]
+listen = "0.0.0.0:3001"
+
+[journal]
+enabled = true
+backend = "postgres"
+url_env = "ANYSERVE_DATABASE_URL"
+schema = "anyserve"
+lease_duration_ms = 5000
+poll_interval_ms = 100
+max_connections = 8
+
+[runtime]
+max_attempts = 3
+heartbeat_interval_ms = 5000
+heartbeat_timeout_ms = 15000
+reconnect_grace_ms = 10000

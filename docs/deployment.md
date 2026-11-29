@@ -45,31 +45,45 @@ max_connections = 8
 
 Provide the PostgreSQL URL through `ANYSERVE_DATABASE_URL`, preferably from a
 secret manager. All control-plane instances point to the same writable primary
-database and schema. PostgreSQL's own HA replication, synchronous commit policy,
-backups and connection pooling remain database responsibilities. Schema v4 (`scheduler_lease`, `jobs`, `objects`, `workers`) migrates existing v3
-schemas in place automatically; legacy v1/v2 releases must drain and recreate the
-schema before upgrading.
+database and schema (connections automatically verify `pg_is_in_recovery() = false`
+so pools do not pin to demoted read-only replicas during Patroni/CNPG/RDS failover).
+PostgreSQL's own HA replication, synchronous commit policy, backups and connection
+pooling remain database responsibilities. Schema v5 (`scheduler_lease`, `jobs`,
+`objects`, `workers`, `cluster_settings`) migrates existing v3 and v4 schemas in
+place automatically; legacy v1/v2 releases must drain and recreate the schema
+before upgrading. See [HA Architecture Guide](ha-architecture.md) for the full
+fencing analysis and comparison with Redis/Raft/sharded topologies.
 
 Exactly one instance holds the single-row `scheduler_lease` (`generation`
-fencing token + database `clock_timestamp()` expiry) and runs the scheduler.
-Every journal write batch validates `holder_id`, `generation`, and `expires_at`
-under `FOR SHARE` in a single implicit-transaction SQL round-trip, with bounded
-session/statement/lock timeouts so a hung leader never blocks standby takeover.
-Standby instances stay live (`/healthz` returns `204`, `/readyz` returns `503`,
+fencing token + database `clock_timestamp()` expiry + optional `advertise_endpoint`)
+and runs the scheduler. Every journal write batch validates `holder_id`, `generation`,
+and `expires_at` under `FOR KEY SHARE` in a single implicit-transaction SQL round-trip
+(avoiding lock starvation against `FOR NO KEY UPDATE` lease renewals while strictly
+blocking `FOR UPDATE` leadership takeovers). A local monotonic lease deadline with a
+clock-skew safety margin also fences in-memory dispatch, ephemeral jobs, and open
+`Watch`/`Invoke` streams synchronously if a leader pauses past lease expiry.
+Standby instances stay live (`/healthz` returns `204`, `/readyz` and `/leaderz`
+return `503` with `X-Anyserve-Role: standby` and `X-Anyserve-Leader` when advertised,
 gRPC returns `UNAVAILABLE`) and poll `scheduler_lease` every `poll_interval_ms`.
 
-- **Graceful shutdown (`SIGTERM`/`SIGINT`)** flushes queued commits and expires
-  `scheduler_lease` immediately so a standby takes over within roughly one poll
-  interval.
+- **Graceful shutdown (`SIGTERM`/`SIGINT`)** drains workers while listeners are
+  still open, flushes queued commits, and expires `scheduler_lease` immediately
+  so a standby takes over within roughly one poll interval (~100–300ms).
 - **Crash or network partition** recovers once `lease_duration_ms` elapses on
-  the database clock. If a stalled leader wakes after losing its lease, its next
-  write or renewal is fenced and the process exits so the supervisor restarts it
-  cleanly as a standby.
-- **Routing:** In Kubernetes, a standard Service routes exclusively to the
-  `/readyz`-passing leader. Without a readiness-aware load balancer, pass a
-  comma-separated endpoint list (`ANYSERVE_ENDPOINT="http://cp1:50052,http://cp2:50052"`);
-  Rust and Python clients/workers probe sequentially on `UNAVAILABLE` and stick
-  to the active leader.
+  the database clock. If a stalled leader wakes after losing its lease, its local
+  monotonic deadline or next write/renewal fences immediately and the process
+  exits cleanly (bounded teardown) so the supervisor restarts it as a standby.
+- **Shared settings across failovers:** Live `/api/settings` edits persist in
+  PostgreSQL `cluster_settings` and are restored automatically by newly promoted
+  leaders.
+- **Routing & client retry:** In Kubernetes, a standard Service routes exclusively
+  to the `/readyz`-passing leader, while the Helm chart deploys PostgreSQL replicas
+  as a stateless `Deployment` (avoiding `StatefulSet` `RollingUpdate` deadlocks)
+  with a headless Service (`<release>-headless`) and `ANYSERVE_ADVERTISE_ENDPOINT`.
+  Set `ANYSERVE_FAILOVER_TIMEOUT_MS=8000` on clients (single LB or comma-separated
+  `ANYSERVE_ENDPOINT="http://cp1:50052,http://cp2:50052"`) to absorb crash failover
+  windows automatically. For local Docker Compose HA testing, see
+  [deploy/ha/README.md](../deploy/ha/README.md).
 - **Retries across failover:** An attempt already started when a leader crashes
   counts toward `attempt_count`; keep `max_attempts >= 2` (default `3`) and
   idempotent handlers so recovered durable jobs execute on the new leader.

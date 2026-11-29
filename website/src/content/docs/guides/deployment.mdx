@@ -82,4 +82,4 @@ helm install anyserve-pg deploy/helm/anyserve \
   --set auth.existingSecret=anyserve-tokens
 ```
 
-With PostgreSQL, one replica holds the fenced `scheduler_lease`; standbys return `503` on `/readyz` and take over automatically on graceful shutdown or lease expiry. Clients without a readiness-aware LB can pass comma-separated URLs in `ANYSERVE_ENDPOINT`.
+With PostgreSQL (schema v5), one replica holds the fenced `scheduler_lease` (`FOR KEY SHARE` writes + local monotonic deadline + `cluster_settings` persistence across failovers); standbys return `503` on `/readyz` and `/leaderz` (with `X-Anyserve-Role: standby` and `X-Anyserve-Leader`) and take over automatically on graceful shutdown (~100–300ms) or lease expiry (~5s). Set `ANYSERVE_FAILOVER_TIMEOUT_MS=8000` on clients to absorb crash failovers behind a single LoadBalancer or comma-separated `ANYSERVE_ENDPOINT`. For local Docker Compose HA drills, use [`deploy/ha`](https://github.com/anyserve/anyserve/tree/main/deploy/ha).

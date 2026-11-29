@@ -330,6 +330,7 @@ jobs:
       - run: helm template anyserve deploy/helm/anyserve --set worker.enabled=true --set worker.image=example/worker --set 'auth.clientTokens[0]=c' --set 'auth.workerTokens[0]=w' > /dev/null
       - run: helm template anyserve deploy/helm/anyserve --set journal.enabled=false --set auth.existingSecret=tokens > /dev/null
       - run: helm template anyserve deploy/helm/anyserve --set runtime.tenantQuotas.max_sessions_per_namespace=32 --set journal.maxBytes=536870912 > /dev/null
+      - run: helm template anyserve deploy/helm/anyserve --set journal.backend=postgres --set journal.postgres.existingSecret=pg-secret --set replicaCount=2 --set ha.pdb.enabled=true > /dev/null
 
   docs:
     runs-on: ubuntu-latest

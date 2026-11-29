@@ -1,0 +1,14 @@
+{{- if and .Values.ha.pdb.enabled (gt (int .Values.replicaCount) 1) }}
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "anyserve.fullname" . }}
+  labels:
+    {{- include "anyserve.labels" . | nindent 4 }}
+spec:
+  maxUnavailable: {{ .Values.ha.pdb.maxUnavailable }}
+  selector:
+    matchLabels:
+      {{- include "anyserve.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: control-plane
+{{- end }}

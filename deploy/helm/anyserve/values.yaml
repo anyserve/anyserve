@@ -20,7 +20,35 @@ console:
   authPortalUrl: ""
 
 # PostgreSQL supports 1 active leader plus standby replicas (/readyz gates routing). SQLite requires 1.
+# When journal.backend=postgres, the chart renders a stateless Deployment (avoiding StatefulSet
+# RollingUpdate deadlocks with NotReady standbys) plus a headless Service for per-pod DNS discovery.
 replicaCount: 1
+
+# Probe timings tuned to match PostgreSQL leaseDurationMs (5s default) and prevent recovery kills.
+probes:
+  startup:
+    failureThreshold: 30
+    periodSeconds: 2
+    timeoutSeconds: 2
+  readiness:
+    periodSeconds: 2
+    timeoutSeconds: 2
+    failureThreshold: 2
+    successThreshold: 1
+  liveness:
+    periodSeconds: 5
+    timeoutSeconds: 2
+    failureThreshold: 3
+
+# High-availability scheduling options (active when journal.backend=postgres and replicaCount > 1).
+ha:
+  # Spread replicas across distinct Kubernetes nodes by default when replicaCount > 1.
+  podAntiAffinity: soft
+  # Optional explicit PodDisruptionBudget (disabled by default for active-standby because
+  # NotReady standbys do not count toward PDB minAvailable).
+  pdb:
+    enabled: false
+    maxUnavailable: 1
 
 # SQLite uses a PersistentVolumeClaim; PostgreSQL uses an external database.
 # Disabling the journal keeps execution in memory: durable Submit is rejected
