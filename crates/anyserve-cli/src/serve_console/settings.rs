@@ -169,10 +169,10 @@ pub(crate) fn render_server_toml_snippet(s: &LiveRuntimeSettings) -> String {
     use std::fmt::Write;
 
     let mut out = String::from("[runtime]\n");
-    let _ = writeln!(out, "default_max_attempts = {}", s.default_max_attempts);
+    let _ = writeln!(out, "max_attempts = {}", s.default_max_attempts);
     let _ = writeln!(out, "max_queue = {}", s.default_max_queue);
     if let Some(cap) = s.default_max_in_flight_per_key {
-        let _ = writeln!(out, "max_in_flight_per_key = {cap}");
+        let _ = writeln!(out, "default_max_in_flight_per_key = {cap}");
     }
     let _ = writeln!(out, "max_pending_jobs = {}", s.max_pending_jobs);
     let _ = writeln!(out, "max_terminal_jobs = {}", s.max_terminal_jobs);
@@ -332,5 +332,56 @@ fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     #[cfg(not(unix))]
     {
         std::fs::write(path, bytes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use anyserve_core::runtime::api::{InterfacePolicy, PoolTier, RuntimeConfig};
+    use std::time::Duration;
+
+    #[test]
+    fn rendered_server_toml_snippet_round_trips_through_serve_config() {
+        let mut live = LiveRuntimeSettings::from_config(&RuntimeConfig::default());
+        live.default_max_attempts = 5;
+        live.default_max_queue = 2_000;
+        live.default_max_in_flight_per_key = Some(4);
+        live.default_initial_backoff = Duration::from_millis(250);
+        live.default_max_backoff = Duration::from_secs(12);
+        live.reconnect_grace = Some(Duration::from_secs(9));
+        live.interfaces.insert(
+            "vision.detect.v1".into(),
+            InterfacePolicy {
+                max_queue: Some(500),
+                queue_timeout: Some(Duration::from_secs(30)),
+                max_in_flight_per_key: Some(2),
+                pool_tiers: vec![PoolTier {
+                    pool: "edge".into(),
+                    spillover_after: Duration::from_secs(3),
+                    reconnect_grace: Some(Duration::from_secs(5)),
+                }],
+            },
+        );
+        let snippet = render_server_toml_snippet(&live);
+        let path = crate::test_support::temporary_path("rendered-settings").with_extension("toml");
+        std::fs::write(&path, &snippet).unwrap();
+        let parsed =
+            crate::serve_config::ResolvedServeConfig::load(crate::serve_config::ServeOverrides {
+                config: Some(path.clone()),
+                ..Default::default()
+            })
+            .expect("render_server_toml_snippet must produce valid server.toml");
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(parsed.runtime.default_max_attempts, 5);
+        assert_eq!(parsed.runtime.default_max_queue, 2_000);
+        assert_eq!(parsed.runtime.default_max_in_flight_per_key, Some(4));
+        assert_eq!(
+            parsed.runtime.default_initial_backoff,
+            Duration::from_millis(250)
+        );
+        assert_eq!(parsed.runtime.default_max_backoff, Duration::from_secs(12));
+        assert_eq!(parsed.runtime.reconnect_grace, Some(Duration::from_secs(9)));
+        assert!(parsed.runtime.interfaces.contains_key("vision.detect.v1"));
     }
 }

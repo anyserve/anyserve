@@ -376,7 +376,35 @@ pub(crate) async fn run(args: ServeArgs, json_logs: bool) -> Result<()> {
                 .join("runtime-settings.json")
         });
 
-    let runtime = Runtime::start(config.runtime.clone())
+    let mut runtime_config = config.runtime.clone();
+    if let Some(pg) = runtime_config
+        .journal
+        .as_mut()
+        .and_then(|j| j.postgres.as_mut())
+        && pg.advertise_endpoint.is_none()
+    {
+        pg.advertise_endpoint = std::env::var("ANYSERVE_ADVERTISE_ENDPOINT")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                config
+                    .console
+                    .as_ref()
+                    .and_then(|c| c.public_endpoint.clone())
+            })
+            .or_else(|| {
+                config.console.as_ref().and_then(|c| {
+                    let listen = c.listen.trim();
+                    (!listen.starts_with("0.0.0.0:")
+                        && !listen.starts_with("[::]:")
+                        && !listen.ends_with(":0"))
+                    .then(|| format!("http://{listen}"))
+                })
+            });
+    }
+
+    let runtime = Runtime::start(runtime_config)
         .await
         .context("start execution runtime")?;
     if let Some(ref path) = settings_path {
@@ -552,16 +580,21 @@ pub(crate) async fn run(args: ServeArgs, json_logs: bool) -> Result<()> {
             _ => anyhow::anyhow!("a configured server stopped unexpectedly"),
         }),
     };
-    let _ = shutdown_tx.send(true);
     if lease_lost {
         // Sever active HTTP/2 connections immediately when fenced so clients and
         // workers reconnect to the new leader without waiting for drain grace.
+        let _ = shutdown_tx.send(true);
         servers.abort_all();
         runtime.shutdown().await;
     } else {
-        // Stop accepting new connections and let in-flight RPCs (including durable
-        // completions) drain before closing the runtime journal.
-        let drained = tokio::time::timeout(Duration::from_secs(5), async {
+        // 1. Begin runtime drain FIRST while listeners are still open so /readyz
+        //    and gRPC health flip to NOT_SERVING immediately and connected workers
+        //    actually receive Drain frames over live streams.
+        runtime.begin_drain();
+        let _ = shutdown_tx.send(true);
+        // 2. Give active streams a short bounded grace window to deliver Drain
+        //    frames and finish fast in-flight RPCs before relinquishing the lease.
+        let drained = tokio::time::timeout(Duration::from_secs(2), async {
             while let Some(joined) = servers.join_next().await {
                 if let Ok(Err(error)) = joined {
                     warn!(%error, "server stopped during shutdown");
@@ -572,6 +605,7 @@ pub(crate) async fn run(args: ServeArgs, json_logs: bool) -> Result<()> {
         if drained.is_err() {
             servers.abort_all();
         }
+        // 3. Flush pending journal commits and relinquish scheduler_lease cleanly.
         runtime.shutdown().await;
     }
     if let Some(error) = failure {
@@ -762,12 +796,14 @@ async fn run_grpc_server(
         .max_encoding_message_size(anyserve_proto::MAX_MESSAGE_SIZE);
     let worker_service = WorkerGrpcService::server(runtime.clone());
     let (mut health_reporter, health_service) = tonic_health::server::health_reporter();
-    set_grpc_health(&mut health_reporter, runtime.is_leader_active()).await;
-
+    // Subscribe BEFORE reading initial readiness so no transition can be missed.
     let mut leader_rx = runtime.subscribe_leadership();
+    set_grpc_health(&mut health_reporter, runtime.health().ready).await;
+
+    let health_runtime = runtime.clone();
     let health_watch = tokio::spawn(async move {
         while leader_rx.changed().await.is_ok() {
-            let serving = *leader_rx.borrow();
+            let serving = *leader_rx.borrow() && health_runtime.health().ready;
             set_grpc_health(&mut health_reporter, serving).await;
         }
     });

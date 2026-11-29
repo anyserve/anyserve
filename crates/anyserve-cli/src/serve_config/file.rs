@@ -727,6 +727,8 @@ pub(super) struct RuntimeConfigFile {
     heartbeat_timeout_ms: Option<u64>,
     reconnect_grace_ms: Option<u64>,
     max_attempts: Option<u32>,
+    default_initial_backoff_ms: Option<u64>,
+    default_max_backoff_ms: Option<u64>,
     max_queue: Option<usize>,
     default_max_in_flight_per_key: Option<usize>,
     max_pending_bytes: Option<u64>,
@@ -788,6 +790,12 @@ impl RuntimeConfigFile {
         }
         if let Some(value) = self.max_attempts {
             config.default_max_attempts = value;
+        }
+        if let Some(value) = self.default_initial_backoff_ms {
+            config.default_initial_backoff = Duration::from_millis(value);
+        }
+        if let Some(value) = self.default_max_backoff_ms {
+            config.default_max_backoff = Duration::from_millis(value);
         }
         if let Some(value) = self.max_queue {
             config.default_max_queue = value;

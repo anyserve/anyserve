@@ -7,6 +7,7 @@
 //! The generated protocol types are public so custom engines need no core crate.
 
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use futures::StreamExt;
@@ -34,7 +35,17 @@ pub use events::{ExecutionEvents, RpcStream};
 
 const SEND_QUEUE: usize = 8;
 const CONTROL_MESSAGE_BYTES: usize = 256 * 1024;
+const FAILOVER_TIMEOUT_ENV: &str = "ANYSERVE_FAILOVER_TIMEOUT_MS";
+const MAX_FAILOVER_TIMEOUT_MS: u64 = 60_000;
 type Transport = InterceptedService<Channel, BearerAuth>;
+
+fn default_failover_timeout() -> Duration {
+    std::env::var(FAILOVER_TIMEOUT_ENV)
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        .map(|ms| Duration::from_millis(ms.min(MAX_FAILOVER_TIMEOUT_MS)))
+        .unwrap_or(Duration::ZERO)
+}
 
 #[derive(Clone)]
 enum SlotClient {
@@ -48,6 +59,7 @@ pub struct ExecutionClient {
     auth: BearerAuth,
     http: reqwest::Client,
     slot: Arc<Mutex<(usize, SlotClient)>>,
+    failover_timeout: Duration,
     #[cfg(feature = "direct")]
     direct: Option<Arc<crate::direct::LazyDirectEndpoint>>,
 }
@@ -104,6 +116,7 @@ impl ExecutionClient {
                         auth,
                         http,
                         slot: Arc::new(Mutex::new((idx, client))),
+                        failover_timeout: default_failover_timeout(),
                         #[cfg(feature = "direct")]
                         direct: None,
                     });
@@ -112,6 +125,13 @@ impl ExecutionClient {
             }
         }
         Err(last_err.expect("endpoints is non-empty"))
+    }
+
+    /// Configures a bounded retry window for `Unavailable` / failover gaps
+    /// (works for both single-endpoint LoadBalancers and multi-endpoint lists).
+    pub fn with_failover_timeout(mut self, timeout: Duration) -> Self {
+        self.failover_timeout = timeout.min(Duration::from_millis(MAX_FAILOVER_TIMEOUT_MS));
+        self
     }
 
     async fn call_with<R: Clone, T, F, Fut>(&self, req: R, mut op: F) -> Result<T, Status>
@@ -136,37 +156,63 @@ impl ExecutionClient {
         F: FnMut(SlotClient, R) -> Fut,
         Fut: std::future::Future<Output = Result<T, (Status, bool)>>,
     {
-        let (start_idx, primary) = self.slot.lock().expect("client slot poisoned").clone();
-        if self.endpoints.len() == 1 {
-            return op(primary, req).await.map_err(|(status, _)| status);
-        }
-        let mut last_status = match op(primary, req.clone()).await {
-            Ok(val) => return Ok(val),
-            Err((status, true)) => status,
-            Err((status, false)) => return Err(status),
-        };
-        let n = self.endpoints.len();
-        for offset in 1..n {
-            let idx = (start_idx + offset) % n;
-            let Ok(candidate) = connect_slot(&self.endpoints[idx], &self.auth, &self.http).await
-            else {
-                continue;
+        let deadline =
+            (!self.failover_timeout.is_zero()).then(|| Instant::now() + self.failover_timeout);
+        let mut backoff = Duration::from_millis(100);
+        let mut round = 0u32;
+
+        loop {
+            let (start_idx, primary) = self.slot.lock().expect("client slot poisoned").clone();
+            let mut last_status = match op(primary, req.clone()).await {
+                Ok(val) => return Ok(val),
+                Err((status, true)) => status,
+                Err((status, false)) => return Err(status),
             };
-            match op(candidate.clone(), req.clone()).await {
-                Ok(val) => {
-                    *self.slot.lock().expect("client slot poisoned") = (idx, candidate);
-                    return Ok(val);
-                }
-                Err((status, true)) => {
-                    last_status = status;
-                }
-                Err((status, false)) => {
-                    *self.slot.lock().expect("client slot poisoned") = (idx, candidate);
-                    return Err(status);
+
+            let n = self.endpoints.len();
+            let sweep_start = if round == 0 { 1 } else { 0 };
+            for offset in sweep_start..n {
+                let idx = (start_idx + offset) % n;
+                let Ok(candidate) =
+                    connect_slot(&self.endpoints[idx], &self.auth, &self.http).await
+                else {
+                    continue;
+                };
+                match op(candidate.clone(), req.clone()).await {
+                    Ok(val) => {
+                        *self.slot.lock().expect("client slot poisoned") = (idx, candidate);
+                        return Ok(val);
+                    }
+                    Err((status, true)) => {
+                        last_status = status;
+                    }
+                    Err((status, false)) => {
+                        *self.slot.lock().expect("client slot poisoned") = (idx, candidate);
+                        return Err(status);
+                    }
                 }
             }
+
+            let Some(until) = deadline else {
+                return Err(last_status);
+            };
+            let now = Instant::now();
+            if now >= until {
+                return Err(last_status);
+            }
+            // Equal jitter within [backoff/2, backoff] without adding an RNG crate dependency.
+            let half_ms = (backoff.as_millis() as u64 / 2).max(1);
+            let jitter_seed =
+                now.elapsed().subsec_nanos() as u64 ^ u64::from(round.wrapping_mul(2_654_435_761));
+            let sleep_ms = half_ms + (jitter_seed % half_ms);
+            let sleep_for =
+                Duration::from_millis(sleep_ms).min(until.saturating_duration_since(now));
+            if !sleep_for.is_zero() {
+                tokio::time::sleep(sleep_for).await;
+            }
+            backoff = (backoff * 2).min(Duration::from_secs(1));
+            round = round.saturating_add(1);
         }
-        Err(last_status)
     }
 
     /// Acknowledgement means durable input was committed. Reuse the job ID to
@@ -698,14 +744,15 @@ impl WorkerSession {
         namespace: Option<&str>,
         hello: v2::Hello,
     ) -> Result<Self> {
-        let endpoints = parse_endpoints(endpoint)?;
+        let endpoints = Arc::new(parse_endpoints(endpoint)?);
         let auth = BearerAuth::with_namespace(token, namespace)?;
         let mut last_err = None;
-        for ep in &endpoints {
+        for (idx, ep) in endpoints.iter().enumerate() {
             if is_ws_endpoint(ep) {
                 match ws_transport::open_worker_session(ep, &auth, &hello, SEND_QUEUE).await {
                     Ok((control, messages)) => {
-                        let data = AttemptClient::from_ws_endpoint(ep, auth);
+                        let data =
+                            AttemptClient::from_ws_endpoints(Arc::clone(&endpoints), idx, ep, auth);
                         return Ok(Self {
                             control,
                             messages: RpcStream::Ws(messages),
@@ -737,9 +784,20 @@ impl WorkerSession {
                 .await?;
             match control_client.session(ReceiverStream::new(requests)).await {
                 Ok(response) => {
-                    let data_channel = connect_channel(ep).await?;
-                    let data =
-                        AttemptClient::from_channel_with_namespace(data_channel, token, namespace)?;
+                    let data_channel = match connect_channel(ep).await {
+                        Ok(ch) => ch,
+                        Err(err) if endpoints.len() > 1 => {
+                            last_err = Some(err);
+                            continue;
+                        }
+                        Err(err) => return Err(err),
+                    };
+                    let data = AttemptClient::from_channel_endpoints(
+                        Arc::clone(&endpoints),
+                        idx,
+                        data_channel,
+                        auth,
+                    );
                     return Ok(Self {
                         control,
                         messages: RpcStream::Grpc(response.into_inner()),
@@ -851,9 +909,59 @@ enum AttemptTransport {
     HttpWs { ws_base: String, auth: BearerAuth },
 }
 
+async fn connect_attempt_transport(endpoint: &str, auth: &BearerAuth) -> Result<AttemptTransport> {
+    if is_ws_endpoint(endpoint) {
+        ws_transport::probe_tcp(endpoint).await?;
+        Ok(AttemptTransport::HttpWs {
+            ws_base: endpoint.trim_end_matches('/').to_owned(),
+            auth: auth.clone(),
+        })
+    } else {
+        let ch = connect_channel(endpoint).await?;
+        let inner = WorkerClient::with_interceptor(ch, auth.clone())
+            .max_decoding_message_size(anyserve_proto::MAX_MESSAGE_SIZE)
+            .max_encoding_message_size(anyserve_proto::MAX_MESSAGE_SIZE);
+        Ok(AttemptTransport::Grpc(inner))
+    }
+}
+
+async fn open_attempt_on(
+    transport: &mut AttemptTransport,
+    open: v2::AttemptOpen,
+) -> Result<AttemptLink, Status> {
+    match transport {
+        AttemptTransport::Grpc(inner) => {
+            let (send, requests) = mpsc::channel(SEND_QUEUE);
+            send.send(v2::AttemptUp {
+                msg: Some(v2::attempt_up::Msg::Open(open)),
+            })
+            .await
+            .map_err(|_| Status::unavailable("attempt data link closed"))?;
+            let events = inner
+                .attempt(ReceiverStream::new(requests))
+                .await?
+                .into_inner();
+            Ok(AttemptLink {
+                send,
+                events: RpcStream::Grpc(events),
+            })
+        }
+        AttemptTransport::HttpWs { ws_base, auth } => {
+            let (send, events) =
+                ws_transport::open_worker_attempt(ws_base, auth, open, SEND_QUEUE).await?;
+            Ok(AttemptLink {
+                send,
+                events: RpcStream::Ws(events),
+            })
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct AttemptClient {
-    inner: AttemptTransport,
+    endpoints: Arc<Vec<String>>,
+    auth: BearerAuth,
+    slot: Arc<Mutex<(usize, AttemptTransport)>>,
 }
 
 impl AttemptClient {
@@ -866,45 +974,54 @@ impl AttemptClient {
         token: Option<&str>,
         namespace: Option<&str>,
     ) -> Result<Self> {
-        let endpoints = parse_endpoints(endpoint)?;
+        let endpoints = Arc::new(parse_endpoints(endpoint)?);
         let auth = BearerAuth::with_namespace(token, namespace)?;
         let mut last_err = None;
-        for ep in &endpoints {
-            if is_ws_endpoint(ep) {
-                match ws_transport::probe_tcp(ep).await {
-                    Ok(()) => return Ok(Self::from_ws_endpoint(ep, auth)),
-                    Err(err) => last_err = Some(err),
+        for (idx, ep) in endpoints.iter().enumerate() {
+            match connect_attempt_transport(ep, &auth).await {
+                Ok(transport) => {
+                    return Ok(Self {
+                        endpoints,
+                        auth,
+                        slot: Arc::new(Mutex::new((idx, transport))),
+                    });
                 }
-            } else {
-                match connect_channel(ep).await {
-                    Ok(ch) => return Self::from_channel_with_namespace(ch, token, namespace),
-                    Err(err) => last_err = Some(err),
-                }
+                Err(err) => last_err = Some(err),
             }
         }
         Err(last_err.expect("endpoints is non-empty"))
     }
 
-    fn from_channel_with_namespace(
+    fn from_channel_endpoints(
+        endpoints: Arc<Vec<String>>,
+        idx: usize,
         channel: Channel,
-        token: Option<&str>,
-        namespace: Option<&str>,
-    ) -> Result<Self> {
-        let inner =
-            WorkerClient::with_interceptor(channel, BearerAuth::with_namespace(token, namespace)?)
-                .max_decoding_message_size(anyserve_proto::MAX_MESSAGE_SIZE)
-                .max_encoding_message_size(anyserve_proto::MAX_MESSAGE_SIZE);
-        Ok(Self {
-            inner: AttemptTransport::Grpc(inner),
-        })
+        auth: BearerAuth,
+    ) -> Self {
+        let inner = WorkerClient::with_interceptor(channel, auth.clone())
+            .max_decoding_message_size(anyserve_proto::MAX_MESSAGE_SIZE)
+            .max_encoding_message_size(anyserve_proto::MAX_MESSAGE_SIZE);
+        Self {
+            endpoints,
+            auth,
+            slot: Arc::new(Mutex::new((idx, AttemptTransport::Grpc(inner)))),
+        }
     }
 
-    fn from_ws_endpoint(endpoint: &str, auth: BearerAuth) -> Self {
+    fn from_ws_endpoints(
+        endpoints: Arc<Vec<String>>,
+        idx: usize,
+        endpoint: &str,
+        auth: BearerAuth,
+    ) -> Self {
+        let transport = AttemptTransport::HttpWs {
+            ws_base: endpoint.trim_end_matches('/').to_owned(),
+            auth: auth.clone(),
+        };
         Self {
-            inner: AttemptTransport::HttpWs {
-                ws_base: endpoint.trim_end_matches('/').to_owned(),
-                auth,
-            },
+            endpoints,
+            auth,
+            slot: Arc::new(Mutex::new((idx, transport))),
         }
     }
 
@@ -919,32 +1036,35 @@ impl AttemptClient {
             generation,
             resume_after_sequence,
         };
-        match &mut self.inner {
-            AttemptTransport::Grpc(inner) => {
-                let (send, requests) = mpsc::channel(SEND_QUEUE);
-                send.send(v2::AttemptUp {
-                    msg: Some(v2::attempt_up::Msg::Open(open)),
-                })
-                .await
-                .map_err(|_| Status::unavailable("attempt data link closed"))?;
-                let events = inner
-                    .attempt(ReceiverStream::new(requests))
-                    .await?
-                    .into_inner();
-                Ok(AttemptLink {
-                    send,
-                    events: RpcStream::Grpc(events),
-                })
-            }
-            AttemptTransport::HttpWs { ws_base, auth } => {
-                let (send, events) =
-                    ws_transport::open_worker_attempt(ws_base, auth, open, SEND_QUEUE).await?;
-                Ok(AttemptLink {
-                    send,
-                    events: RpcStream::Ws(events),
-                })
+        let (start_idx, mut primary) = self.slot.lock().expect("attempt slot poisoned").clone();
+        let mut last_status = match open_attempt_on(&mut primary, open.clone()).await {
+            Ok(link) => return Ok(link),
+            Err(status) if status.code() == Code::Unavailable && self.endpoints.len() > 1 => status,
+            Err(status) => return Err(status),
+        };
+        let n = self.endpoints.len();
+        for offset in 1..n {
+            let idx = (start_idx + offset) % n;
+            let Ok(mut candidate) =
+                connect_attempt_transport(&self.endpoints[idx], &self.auth).await
+            else {
+                continue;
+            };
+            match open_attempt_on(&mut candidate, open.clone()).await {
+                Ok(link) => {
+                    *self.slot.lock().expect("attempt slot poisoned") = (idx, candidate);
+                    return Ok(link);
+                }
+                Err(status) if status.code() == Code::Unavailable => {
+                    last_status = status;
+                }
+                Err(status) => {
+                    *self.slot.lock().expect("attempt slot poisoned") = (idx, candidate);
+                    return Err(status);
+                }
             }
         }
+        Err(last_status)
     }
 }
 

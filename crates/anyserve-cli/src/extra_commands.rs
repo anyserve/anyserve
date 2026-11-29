@@ -404,16 +404,22 @@ fn grpc_serving_status_name(status: i32) -> &'static str {
 struct EndpointDoctorReport {
     endpoint: String,
     healthy: bool,
+    role: &'static str,
+    leader_hint: Option<String>,
     checks: serde_json::Map<String, Value>,
 }
 
 impl EndpointDoctorReport {
     fn to_json(&self) -> Value {
-        json!({
-            "endpoint": self.endpoint,
-            "healthy": self.healthy,
-            "checks": self.checks,
-        })
+        let mut obj = serde_json::Map::new();
+        obj.insert("endpoint".into(), json!(self.endpoint));
+        obj.insert("healthy".into(), json!(self.healthy));
+        obj.insert("role".into(), json!(self.role));
+        if let Some(leader) = &self.leader_hint {
+            obj.insert("leader_endpoint".into(), json!(leader));
+        }
+        obj.insert("checks".into(), Value::Object(self.checks.clone()));
+        Value::Object(obj)
     }
 }
 
@@ -425,9 +431,9 @@ async fn probe_single_endpoint(
     let is_ws = is_ws_scheme(raw_endpoint);
     let base = normalize_http_base(raw_endpoint);
 
-    let (healthz, readyz, info) = tokio::join!(
+    let (healthz, readyz_raw, info) = tokio::join!(
         probe(http.get(format!("{base}/healthz"))),
-        probe(http.get(format!("{base}/readyz"))),
+        http.get(format!("{base}/readyz")).send(),
         probe(http.get(format!("{base}/api/info"))),
     );
 
@@ -446,22 +452,61 @@ async fn probe_single_endpoint(
         return EndpointDoctorReport {
             endpoint: base,
             healthy: serving,
+            role: if serving { "leader" } else { "unhealthy" },
+            leader_hint: None,
             checks,
         };
     }
 
     let mut checks = serde_json::Map::new();
     let mut healthy = true;
-    for (name, result) in [("healthz", healthz), ("readyz", readyz)] {
-        let check = match result {
-            Ok(resp) => json!({ "ok": true, "status": resp.status().as_u16() }),
-            Err(failed) => {
-                healthy = false;
-                failed
+    let healthz_ok = healthz.is_ok();
+    let healthz_check = match healthz {
+        Ok(resp) => json!({ "ok": true, "status": resp.status().as_u16() }),
+        Err(failed) => {
+            healthy = false;
+            failed
+        }
+    };
+    checks.insert("healthz".into(), healthz_check);
+
+    let mut explicit_standby = false;
+    let mut leader_hint: Option<String> = None;
+    let readyz_check = match readyz_raw {
+        Ok(resp) if resp.status().is_success() => {
+            json!({ "ok": true, "status": resp.status().as_u16() })
+        }
+        Ok(resp) => {
+            let status = resp.status().as_u16();
+            let role_hdr = resp
+                .headers()
+                .get("x-anyserve-role")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned);
+            leader_hint = resp
+                .headers()
+                .get("x-anyserve-leader")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned);
+            if status == 503 && healthz_ok && role_hdr.as_deref() == Some("standby") {
+                explicit_standby = true;
             }
-        };
-        checks.insert(name.into(), check);
-    }
+            healthy = false;
+            let mut val = json!({ "ok": false, "status": status });
+            if let Some(role) = role_hdr {
+                val["role"] = json!(role);
+            }
+            if let Some(leader) = &leader_hint {
+                val["leader_endpoint"] = json!(leader);
+            }
+            val
+        }
+        Err(err) => {
+            healthy = false;
+            json!({ "ok": false, "error": err.to_string() })
+        }
+    };
+    checks.insert("readyz".into(), readyz_check);
 
     // A missing /api/info only skips the auth hint; an invalid JSON 200 body fails the check.
     let mut auth_enabled = None;
@@ -483,7 +528,7 @@ async fn probe_single_endpoint(
     };
     checks.insert("info".into(), info_check);
 
-    if token.is_some() || auth_enabled == Some(false) {
+    if !explicit_standby && (token.is_some() || auth_enabled == Some(false)) {
         let mut req = http.get(format!("{base}/api/overview"));
         if let Some(tok) = token {
             req = req.bearer_auth(tok);
@@ -510,9 +555,19 @@ async fn probe_single_endpoint(
         checks.insert("overview".into(), check);
     }
 
+    let role = if healthy {
+        "leader"
+    } else if explicit_standby {
+        "standby"
+    } else {
+        "unhealthy"
+    };
+
     EndpointDoctorReport {
         endpoint: base,
         healthy,
+        role,
+        leader_hint,
         checks,
     }
 }
@@ -539,7 +594,13 @@ async fn evaluate_doctor(
     for raw in raw_endpoints {
         reports.push(probe_single_endpoint(&http, raw, token).await);
     }
-    let healthy = reports.iter().all(|r| r.healthy);
+    let healthy = if reports.len() == 1 {
+        reports[0].healthy
+    } else {
+        let leaders = reports.iter().filter(|r| r.healthy).count();
+        let all_leader_or_standby = reports.iter().all(|r| r.healthy || r.role == "standby");
+        leaders >= 1 && all_leader_or_standby
+    };
     let json_report = if reports.len() == 1 {
         reports[0].to_json()
     } else {
@@ -1010,7 +1071,40 @@ mod tests {
         assert_eq!(report["endpoints"][0]["healthy"], true);
         assert_eq!(report["endpoints"][1]["healthy"], false);
 
-        for h in [h_ok, h_unready, h_redir, h_bad_json, h_grpc] {
+        // 7. HA cluster (active leader + live standby carrying x-anyserve-role: standby) is healthy.
+        let leader_hdr = ok_ep.clone();
+        let (standby_ep, h_standby) = spawn_http(
+            Router::new()
+                .route("/healthz", get(|| async { StatusCode::NO_CONTENT }))
+                .route(
+                    "/readyz",
+                    get(move || {
+                        let leader_hdr = leader_hdr.clone();
+                        async move {
+                            (
+                                StatusCode::SERVICE_UNAVAILABLE,
+                                [
+                                    ("x-anyserve-role", "standby".to_string()),
+                                    ("x-anyserve-leader", leader_hdr),
+                                ],
+                            )
+                        }
+                    }),
+                )
+                .route(
+                    "/api/info",
+                    get(|| async { axum::Json(json!({ "auth_enabled": false })) }),
+                ),
+        )
+        .await;
+        let ha_pair = format!("{ok_ep},{standby_ep}");
+        let (healthy, report, _) = evaluate_doctor(&ha_pair, None).await.unwrap();
+        assert!(healthy, "{report}");
+        assert_eq!(report["endpoints"][0]["role"], "leader");
+        assert_eq!(report["endpoints"][1]["role"], "standby");
+        assert_eq!(report["endpoints"][1]["leader_endpoint"], ok_ep);
+
+        for h in [h_ok, h_unready, h_redir, h_bad_json, h_grpc, h_standby] {
             h.abort();
         }
     }

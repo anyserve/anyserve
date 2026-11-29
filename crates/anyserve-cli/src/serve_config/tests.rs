@@ -192,6 +192,7 @@ fn all_repository_example_and_benchmark_toml_files_parse() -> anyhow::Result<()>
     let mut files = Vec::new();
     visit(&root.join("examples"), &mut files)?;
     visit(&root.join("bench"), &mut files)?;
+    visit(&root.join("deploy/ha"), &mut files)?;
     files.sort();
     let mut servers = 0;
     for path in files {

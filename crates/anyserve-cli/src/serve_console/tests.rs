@@ -2658,7 +2658,7 @@ async fn settings_api_enforces_operator_auth_updates_live_persists_and_resets() 
         body["server_toml"]
             .as_str()
             .unwrap()
-            .contains("default_max_attempts = 5")
+            .contains("max_attempts = 5")
     );
     assert!(
         body["server_toml"]

@@ -1944,4 +1944,61 @@ mod tests {
             );
         }
     }
+
+    #[tokio::test]
+    async fn single_endpoint_failover_timeout_retries_transient_unavailable() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let attempts_bg = Arc::clone(&attempts);
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let counter = Arc::clone(&attempts_bg);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = stream.read(&mut buf).await;
+                    let n = counter.fetch_add(1, Ordering::SeqCst);
+                    if n < 2 {
+                        let body = b"standby";
+                        let resp = format!(
+                            "HTTP/1.1 503 Service Unavailable\r\nx-anyserve-grpc-code: 14\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                        let _ = stream.write_all(body).await;
+                    } else {
+                        let payload = v2::ListJobsResponse {
+                            jobs: vec![],
+                            next_page_token: String::new(),
+                        }
+                        .encode_to_vec();
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\ncontent-type: application/x-protobuf\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                            payload.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                        let _ = stream.write_all(&payload).await;
+                    }
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+
+        let ws_url = format!("ws://{addr}");
+        let mut client = ExecutionClient::connect(&ws_url)
+            .await
+            .unwrap()
+            .with_failover_timeout(Duration::from_secs(3));
+        let res = client.list(v2::ListJobsRequest::default()).await.unwrap();
+        assert!(res.jobs.is_empty());
+        assert_eq!(attempts.load(Ordering::SeqCst), 3);
+        server.abort();
+    }
 }

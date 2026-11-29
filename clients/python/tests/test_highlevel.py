@@ -500,6 +500,25 @@ class HighLevelTests(unittest.TestCase):
                 self.assertEqual(client._transport.calls, [("get", "job", True), ("watch", "job", 0)])
                 self.assertTrue(client._transport.events.closed)
 
+    def test_result_retries_unavailable_within_failover_timeout(self):
+        class FlakyTransport:
+            def __init__(self):
+                self.attempts = 0
+            def get(self, job_id, include_outputs):
+                self.attempts += 1
+                if self.attempts < 3:
+                    raise RpcError(14, "standby")
+                return {"state": "succeeded", "outputs": [{"inline": b"recovered"}]}
+            def watch(self, job_id, after_sequence):
+                raise AssertionError("should have resolved via get() after failover")
+        client = ExecutionClient.__new__(ExecutionClient)
+        client._transport = FlakyTransport()
+        self.assertEqual(
+            client.result("job", failover_timeout_secs=2.0),
+            [{"inline": b"recovered"}],
+        )
+        self.assertEqual(client._transport.attempts, 3)
+
     def test_async_handler_and_async_generator_are_supported(self):
         @worker(interface="async.unary")
         async def handle_unary(payload):

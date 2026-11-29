@@ -41,6 +41,7 @@ pub(crate) fn router(state: AppState) -> Router {
     let app = Router::new()
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
+        .route("/leaderz", get(leaderz))
         .route("/metrics", get(metrics))
         .route("/api/info", get(info))
         .route("/api/overview", get(overview))
@@ -101,12 +102,40 @@ async fn healthz(State(state): State<AppState>) -> StatusCode {
     }
 }
 
-async fn readyz(State(state): State<AppState>) -> StatusCode {
-    if state.runtime.health().ready {
+async fn readyz(State(state): State<AppState>) -> Response {
+    let health = state.runtime.health();
+    let active_leader = state.runtime.is_leader_active();
+    let status = if health.ready {
         StatusCode::NO_CONTENT
     } else {
         StatusCode::SERVICE_UNAVAILABLE
+    };
+    let mut response = status.into_response();
+    let role = if active_leader {
+        "leader"
+    } else if health.live {
+        "standby"
+    } else {
+        "fenced"
+    };
+    response
+        .headers_mut()
+        .insert("x-anyserve-role", HeaderValue::from_static(role));
+    if role == "standby" {
+        response
+            .headers_mut()
+            .insert("retry-after", HeaderValue::from_static("1"));
+        if let Some(leader) = state.runtime.leader_endpoint().await
+            && let Ok(val) = HeaderValue::from_str(&leader)
+        {
+            response.headers_mut().insert("x-anyserve-leader", val);
+        }
     }
+    response
+}
+
+async fn leaderz(State(state): State<AppState>) -> Response {
+    readyz(State(state)).await
 }
 
 async fn metrics(State(state): State<AppState>) -> impl IntoResponse {
@@ -462,10 +491,12 @@ fn build_settings_response(state: &AppState) -> SettingsResponse {
     let live = state.runtime.live_settings();
     let baseline = state.runtime.baseline_settings();
     let storage_path = state.settings.path().map(|p| p.display().to_string());
+    let cluster_persisted = state.runtime.supports_cluster_settings();
     SettingsResponse {
         editable: true,
-        persisted: storage_path.is_some(),
-        storage_path,
+        persisted: storage_path.is_some() || cluster_persisted,
+        storage_path: storage_path
+            .or_else(|| cluster_persisted.then(|| "postgresql://cluster_settings".to_string())),
         modified: live != baseline,
         server_toml: render_server_toml_snippet(&live),
         settings: RuntimeSettingsDto::from(&live),
@@ -492,7 +523,13 @@ async fn update_settings(
         .runtime
         .update_live_settings(next)
         .map_err(api_error)?;
-    if let Err(err) = state.settings.save(&applied) {
+    if state.runtime.supports_cluster_settings() {
+        state
+            .runtime
+            .persist_live_settings(&applied)
+            .await
+            .map_err(api_error)?;
+    } else if let Err(err) = state.settings.save(&applied) {
         return Err(ApiError {
             status: StatusCode::INTERNAL_SERVER_ERROR,
             message: format!("settings applied in memory but failed to persist: {err:#}"),
@@ -504,7 +541,13 @@ async fn update_settings(
 async fn reset_settings(State(state): State<AppState>) -> Result<Json<SettingsResponse>, ApiError> {
     state.runtime.ensure_active_leader().map_err(api_error)?;
     let _ = state.runtime.reset_live_settings();
-    if let Err(err) = state.settings.remove() {
+    if state.runtime.supports_cluster_settings() {
+        state
+            .runtime
+            .clear_persisted_live_settings()
+            .await
+            .map_err(api_error)?;
+    } else if let Err(err) = state.settings.remove() {
         return Err(ApiError {
             status: StatusCode::INTERNAL_SERVER_ERROR,
             message: format!(

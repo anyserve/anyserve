@@ -3,10 +3,12 @@ from __future__ import annotations
 
 import asyncio
 import os
+import random
+import time
 from dataclasses import dataclass, field
 from typing import Any, AsyncIterator, Iterator
 
-from ._native import ExecutionTransport
+from ._native import ExecutionTransport, RpcError
 
 DEFAULT_ENDPOINT = "http://127.0.0.1:50052"
 
@@ -69,6 +71,17 @@ class StreamingInvocation(ExecutionEvents):
 
     def close(self) -> None:
         self._invocation.close()
+
+
+def _default_failover_timeout_secs() -> float:
+    raw = os.environ.get("ANYSERVE_FAILOVER_TIMEOUT_MS", "").strip()
+    if not raw:
+        return 0.0
+    try:
+        ms = max(0, min(int(raw), 60_000))
+        return ms / 1000.0
+    except ValueError:
+        return 0.0
 
 
 class ExecutionClient:
@@ -154,12 +167,36 @@ class ExecutionClient:
     def watch(self, job_id: str, *, after_sequence: int = 0) -> ExecutionEvents:
         return ExecutionEvents(self._transport.watch(job_id, after_sequence))
 
-    def result(self, job_id: str) -> list[dict[str, Any]]:
-        job = self.get(job_id)
-        if job["state"] in {"succeeded", "failed", "cancelled"}:
-            return _outputs(job)
-        with self.watch(job_id, after_sequence=0) as events:
-            return _terminal_outputs(events)
+    def result(
+        self, job_id: str, *, failover_timeout_secs: float | None = None
+    ) -> list[dict[str, Any]]:
+        """Wait for a job's terminal outputs, optionally surviving leader failover."""
+        timeout = (
+            _default_failover_timeout_secs()
+            if failover_timeout_secs is None
+            else max(0.0, failover_timeout_secs)
+        )
+        deadline = time.monotonic() + timeout
+        delay = 0.15
+        while True:
+            try:
+                job = self.get(job_id)
+                if job["state"] in {"succeeded", "failed", "cancelled"}:
+                    return _outputs(job)
+                with self.watch(job_id, after_sequence=0) as events:
+                    return _terminal_outputs(events)
+            except RpcError as exc:
+                # Retry UNAVAILABLE (code 14) across leader failovers while within budget.
+                code = getattr(exc, "status_code", None)
+                if code is None and exc.args and isinstance(exc.args[0], int):
+                    code = exc.args[0]
+                if code != 14 or timeout <= 0.0 or time.monotonic() >= deadline:
+                    raise
+                remaining = deadline - time.monotonic()
+                sleep_for = min(remaining, delay * (0.5 + 0.5 * random.random()))
+                if sleep_for > 0:
+                    time.sleep(sleep_for)
+                delay = min(delay * 2.0, 1.5)
 
 
 def _next_or_sentinel(iterator: Iterator[dict[str, Any]], sentinel: object) -> Any:
@@ -318,8 +355,12 @@ class AsyncExecutionClient:
         )
         return AsyncExecutionEvents(events)
 
-    async def result(self, job_id: str) -> list[dict[str, Any]]:
-        return await asyncio.to_thread(self._sync.result, job_id)
+    async def result(
+        self, job_id: str, *, failover_timeout_secs: float | None = None
+    ) -> list[dict[str, Any]]:
+        return await asyncio.to_thread(
+            self._sync.result, job_id, failover_timeout_secs=failover_timeout_secs
+        )
 
 
 def _spec(
