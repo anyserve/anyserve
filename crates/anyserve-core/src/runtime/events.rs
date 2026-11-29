@@ -179,8 +179,18 @@ struct LogInner {
     /// Highest sequence no longer readable; 0 when nothing was dropped.
     evicted_through: u64,
     finished: bool,
+    /// Set when the control plane loses leadership so active Watch/Invoke
+    /// followers wake immediately with `Unavailable` instead of hanging.
+    aborted: Option<String>,
     /// Set while a streamed consumer must see every output event.
     primary: Option<u64>,
+}
+
+/// Error reading events from a `JobLog`.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum LogReadError {
+    CursorExpired(u64),
+    Aborted(String),
 }
 
 /// Why an output event could not be appended.
@@ -219,6 +229,7 @@ impl JobLog {
                 last_sequence: base_sequence,
                 evicted_through: 0,
                 finished: false,
+                aborted: None,
                 primary: None,
             }),
             changed: Arc::new(Notify::new()),
@@ -280,6 +291,7 @@ impl JobLog {
                 last_sequence: base_sequence + 2,
                 evicted_through: 0,
                 finished: false,
+                aborted: None,
                 primary: Some(0),
             }),
             changed: Arc::new(Notify::new()),
@@ -480,6 +492,20 @@ impl JobLog {
         self.changed.notify_waiters();
     }
 
+    /// Terminates active followers with an `Unavailable` error when the
+    /// control plane loses its leadership lease.
+    pub(crate) fn abort(&self, reason: &str) {
+        {
+            let mut inner = self.lock();
+            if inner.finished || inner.aborted.is_some() {
+                return;
+            }
+            inner.aborted = Some(reason.to_owned());
+        }
+        self.changed.notify_waiters();
+        self.notify_consumed();
+    }
+
     /// Management inspection snapshot: preserves lifecycle events (`Accepted`,
     /// `Assigned`, `AttemptRestarted`) even after `compact_finished` drops
     /// streaming `Output` chunks from `events`, while leaving `read_after` /
@@ -511,8 +537,11 @@ impl JobLog {
     /// sequence.
     pub(crate) fn read_after(&self, after: u64) -> Result<(Vec<ExecutionEvent>, bool), u64> {
         let mut buf = VecDeque::new();
-        let (finished, _) = self.read_after_into(after, false, &mut buf)?;
-        Ok((buf.into(), finished))
+        match self.read_after_into(after, false, &mut buf) {
+            Ok((finished, _)) => Ok((buf.into(), finished)),
+            Err(LogReadError::CursorExpired(oldest)) => Err(oldest),
+            Err(LogReadError::Aborted(_)) => Ok((buf.into(), true)),
+        }
     }
 
     /// Appends events after `after` into `out` (reusing its allocation), and
@@ -523,13 +552,16 @@ impl JobLog {
         after: u64,
         track_primary: bool,
         out: &mut VecDeque<ExecutionEvent>,
-    ) -> Result<(bool, bool), u64> {
+    ) -> Result<(bool, bool), LogReadError> {
         let (finished, marked, added) = {
             let mut inner = self.lock();
             if after != 0 && after < inner.evicted_through {
-                return Err(inner.evicted_through + 1);
+                return Err(LogReadError::CursorExpired(inner.evicted_through + 1));
             }
             if after >= inner.last_sequence {
+                if let Some(reason) = &inner.aborted {
+                    return Err(LogReadError::Aborted(reason.clone()));
+                }
                 return Ok((inner.finished, false));
             }
             let start = inner

@@ -1431,12 +1431,253 @@ async fn postgres_worker_registry_persists_recovers_forgets_and_migrates_v3_to_v
     l1.lease.relinquish().await;
     j1.close().await;
 
-    // 3. Reopen and verify v4 schema + recovered worker registry.
+    // 3. Reopen and verify v5 schema + recovered worker registry.
     let j2 = PgJournal::open_concrete(&cfg).await.unwrap();
     let l2 = j2.try_acquire_leadership().await.unwrap().unwrap();
     assert_eq!(l2.recovery.workers, vec![w1]);
     l2.lease.relinquish().await;
     j2.close().await;
 
+    schema.drop_schema().await;
+}
+
+#[tokio::test]
+#[ignore = "requires ANYSERVE_TEST_POSTGRES_URL"]
+async fn postgres_v5_migrates_v4_persists_cluster_settings_and_leader_endpoint_across_failover() {
+    let schema = TestSchema::create("v5_settings").await;
+
+    // 1. Seed a legacy v4 schema with a durable job and worker record (no advertise_endpoint or cluster_settings).
+    let pool = PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&schema.url)
+        .await
+        .unwrap();
+    sqlx::query(&format!("CREATE SCHEMA \"{}\"", schema.schema))
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(&format!(
+        "SET search_path = \"{}\", pg_catalog",
+        schema.schema
+    ))
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::raw_sql(
+        r#"
+        CREATE TABLE cluster_schema (version BIGINT PRIMARY KEY);
+        INSERT INTO cluster_schema VALUES (4);
+        CREATE TABLE scheduler_lease (
+            id SMALLINT PRIMARY KEY DEFAULT 1 CHECK (id = 1),
+            holder_id TEXT NOT NULL,
+            generation BIGINT NOT NULL,
+            expires_at TIMESTAMPTZ NOT NULL
+        );
+        CREATE TABLE jobs (
+            job_id TEXT COLLATE "C" PRIMARY KEY,
+            namespace TEXT NOT NULL,
+            state TEXT NOT NULL CHECK (state IN ('queued', 'succeeded', 'failed', 'cancelled')),
+            spec_hash TEXT NOT NULL,
+            spec_json TEXT NOT NULL,
+            attempt_count BIGINT NOT NULL DEFAULT 0,
+            max_attempts BIGINT NOT NULL,
+            created_at_ms BIGINT NOT NULL,
+            updated_at_ms BIGINT NOT NULL,
+            error_json TEXT,
+            winning_lease_id TEXT,
+            result_digest TEXT,
+            last_attempt_id TEXT,
+            last_worker_id TEXT
+        );
+        CREATE TABLE objects (
+            job_id TEXT COLLATE "C" NOT NULL
+                REFERENCES jobs(job_id) ON DELETE CASCADE DEFERRABLE INITIALLY IMMEDIATE,
+            role TEXT NOT NULL,
+            idx BIGINT NOT NULL,
+            uri TEXT,
+            content BYTEA,
+            metadata_json TEXT NOT NULL,
+            PRIMARY KEY (job_id, role, idx)
+        );
+        CREATE TABLE workers (
+            namespace TEXT NOT NULL,
+            worker_id TEXT NOT NULL,
+            record_json TEXT NOT NULL,
+            updated_at_ms BIGINT NOT NULL,
+            PRIMARY KEY (namespace, worker_id)
+        );
+        "#,
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    pool.close().await;
+
+    // 2. Start leader 1 (migrates v4 -> v5) and standby 2 with distinct advertise_endpoints.
+    let mut cfg1 = schema.journal_config(3_000, 50);
+    cfg1.postgres.as_mut().unwrap().advertise_endpoint = Some("http://cp-1:3001".into());
+    let mut cfg2 = schema.journal_config(3_000, 50);
+    cfg2.postgres.as_mut().unwrap().advertise_endpoint = Some("http://cp-2:3001".into());
+
+    let rt1 = Runtime::start(RuntimeConfig {
+        journal: Some(cfg1),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    assert!(rt1.is_leader_active());
+    assert!(rt1.supports_cluster_settings());
+
+    let rt2 = Runtime::start(RuntimeConfig {
+        journal: Some(cfg2),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    assert!(!rt2.is_leader_active());
+    assert_eq!(
+        rt2.leader_endpoint().await.as_deref(),
+        Some("http://cp-1:3001")
+    );
+
+    // 3. Persist updated live settings on leader 1; shut down leader 1 -> standby 2 promotes with those settings!
+    let mut custom = rt1.live_settings();
+    custom.default_max_attempts = 7;
+    custom.default_max_queue = 2_345;
+    let applied = rt1.update_live_settings(custom).unwrap();
+    assert!(rt1.persist_live_settings(&applied).await.unwrap());
+
+    let mut rt2_leader_rx = rt2.subscribe_leadership();
+    rt1.shutdown().await;
+    tokio::time::timeout(TIMEOUT, async {
+        while !*rt2_leader_rx.borrow_and_update() {
+            rt2_leader_rx.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("rt2 must promote after rt1 graceful shutdown");
+
+    let promoted_settings = rt2.live_settings();
+    assert_eq!(promoted_settings.default_max_attempts, 7);
+    assert_eq!(promoted_settings.default_max_queue, 2_345);
+    // Clearing persisted cluster settings succeeds cleanly.
+    assert!(rt2.clear_persisted_live_settings().await.unwrap());
+    rt2.shutdown().await;
+
+    schema.drop_schema().await;
+}
+
+#[tokio::test]
+#[ignore = "requires ANYSERVE_TEST_POSTGRES_URL"]
+async fn postgres_for_key_share_does_not_starve_lease_renewal_and_blocks_takeover_until_commit() {
+    let schema = TestSchema::create("lock_matrix").await;
+    let cfg = schema.journal_config(2_000, 50);
+    let j1 = PgJournal::open_concrete(&cfg).await.unwrap();
+    let l1 = j1.try_acquire_leadership().await.unwrap().unwrap();
+    assert_eq!(l1.term, 1);
+
+    let pool = PgPoolOptions::new()
+        .max_connections(3)
+        .connect(&schema.url)
+        .await
+        .unwrap();
+    let mut tx_writer = pool.begin().await.unwrap();
+    sqlx::query(&format!(
+        "SET LOCAL search_path = \"{}\", pg_catalog",
+        schema.schema
+    ))
+    .execute(&mut *tx_writer)
+    .await
+    .unwrap();
+    // Hold FOR KEY SHARE on scheduler_lease (simulating a long BATCH_WRITE_SQL or PURGE_BATCH_SQL).
+    let locked: Option<i32> =
+        sqlx::query_scalar("SELECT 1 FROM scheduler_lease WHERE id = 1 FOR KEY SHARE")
+            .fetch_optional(&mut *tx_writer)
+            .await
+            .unwrap();
+    assert_eq!(locked, Some(1));
+
+    // 1. Renewal (UPDATE expires_at -> FOR NO KEY UPDATE) MUST NOT block on FOR KEY SHARE!
+    let mut tx_renew = pool.begin().await.unwrap();
+    sqlx::query(&format!(
+        "SET LOCAL search_path = \"{}\", pg_catalog",
+        schema.schema
+    ))
+    .execute(&mut *tx_renew)
+    .await
+    .unwrap();
+    sqlx::query("SET LOCAL lock_timeout = '300ms'")
+        .execute(&mut *tx_renew)
+        .await
+        .unwrap();
+    let updated = sqlx::query(
+        "UPDATE scheduler_lease SET expires_at = clock_timestamp() + interval '5 seconds' WHERE id = 1",
+    )
+    .execute(&mut *tx_renew)
+    .await
+    .expect("FOR NO KEY UPDATE renewal must not conflict with FOR KEY SHARE");
+    assert_eq!(updated.rows_affected(), 1);
+    tx_renew.commit().await.unwrap();
+
+    // 2. Leadership takeover (SELECT ... FOR UPDATE) MUST conflict with FOR KEY SHARE!
+    let mut tx_takeover = pool.begin().await.unwrap();
+    sqlx::query(&format!(
+        "SET LOCAL search_path = \"{}\", pg_catalog",
+        schema.schema
+    ))
+    .execute(&mut *tx_takeover)
+    .await
+    .unwrap();
+    sqlx::query("SET LOCAL lock_timeout = '150ms'")
+        .execute(&mut *tx_takeover)
+        .await
+        .unwrap();
+    let blocked = sqlx::query_scalar::<_, i64>(
+        "SELECT generation FROM scheduler_lease WHERE id = 1 FOR UPDATE",
+    )
+    .fetch_one(&mut *tx_takeover)
+    .await;
+    assert!(
+        blocked.is_err(),
+        "FOR UPDATE takeover must block while a FOR KEY SHARE write is in flight"
+    );
+    let _ = tx_takeover.rollback().await;
+
+    tx_writer.commit().await.unwrap();
+    pool.close().await;
+    l1.lease.relinquish().await;
+    j1.close().await;
+    schema.drop_schema().await;
+}
+
+#[tokio::test]
+#[ignore = "requires ANYSERVE_TEST_POSTGRES_URL"]
+async fn postgres_dropped_lease_handle_stops_renewal_loop_cleanly() {
+    let schema = TestSchema::create("drop_lease").await;
+    let cfg = schema.journal_config(600, 50);
+    let j1 = PgJournal::open_concrete(&cfg).await.unwrap();
+    let l1 = j1.try_acquire_leadership().await.unwrap().unwrap();
+    assert_eq!(l1.term, 1);
+
+    // Drop LeaseHandle WITHOUT calling relinquish(): Drop must stop renew_lease_loop
+    // so the lease naturally expires instead of spinning forever as a zombie!
+    drop(l1);
+
+    let j2 = PgJournal::open_concrete(&cfg).await.unwrap();
+    let l2 = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if let Some(l) = j2.try_acquire_leadership().await.unwrap() {
+                return l;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("j2 must acquire generation=2 once dropped lease expires");
+    assert_eq!(l2.term, 2);
+
+    l2.lease.relinquish().await;
+    j2.close().await;
+    j1.close().await;
     schema.drop_schema().await;
 }

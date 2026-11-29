@@ -515,6 +515,7 @@ impl Runtime {
         connection: u64,
         message: pb::worker_message::Msg,
     ) -> Result<(), RuntimeError> {
+        self.ensure_active_leader()?;
         let inner = &self.inner;
         let mut st = inner.lock();
         let now = now_ms();
@@ -856,6 +857,11 @@ impl Runtime {
             Wait(Arc<super::events::JobLog>),
         }
         loop {
+            if !self.inner.has_valid_lease_now() {
+                return Err(RuntimeError::unavailable(
+                    "control plane lost its leadership lease",
+                ));
+            }
             let now = now_ms();
             let step = {
                 let mut st = stream.state.lock();
@@ -1066,6 +1072,7 @@ impl Runtime {
         outputs: Vec<Object>,
         handler_duration_ms: Option<u64>,
     ) -> Result<FinishStatus, RuntimeError> {
+        self.ensure_active_leader()?;
         let (error, outputs) = match outcome {
             AttemptOutcome::Succeeded => (None, outputs),
             AttemptOutcome::Failed(error) => (Some(error), Vec::new()),
@@ -2357,6 +2364,7 @@ mod tests {
                             active: Vec::new(),
                             terminal: Vec::new(),
                             workers: Vec::new(),
+                            live_settings_json: None,
                         },
                         lease: LeaseHandle::always_held(),
                     }))
@@ -2835,6 +2843,7 @@ mod tests {
                             active: vec![recovered],
                             terminal: Vec::new(),
                             workers: Vec::new(),
+                            live_settings_json: None,
                         },
                         lease: LeaseHandle::always_held(),
                     }))

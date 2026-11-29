@@ -765,7 +765,7 @@ impl Inner {
 
     /// Assigns queued jobs across all `(namespace, interface)` queues with free worker slots.
     pub(crate) fn dispatch_locked(&self, st: &mut State, now: u64) {
-        if st.shutting_down || st.job_index.counts()[0] == 0 {
+        if !self.has_valid_lease_locked(st) || st.job_index.counts()[0] == 0 {
             return;
         }
         let mut queue_keys: Vec<(String, String)> = Vec::new();
@@ -800,7 +800,7 @@ impl Inner {
         interface: &str,
         now: u64,
     ) {
-        if st.shutting_down {
+        if !self.has_valid_lease_locked(st) {
             return;
         }
         if self.dispatch_pair_inner_locked(st, namespace, interface, now, &mut None) {
@@ -1226,6 +1226,13 @@ impl Inner {
             }
             CommitOutcome::Committed => {
                 st.counters.attempts_started += 1;
+                if !self.has_valid_lease_locked(&mut st) {
+                    // Lease expired or graceful drain started while AttemptStart
+                    // was in flight; do not dispatch a duplicate Assign.
+                    self.release_attempt_concurrency_locked(&mut st, job_id);
+                    self.release_lease_locked(&mut st, lease_id);
+                    return;
+                }
                 if st.jobs[job_id].cancel_requested.is_some() {
                     self.cancel_locked(&mut st, job_id, now);
                 } else if !st.leases.get(lease_id).is_some_and(|lease| {

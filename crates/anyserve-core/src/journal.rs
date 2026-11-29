@@ -10,8 +10,8 @@ mod preview;
 use std::borrow::Cow;
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
@@ -39,11 +39,63 @@ pub(crate) type StoredJobPreview = (StoredJob, Vec<ObjectPreview>);
 
 type RelinquishFn = Box<dyn FnOnce() -> BoxFuture<'static, ()> + Send + Sync>;
 
+static MONOTONIC_EPOCH: OnceLock<Instant> = OnceLock::new();
+
+fn monotonic_nanos(at: Instant) -> u64 {
+    let origin = *MONOTONIC_EPOCH.get_or_init(Instant::now);
+    let nanos = at.saturating_duration_since(origin).as_nanos();
+    u64::try_from(nanos).unwrap_or(u64::MAX).max(1)
+}
+
+/// Clock-skew safety margin subtracted from local lease validity so a leader
+/// self-fences before remote wall-clock expiry even under clock drift or pauses.
+pub(crate) fn lease_safety_margin(lease_duration: Duration) -> Duration {
+    let ms = (lease_duration.as_millis() as u64 / 10).clamp(50, 1_000);
+    Duration::from_millis(ms).min(lease_duration / 2)
+}
+
+/// Lock-free shared monotonic lease deadline updated by lease-renewal loops
+/// and checked synchronously on control-plane hot paths.
+pub(crate) struct LeaseDeadline {
+    until_ns: AtomicU64,
+}
+
+impl LeaseDeadline {
+    pub(crate) fn new(valid_until: Instant) -> Self {
+        Self {
+            until_ns: AtomicU64::new(monotonic_nanos(valid_until)),
+        }
+    }
+
+    pub(crate) fn extend(&self, valid_until: Instant) {
+        self.until_ns
+            .store(monotonic_nanos(valid_until), Ordering::Release);
+    }
+
+    pub(crate) fn expire_now(&self) {
+        self.until_ns.store(1, Ordering::Release);
+    }
+
+    pub(crate) fn is_expired(&self) -> bool {
+        monotonic_nanos(Instant::now()) >= self.until_ns.load(Ordering::Acquire)
+    }
+}
+
 /// Ownership handle for an active scheduler lease.
 pub(crate) struct LeaseHandle {
     lost: watch::Receiver<bool>,
+    deadline: Option<Arc<LeaseDeadline>>,
+    stop_on_drop: Option<watch::Sender<bool>>,
     _keep_alive: Option<watch::Sender<bool>>,
     relinquish: Mutex<Option<RelinquishFn>>,
+}
+
+impl Drop for LeaseHandle {
+    fn drop(&mut self) {
+        if let Some(stop) = self.stop_on_drop.take() {
+            stop.send_replace(true);
+        }
+    }
 }
 
 impl LeaseHandle {
@@ -52,17 +104,37 @@ impl LeaseHandle {
         let (tx, rx) = watch::channel(false);
         Self {
             lost: rx,
+            deadline: None,
+            stop_on_drop: None,
             _keep_alive: Some(tx),
             relinquish: Mutex::new(None),
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn new(
         lost: watch::Receiver<bool>,
         relinquish: impl FnOnce() -> BoxFuture<'static, ()> + Send + Sync + 'static,
     ) -> Self {
         Self {
             lost,
+            deadline: None,
+            stop_on_drop: None,
+            _keep_alive: None,
+            relinquish: Mutex::new(Some(Box::new(relinquish))),
+        }
+    }
+
+    pub(crate) fn with_deadline(
+        lost: watch::Receiver<bool>,
+        deadline: Arc<LeaseDeadline>,
+        stop_on_drop: watch::Sender<bool>,
+        relinquish: impl FnOnce() -> BoxFuture<'static, ()> + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            lost,
+            deadline: Some(deadline),
+            stop_on_drop: Some(stop_on_drop),
             _keep_alive: None,
             relinquish: Mutex::new(Some(Box::new(relinquish))),
         }
@@ -72,7 +144,14 @@ impl LeaseHandle {
         self.lost.clone()
     }
 
+    pub(crate) fn deadline(&self) -> Option<Arc<LeaseDeadline>> {
+        self.deadline.clone()
+    }
+
     pub(crate) async fn relinquish(&self) {
+        if let Some(deadline) = &self.deadline {
+            deadline.expire_now();
+        }
         let callback = self
             .relinquish
             .lock()
@@ -163,6 +242,27 @@ pub(crate) trait JournalBackend: Send + Sync {
     fn purge<'a>(&'a self, term: u64, before_ms: u64) -> BoxFuture<'a, Result<usize>>;
 
     fn stats(&self) -> JournalStats;
+
+    /// Whether this backend persists live runtime settings across failovers.
+    fn supports_cluster_settings(&self) -> bool {
+        false
+    }
+
+    /// Persists or deletes (`None`) cluster-wide live runtime settings under
+    /// the active leadership `term`.
+    fn save_cluster_settings<'a>(
+        &'a self,
+        _term: u64,
+        _settings_json: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<CommitOutcome>> {
+        Box::pin(async { Ok(CommitOutcome::Committed) })
+    }
+
+    /// Best-effort lookup of the currently active leader's advertised endpoint
+    /// for standby discovery headers and HA diagnostics.
+    fn leader_endpoint(&self) -> BoxFuture<'_, Option<String>> {
+        Box::pin(async { None })
+    }
 
     fn close(&self) -> BoxFuture<'_, ()>;
 }
@@ -264,6 +364,9 @@ pub(crate) struct Recovery {
     /// Every persisted worker registry row (online at crash time or offline),
     /// in any order; the runtime applies retention and caps.
     pub workers: Vec<WorkerRecord>,
+    /// Optional serialized `LiveRuntimeSettings` override stored in a shared
+    /// cluster journal (PostgreSQL `cluster_settings`).
+    pub live_settings_json: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1048,6 +1151,7 @@ async fn load_recovery(
         active,
         terminal,
         workers: decode_worker_records(worker_rows),
+        live_settings_json: None,
     })
 }
 

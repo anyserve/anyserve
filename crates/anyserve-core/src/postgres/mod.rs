@@ -13,15 +13,16 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use futures::TryStreamExt;
-use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
-use sqlx::{PgPool, Postgres as Pg, QueryBuilder, Row};
+use sqlx::postgres::{PgConnectOptions, PgConnection, PgPoolOptions};
+use sqlx::{Connection, PgPool, Postgres as Pg, QueryBuilder, Row};
 use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::error::RuntimeError;
 use crate::journal::{
-    BoxFuture, CommitOutcome, JournalBackend, JournalOp, Leadership, LeaseHandle,
+    BoxFuture, CommitOutcome, JournalBackend, JournalOp, Leadership, LeaseDeadline, LeaseHandle,
     MAX_RECOVERED_WORKERS, Recovery, StoredJob, StoredJobPreview, StoredSpecRef, TerminalRecovery,
-    decode_worker_records, job_from_row, metadata_to_json, object_from_row, state_text,
+    decode_worker_records, job_from_row, lease_safety_margin, metadata_to_json, object_from_row,
+    state_text,
 };
 use crate::runtime::api::{
     INSPECTION_PREVIEW_BYTES, JobState, JournalConfig, JournalStats, Object, ObjectPreview,
@@ -30,9 +31,10 @@ use crate::runtime::api::{
 use crate::runtime::events::{ByteBudget, Permit, budgeted_bytes};
 use crate::runtime::identity::{decode_scoped_id, encode_scoped_id};
 
-const SCHEMA_VERSION: i64 = 4;
+const SCHEMA_VERSION: i64 = 5;
 const RECOVERY_BATCH: i64 = 256;
 const PURGE_BATCH: i64 = 500;
+const LEADER_ENDPOINT_CACHE_TTL: Duration = Duration::from_millis(500);
 
 const MIGRATE_V3_TO_V4_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS workers (
@@ -47,6 +49,58 @@ CREATE INDEX IF NOT EXISTS workers_updated
 INSERT INTO cluster_schema VALUES (4) ON CONFLICT DO NOTHING;
 "#;
 
+const MIGRATE_V4_TO_V5_SQL: &str = r#"
+ALTER TABLE scheduler_lease
+    ADD COLUMN IF NOT EXISTS advertise_endpoint TEXT;
+CREATE TABLE IF NOT EXISTS cluster_settings (
+    id SMALLINT PRIMARY KEY DEFAULT 1 CHECK (id = 1),
+    settings_json TEXT NOT NULL,
+    updated_at_ms BIGINT NOT NULL
+);
+INSERT INTO cluster_schema VALUES (5) ON CONFLICT DO NOTHING;
+"#;
+
+const SAVE_CLUSTER_SETTINGS_SQL: &str = r#"
+WITH lease AS (
+    SELECT 1 AS ok
+    FROM scheduler_lease
+    WHERE id = 1
+      AND holder_id = $1
+      AND generation = $2
+      AND expires_at > clock_timestamp()
+    FOR KEY SHARE
+),
+upserted AS (
+    INSERT INTO cluster_settings (id, settings_json, updated_at_ms)
+    SELECT 1, $3, $4
+    WHERE EXISTS (SELECT 1 FROM lease)
+    ON CONFLICT (id) DO UPDATE SET
+        settings_json = EXCLUDED.settings_json,
+        updated_at_ms = EXCLUDED.updated_at_ms
+    RETURNING 1
+)
+SELECT EXISTS (SELECT 1 FROM lease) AS lease_ok
+"#;
+
+const DELETE_CLUSTER_SETTINGS_SQL: &str = r#"
+WITH lease AS (
+    SELECT 1 AS ok
+    FROM scheduler_lease
+    WHERE id = 1
+      AND holder_id = $1
+      AND generation = $2
+      AND expires_at > clock_timestamp()
+    FOR KEY SHARE
+),
+deleted AS (
+    DELETE FROM cluster_settings
+    WHERE id = 1
+      AND EXISTS (SELECT 1 FROM lease)
+    RETURNING 1
+)
+SELECT EXISTS (SELECT 1 FROM lease) AS lease_ok
+"#;
+
 const BATCH_WRITE_SQL: &str = r#"
 WITH lease AS (
     SELECT 1 AS ok
@@ -55,7 +109,7 @@ WITH lease AS (
       AND holder_id = $1
       AND generation = $2
       AND expires_at > clock_timestamp()
-    FOR SHARE
+    FOR KEY SHARE
 ),
 ins_jobs AS (
     INSERT INTO jobs (
@@ -150,7 +204,7 @@ WITH lease AS (
       AND holder_id = $1
       AND generation = $2
       AND expires_at > clock_timestamp()
-    FOR SHARE
+    FOR KEY SHARE
 ),
 victim AS (
     SELECT job_id
@@ -204,6 +258,8 @@ enum WriteRequest {
 
 type ActiveTermSender = Mutex<Option<(u64, watch::Sender<bool>)>>;
 
+type LeaderEndpointCache = Mutex<Option<(Instant, Option<String>)>>;
+
 pub(crate) struct PgJournal {
     read_pool: PgPool,
     lease_pool: PgPool,
@@ -214,8 +270,21 @@ pub(crate) struct PgJournal {
     pending: Arc<AtomicUsize>,
     stats: Arc<Mutex<JournalStats>>,
     active_lost_tx: Arc<ActiveTermSender>,
+    leader_endpoint_cache: Arc<LeaderEndpointCache>,
     #[cfg(test)]
     pause_renewal: Arc<std::sync::atomic::AtomicBool>,
+}
+
+async fn reject_read_only_standby(conn: &mut PgConnection) -> std::result::Result<(), sqlx::Error> {
+    let in_recovery: bool = sqlx::query_scalar("SELECT pg_is_in_recovery()")
+        .fetch_one(conn)
+        .await?;
+    if in_recovery {
+        return Err(sqlx::Error::Protocol(
+            "PostgreSQL server is in read-only recovery mode".into(),
+        ));
+    }
+    Ok(())
 }
 
 impl PgJournal {
@@ -316,15 +385,16 @@ impl PgJournal {
                 ),
             ]);
 
-        let read_conns = config.max_connections.saturating_sub(1).max(1);
+        let read_conns = config.max_connections.saturating_sub(2).max(1);
         let read_pool = PgPoolOptions::new()
             .max_connections(read_conns)
             .acquire_timeout(Duration::from_secs(5))
+            .after_connect(|conn, _meta| Box::pin(reject_read_only_standby(conn)))
             .connect_with(read_options)
             .await
             .context("connect PostgreSQL read pool")?;
 
-        ensure_schema_v4(&read_pool, &config.schema).await?;
+        ensure_schema_v5(&read_pool, &config.schema).await?;
 
         let tx_timeout_sql = format!("SET transaction_timeout = '{stmt_timeout_ms}ms'");
         let write_pool = PgPoolOptions::new()
@@ -333,6 +403,7 @@ impl PgJournal {
             .after_connect(move |conn, _meta| {
                 let sql = tx_timeout_sql.clone();
                 Box::pin(async move {
+                    reject_read_only_standby(conn).await?;
                     // Best-effort on PG 17+; older versions enforce statement + idle_in_transaction timeouts.
                     let _ = sqlx::query(&sql).execute(conn).await;
                     Ok(())
@@ -341,9 +412,11 @@ impl PgJournal {
             .connect_with(write_options)
             .await
             .context("connect PostgreSQL write pool")?;
+        let lease_acquire_ms = (lease_ms / 5).clamp(150, 1_000);
         let lease_pool = PgPoolOptions::new()
             .max_connections(1)
-            .acquire_timeout(Duration::from_millis((lease_ms / 3).max(200)))
+            .acquire_timeout(Duration::from_millis(lease_acquire_ms))
+            .after_connect(|conn, _meta| Box::pin(reject_read_only_standby(conn)))
             .connect_with(lease_options)
             .await
             .context("connect PostgreSQL lease pool")?;
@@ -352,6 +425,7 @@ impl PgJournal {
         let pending = Arc::new(AtomicUsize::new(0));
         let stats = Arc::new(Mutex::new(JournalStats::default()));
         let active_lost_tx = Arc::new(Mutex::new(None));
+        let leader_endpoint_cache = Arc::new(Mutex::new(None));
         #[cfg(test)]
         let pause_renewal = Arc::new(std::sync::atomic::AtomicBool::new(false));
 
@@ -376,6 +450,7 @@ impl PgJournal {
             pending,
             stats,
             active_lost_tx,
+            leader_endpoint_cache,
             #[cfg(test)]
             pause_renewal,
         }))
@@ -398,58 +473,55 @@ impl JournalBackend for PgJournal {
     fn try_acquire_leadership(&self) -> BoxFuture<'_, Result<Option<Leadership>>> {
         Box::pin(async move {
             let lease_ms = self.config.lease_duration.as_millis() as i64;
+            let mut conn = match self.lease_pool.acquire().await {
+                Ok(conn) => conn,
+                Err(err) => {
+                    tracing::debug!(%err, "scheduler_lease acquire pool busy or unreachable");
+                    return Ok(None);
+                }
+            };
             let started = Instant::now();
-            let acquired = sqlx::query_scalar::<_, i64>(
-                "INSERT INTO scheduler_lease (id, holder_id, generation, expires_at)
-                 VALUES (1, $1, 1, clock_timestamp() + $2 * interval '1 millisecond')
-                 ON CONFLICT (id) DO UPDATE
-                 SET holder_id = EXCLUDED.holder_id,
-                     generation = scheduler_lease.generation + 1,
-                     expires_at = EXCLUDED.expires_at
-                 WHERE scheduler_lease.expires_at <= clock_timestamp()
-                 RETURNING generation",
+            let acquired = acquire_lease_row(
+                &mut conn,
+                &self.holder_id,
+                lease_ms,
+                self.config.advertise_endpoint.as_deref(),
             )
-            .bind(&self.holder_id)
-            .bind(lease_ms)
-            .fetch_optional(&self.lease_pool)
             .await;
-
             let term = match acquired {
-                Ok(Some(term_i64)) => term_i64 as u64,
+                Ok(Some(term)) => term,
                 Ok(None) => return Ok(None),
                 Err(err) => {
+                    if is_read_only_pg_error(&err) {
+                        let _ = conn.close().await;
+                    }
                     tracing::debug!(%err, "scheduler_lease acquire contended or timed out");
                     return Ok(None);
                 }
             };
+            drop(conn);
 
-            let recovery = load_recovery(&self.read_pool, term, self.terminal_recovery).await?;
-            // Confirm lease is still held after loading the recovery snapshot.
-            let still_valid: Option<i32> = sqlx::query_scalar(
-                "SELECT 1 FROM scheduler_lease
-                 WHERE id = 1 AND holder_id = $1 AND generation = $2 AND expires_at > clock_timestamp()",
-            )
-            .bind(&self.holder_id)
-            .bind(term as i64)
-            .fetch_optional(&self.lease_pool)
-            .await?;
-            if still_valid.is_none() || started.elapsed() >= self.config.lease_duration {
-                return Ok(None);
-            }
-
+            // Start renewal BEFORE load_recovery so large queues cannot cause
+            // lease expiry livelock during recovery, and wrap the lease handle
+            // immediately so any recovery failure relinquishes cleanly.
             let (lost_tx, lost_rx) = watch::channel(false);
             *self
                 .active_lost_tx
                 .lock()
                 .expect("active lost sender poisoned") = Some((term, lost_tx.clone()));
 
+            let safety_margin = lease_safety_margin(self.config.lease_duration);
+            let effective_lease = self.config.lease_duration.saturating_sub(safety_margin);
+            let local_valid_until = started + effective_lease;
+            let lease_deadline = Arc::new(LeaseDeadline::new(local_valid_until));
             let (stop_renew_tx, stop_renew_rx) = watch::channel(false);
             tokio::spawn(renew_lease_loop(
                 self.lease_pool.clone(),
                 self.holder_id.clone(),
                 term,
                 self.config.lease_duration,
-                started + self.config.lease_duration,
+                local_valid_until,
+                Arc::clone(&lease_deadline),
                 lost_tx,
                 stop_renew_rx,
                 #[cfg(test)]
@@ -458,20 +530,64 @@ impl JournalBackend for PgJournal {
 
             let lease_pool = self.lease_pool.clone();
             let holder_id = self.holder_id.clone();
-            let lease = LeaseHandle::new(lost_rx, move || {
-                Box::pin(async move {
-                    stop_renew_tx.send_replace(true);
-                    let _ = sqlx::query(
-                        "UPDATE scheduler_lease
-                         SET expires_at = clock_timestamp()
-                         WHERE id = 1 AND holder_id = $1 AND generation = $2",
-                    )
-                    .bind(&holder_id)
-                    .bind(term as i64)
-                    .execute(&lease_pool)
-                    .await;
-                })
-            });
+            let stop_on_drop = stop_renew_tx.clone();
+            let lease = LeaseHandle::with_deadline(
+                lost_rx.clone(),
+                Arc::clone(&lease_deadline),
+                stop_on_drop,
+                move || {
+                    Box::pin(async move {
+                        stop_renew_tx.send_replace(true);
+                        let _ = tokio::time::timeout(
+                            Duration::from_secs(2),
+                            sqlx::query(
+                                "UPDATE scheduler_lease
+                                 SET expires_at = clock_timestamp()
+                                 WHERE id = 1 AND holder_id = $1 AND generation = $2",
+                            )
+                            .bind(&holder_id)
+                            .bind(term as i64)
+                            .execute(&lease_pool),
+                        )
+                        .await;
+                    })
+                },
+            );
+
+            let recovery = match load_recovery(&self.read_pool, term, self.terminal_recovery).await
+            {
+                Ok(recovery) => recovery,
+                Err(err) => {
+                    lease.relinquish().await;
+                    return Err(err);
+                }
+            };
+
+            // Confirm lease is still held (both locally and in database time)
+            // after loading the recovery snapshot.
+            if *lost_rx.borrow() || lease_deadline.is_expired() {
+                lease.relinquish().await;
+                return Ok(None);
+            }
+            let still_valid: Option<i32> = match sqlx::query_scalar(
+                "SELECT 1 FROM scheduler_lease
+                 WHERE id = 1 AND holder_id = $1 AND generation = $2 AND expires_at > clock_timestamp()",
+            )
+            .bind(&self.holder_id)
+            .bind(term as i64)
+            .fetch_optional(&self.lease_pool)
+            .await
+            {
+                Ok(valid) => valid,
+                Err(err) => {
+                    lease.relinquish().await;
+                    return Err(err.into());
+                }
+            };
+            if still_valid.is_none() || *lost_rx.borrow() || lease_deadline.is_expired() {
+                lease.relinquish().await;
+                return Ok(None);
+            }
 
             Ok(Some(Leadership {
                 term,
@@ -721,15 +837,146 @@ impl JournalBackend for PgJournal {
         stats
     }
 
+    fn supports_cluster_settings(&self) -> bool {
+        true
+    }
+
+    fn save_cluster_settings<'a>(
+        &'a self,
+        term: u64,
+        settings_json: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<CommitOutcome>> {
+        Box::pin(async move {
+            let now = crate::now_ms().min(i64::MAX as u64) as i64;
+            let lease_ok: bool = match settings_json {
+                Some(json) => sqlx::query_scalar(SAVE_CLUSTER_SETTINGS_SQL)
+                    .bind(&self.holder_id)
+                    .bind(term as i64)
+                    .bind(json)
+                    .bind(now)
+                    .fetch_one(&self.read_pool)
+                    .await
+                    .context("persist PostgreSQL cluster_settings")?,
+                None => sqlx::query_scalar(DELETE_CLUSTER_SETTINGS_SQL)
+                    .bind(&self.holder_id)
+                    .bind(term as i64)
+                    .fetch_one(&self.read_pool)
+                    .await
+                    .context("delete PostgreSQL cluster_settings")?,
+            };
+            if !lease_ok {
+                signal_term_lost(&self.active_lost_tx, term);
+                return Ok(CommitOutcome::Fenced(
+                    "PostgreSQL scheduler lease expired or superseded".into(),
+                ));
+            }
+            Ok(CommitOutcome::Committed)
+        })
+    }
+
+    fn leader_endpoint(&self) -> BoxFuture<'_, Option<String>> {
+        Box::pin(async move {
+            {
+                let cache = self
+                    .leader_endpoint_cache
+                    .lock()
+                    .expect("leader endpoint cache poisoned");
+                if let Some((fetched_at, endpoint)) = cache.as_ref()
+                    && fetched_at.elapsed() < LEADER_ENDPOINT_CACHE_TTL
+                {
+                    return endpoint.clone();
+                }
+            }
+            let fetched = tokio::time::timeout(
+                Duration::from_millis(500),
+                sqlx::query_scalar::<_, Option<String>>(
+                    "SELECT advertise_endpoint FROM scheduler_lease
+                     WHERE id = 1 AND expires_at > clock_timestamp()",
+                )
+                .fetch_optional(&self.read_pool),
+            )
+            .await
+            .ok()
+            .and_then(|res| res.ok())
+            .flatten()
+            .flatten()
+            .filter(|s| !s.trim().is_empty());
+            *self
+                .leader_endpoint_cache
+                .lock()
+                .expect("leader endpoint cache poisoned") = Some((Instant::now(), fetched.clone()));
+            fetched
+        })
+    }
+
     fn close(&self) -> BoxFuture<'_, ()> {
         Box::pin(async move {
             let (reply, receiver) = oneshot::channel();
-            if self.tx.send(WriteRequest::Close { reply }).await.is_ok() {
-                let _ = tokio::time::timeout(Duration::from_secs(5), receiver).await;
+            if tokio::time::timeout(
+                Duration::from_secs(1),
+                self.tx.send(WriteRequest::Close { reply }),
+            )
+            .await
+            .is_ok_and(|res| res.is_ok())
+            {
+                let _ = tokio::time::timeout(Duration::from_secs(3), receiver).await;
             }
-            self.read_pool.close().await;
+            let _ = tokio::time::timeout(Duration::from_secs(2), self.read_pool.close()).await;
+            // `lease_pool` is closed by `LeaseHandle::relinquish()` right after
+            // `journal.close()` so pending writes flush before the lease is released.
         })
     }
+}
+
+async fn acquire_lease_row(
+    conn: &mut PgConnection,
+    holder_id: &str,
+    lease_ms: i64,
+    advertise_endpoint: Option<&str>,
+) -> std::result::Result<Option<u64>, sqlx::Error> {
+    let mut tx = conn.begin().await?;
+    if let Some(term_i64) = sqlx::query_scalar::<_, i64>(
+        "INSERT INTO scheduler_lease (id, holder_id, generation, expires_at, advertise_endpoint)
+         VALUES (1, $1, 1, clock_timestamp() + $2 * interval '1 millisecond', $3)
+         ON CONFLICT (id) DO NOTHING
+         RETURNING generation",
+    )
+    .bind(holder_id)
+    .bind(lease_ms)
+    .bind(advertise_endpoint)
+    .fetch_optional(&mut *tx)
+    .await?
+    {
+        tx.commit().await?;
+        return Ok(Some(term_i64 as u64));
+    }
+
+    let expired: Option<bool> = sqlx::query_scalar(
+        "SELECT (expires_at <= clock_timestamp()) FROM scheduler_lease WHERE id = 1 FOR UPDATE",
+    )
+    .fetch_optional(&mut *tx)
+    .await?;
+    if expired != Some(true) {
+        tx.rollback().await?;
+        return Ok(None);
+    }
+
+    let term_i64: i64 = sqlx::query_scalar(
+        "UPDATE scheduler_lease
+         SET holder_id = $1,
+             generation = generation + 1,
+             expires_at = clock_timestamp() + $2 * interval '1 millisecond',
+             advertise_endpoint = $3
+         WHERE id = 1
+         RETURNING generation",
+    )
+    .bind(holder_id)
+    .bind(lease_ms)
+    .bind(advertise_endpoint)
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(Some(term_i64 as u64))
 }
 
 fn signal_term_lost(slot: &ActiveTermSender, term: u64) {
@@ -747,25 +994,32 @@ async fn renew_lease_loop(
     term: u64,
     lease_duration: Duration,
     mut confirmed_until: Instant,
+    lease_deadline: Arc<LeaseDeadline>,
     lost_tx: watch::Sender<bool>,
     mut stop: watch::Receiver<bool>,
     #[cfg(test)] pause_renewal: Arc<std::sync::atomic::AtomicBool>,
 ) {
+    let safety_margin = lease_safety_margin(lease_duration);
+    let effective_lease = lease_duration.saturating_sub(safety_margin);
     let renew_every = Duration::from_millis((lease_duration.as_millis() as u64 * 3 / 10).max(100));
     let lease_ms = lease_duration.as_millis() as i64;
     loop {
         #[cfg(test)]
         if pause_renewal.load(Ordering::Acquire) {
             tokio::select! {
-                _ = stop.changed() => if *stop.borrow() { return; },
+                res = stop.changed() => {
+                    if res.is_err() || *stop.borrow() {
+                        return;
+                    }
+                }
                 _ = tokio::time::sleep(Duration::from_millis(25)) => {}
             }
             continue;
         }
         let sleep_until = confirmed_until.min(Instant::now() + renew_every);
         tokio::select! {
-            _ = stop.changed() => {
-                if *stop.borrow() {
+            res = stop.changed() => {
+                if res.is_err() || *stop.borrow() {
                     return;
                 }
             }
@@ -775,6 +1029,7 @@ async fn renew_lease_loop(
             return;
         }
         if Instant::now() >= confirmed_until {
+            lease_deadline.expire_now();
             lost_tx.send_replace(true);
             return;
         }
@@ -783,14 +1038,16 @@ async fn renew_lease_loop(
                 return;
             }
             if Instant::now() >= confirmed_until {
+                lease_deadline.expire_now();
                 lost_tx.send_replace(true);
                 return;
             }
             let started = Instant::now();
-            let deadline = confirmed_until.min(started + renew_every);
-            let res = tokio::time::timeout_at(
-                deadline.into(),
-                sqlx::query(
+            let deadline =
+                confirmed_until.min(started + renew_every.max(Duration::from_millis(250)));
+            let res = tokio::time::timeout_at(deadline.into(), async {
+                let mut conn = lease_pool.acquire().await?;
+                let exec = sqlx::query(
                     "UPDATE scheduler_lease
                      SET expires_at = clock_timestamp() + $3 * interval '1 millisecond'
                      WHERE id = 1
@@ -801,22 +1058,48 @@ async fn renew_lease_loop(
                 .bind(&holder_id)
                 .bind(term as i64)
                 .bind(lease_ms)
-                .execute(&lease_pool),
-            )
+                .execute(&mut *conn)
+                .await;
+                if let Err(ref err) = exec
+                    && is_read_only_pg_error(err)
+                {
+                    let _ = conn.close().await;
+                }
+                exec
+            })
             .await;
 
             match res {
                 Ok(Ok(done)) if done.rows_affected() == 1 && Instant::now() < confirmed_until => {
-                    confirmed_until = started + lease_duration;
+                    confirmed_until = started + effective_lease;
+                    lease_deadline.extend(confirmed_until);
                     break;
                 }
-                Ok(Ok(_)) => {
-                    // Definitely lost or superseded in database time.
+                Ok(Ok(done)) => {
+                    lease_deadline.expire_now();
+                    if done.rows_affected() == 1 {
+                        // Reply arrived past our local deadline even though PG extended the lease;
+                        // best-effort relinquish so standbys do not wait out a leaked lease.
+                        let _ = tokio::time::timeout(
+                            Duration::from_millis(500),
+                            sqlx::query(
+                                "UPDATE scheduler_lease
+                                 SET expires_at = clock_timestamp()
+                                 WHERE id = 1 AND holder_id = $1 AND generation = $2",
+                            )
+                            .bind(&holder_id)
+                            .bind(term as i64)
+                            .execute(&lease_pool),
+                        )
+                        .await;
+                    }
+                    // Definitely lost or superseded in database time (or past local safety deadline).
                     lost_tx.send_replace(true);
                     return;
                 }
                 _ => {
                     if Instant::now() >= confirmed_until {
+                        lease_deadline.expire_now();
                         lost_tx.send_replace(true);
                         return;
                     }
@@ -828,12 +1111,12 @@ async fn renew_lease_loop(
     }
 }
 
-async fn ensure_schema_v4(pool: &PgPool, schema: &str) -> Result<()> {
+async fn ensure_schema_v5(pool: &PgPool, schema: &str) -> Result<()> {
     if let Some(v) = read_schema_version(pool).await? {
         if v == SCHEMA_VERSION {
             return Ok(());
         }
-        if v != 3 {
+        if !matches!(v, 3 | 4) {
             bail!(
                 "incompatible PostgreSQL schema version {v} in schema '{schema}'; single-leader Anyserve requires schema v{SCHEMA_VERSION} (drain existing deployment and recreate the schema)"
             );
@@ -874,6 +1157,16 @@ async fn ensure_schema_v4(pool: &PgPool, schema: &str) -> Result<()> {
                     .execute(&mut *tx)
                     .await
                     .context("migrate PostgreSQL schema from v3 to v4")?;
+                sqlx::raw_sql(MIGRATE_V4_TO_V5_SQL)
+                    .execute(&mut *tx)
+                    .await
+                    .context("migrate PostgreSQL schema from v4 to v5")?;
+            }
+            Some(4) => {
+                sqlx::raw_sql(MIGRATE_V4_TO_V5_SQL)
+                    .execute(&mut *tx)
+                    .await
+                    .context("migrate PostgreSQL schema from v4 to v5")?;
             }
             Some(v) => {
                 bail!(
@@ -914,6 +1207,13 @@ async fn load_recovery(
     generation: u64,
     terminal_recovery: TerminalRecovery,
 ) -> Result<Recovery> {
+    // Load active jobs, objects, terminal history, worker registry, and cluster
+    // settings from a single consistent PostgreSQL snapshot.
+    let mut tx = pool.begin().await?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        .execute(&mut *tx)
+        .await?;
+
     let mut active = Vec::new();
     let mut cursor: Option<(i64, String)> = None;
     loop {
@@ -921,7 +1221,7 @@ async fn load_recovery(
             None => {
                 sqlx::query(RECOVERY_FIRST_SQL)
                     .bind(RECOVERY_BATCH)
-                    .fetch_all(pool)
+                    .fetch_all(&mut *tx)
                     .await?
             }
             Some((created, id)) => {
@@ -929,7 +1229,7 @@ async fn load_recovery(
                     .bind(*created)
                     .bind(id)
                     .bind(RECOVERY_BATCH)
-                    .fetch_all(pool)
+                    .fetch_all(&mut *tx)
                     .await?
             }
         };
@@ -950,7 +1250,7 @@ async fn load_recovery(
              ORDER BY job_id, role, idx",
         )
         .bind(&ids)
-        .fetch(pool);
+        .fetch(&mut *tx);
         while let Some(r) = obj_rows.try_next().await? {
             let id: &str = r.try_get("job_id")?;
             let job = &mut batch[positions[id]];
@@ -965,6 +1265,7 @@ async fn load_recovery(
                 _ => {}
             }
         }
+        drop(obj_rows);
         let last = batch.last().expect("non-empty batch");
         cursor = Some((last.created_at_ms as i64, last.job_id.clone()));
         let done = (batch.len() as i64) < RECOVERY_BATCH;
@@ -982,7 +1283,7 @@ async fn load_recovery(
         let rows = sqlx::query(RECOVERY_TERMINAL_SQL)
             .bind(cutoff_ms as i64)
             .bind(limit)
-            .fetch_all(pool)
+            .fetch_all(&mut *tx)
             .await?;
         terminal = rows.iter().map(job_from_row).collect::<Result<_>>()?;
         terminal.reverse();
@@ -990,13 +1291,19 @@ async fn load_recovery(
     let worker_rows: Vec<String> =
         sqlx::query_scalar("SELECT record_json FROM workers ORDER BY updated_at_ms DESC LIMIT $1")
             .bind(MAX_RECOVERED_WORKERS)
-            .fetch_all(pool)
+            .fetch_all(&mut *tx)
             .await?;
+    let live_settings_json: Option<String> =
+        sqlx::query_scalar("SELECT settings_json FROM cluster_settings WHERE id = 1")
+            .fetch_optional(&mut *tx)
+            .await?;
+    tx.commit().await?;
     Ok(Recovery {
         generation,
         active,
         terminal,
         workers: decode_worker_records(worker_rows),
+        live_settings_json,
     })
 }
 
@@ -1036,26 +1343,62 @@ async fn writer_loop(
         };
         match first {
             WriteRequest::Close { reply } => {
+                rx.close();
+                let mut queued = std::collections::VecDeque::new();
                 while let Ok(req) = rx.try_recv() {
                     if let WriteRequest::Op { term, op, reply } = req {
-                        let outcomes = commit_batch(
-                            &write_pool,
-                            &read_pool,
-                            &holder_id,
-                            term,
-                            &[&op],
-                            &active_lost_tx,
-                        )
-                        .await;
-                        pending.fetch_sub(1, Ordering::Relaxed);
-                        let outcome = outcomes
-                            .and_then(|v| v.into_iter().next())
-                            .unwrap_or(CommitOutcome::Committed);
-                        let _ = reply.send(outcome);
+                        queued.push_back((term, op, reply));
                     }
                 }
-                rx.close();
-                write_pool.close().await;
+                while let Some((term, first_op, first_reply)) = queued.pop_front() {
+                    let mut batch_ops_replies = vec![(first_op, first_reply)];
+                    let mut seen_ids = HashSet::new();
+                    if let Some(k) = op_batch_key(&batch_ops_replies[0].0) {
+                        seen_ids.insert(k);
+                    }
+                    while batch_ops_replies.len() < max_batch {
+                        let Some((next_term, next_op, _)) = queued.front() else {
+                            break;
+                        };
+                        if *next_term != term {
+                            break;
+                        }
+                        let next_key = op_batch_key(next_op);
+                        if next_key.as_ref().is_some_and(|k| seen_ids.contains(k)) {
+                            break;
+                        }
+                        if let Some(k) = next_key {
+                            seen_ids.insert(k);
+                        }
+                        let (_, op, reply) = queued.pop_front().expect("checked front");
+                        batch_ops_replies.push((op, reply));
+                    }
+                    let ops: Vec<&JournalOp> = batch_ops_replies.iter().map(|(op, _)| op).collect();
+                    let outcomes = commit_batch(
+                        &write_pool,
+                        &read_pool,
+                        &holder_id,
+                        term,
+                        &ops,
+                        &active_lost_tx,
+                    )
+                    .await;
+                    pending.fetch_sub(batch_ops_replies.len(), Ordering::Relaxed);
+                    match outcomes {
+                        None => {
+                            for (_, reply) in batch_ops_replies {
+                                let _ = reply.send(CommitOutcome::Committed);
+                            }
+                        }
+                        Some(outcomes) => {
+                            for ((_, reply), outcome) in batch_ops_replies.into_iter().zip(outcomes)
+                            {
+                                let _ = reply.send(outcome);
+                            }
+                        }
+                    }
+                }
+                let _ = tokio::time::timeout(Duration::from_secs(2), write_pool.close()).await;
                 let _ = reply.send(());
                 return;
             }
@@ -1138,8 +1481,40 @@ async fn writer_loop(
 }
 
 enum SingleStmtError {
+    /// Logical/constraint SQL failure where per-op batch splitting isolates
+    /// the offending operation.
     Sql(String),
-    Transport(String),
+    /// Transport drop, timeout, lock contention, or primary failover/read-only
+    /// transition where splitting 256x would only amplify the outage.
+    Transient(String),
+}
+
+fn is_read_only_pg_error(err: &sqlx::Error) -> bool {
+    err.as_database_error()
+        .and_then(|db| db.code())
+        .is_some_and(|code| code.as_ref() == "25006")
+}
+
+fn is_transient_pg_error(err: &sqlx::Error) -> bool {
+    let Some(db) = err.as_database_error() else {
+        return true;
+    };
+    match db.code().as_deref() {
+        Some(code) => {
+            code.starts_with("08")
+                || matches!(
+                    code,
+                    "25006" // read_only_sql_transaction (PG primary demotion)
+                        | "40001" // serialization_failure
+                        | "55P03" // lock_not_available
+                        | "57014" // query_canceled / statement_timeout
+                        | "57P01" // admin_shutdown
+                        | "57P02" // crash_shutdown
+                        | "57P03" // cannot_connect_now
+                )
+        }
+        None => true,
+    }
 }
 
 async fn execute_single_statement(
@@ -1251,6 +1626,10 @@ async fn execute_single_statement(
         }
     }
 
+    let mut conn = write_pool
+        .acquire()
+        .await
+        .map_err(|err| SingleStmtError::Transient(err.to_string()))?;
     let row = sqlx::query(BATCH_WRITE_SQL)
         .bind(holder_id)
         .bind(term as i64)
@@ -1284,15 +1663,23 @@ async fn execute_single_statement(
         .bind(&wk_up_at)
         .bind(&wk_del_ns)
         .bind(&wk_del_id)
-        .fetch_one(write_pool)
-        .await
-        .map_err(|err| {
-            if err.as_database_error().is_some() {
-                SingleStmtError::Sql(err.to_string())
-            } else {
-                SingleStmtError::Transport(err.to_string())
+        .fetch_one(&mut *conn)
+        .await;
+    let row = match row {
+        Ok(row) => row,
+        Err(err) => {
+            let transient = is_transient_pg_error(&err);
+            let read_only = is_read_only_pg_error(&err);
+            if read_only {
+                let _ = conn.close().await;
             }
-        })?;
+            return Err(if transient {
+                SingleStmtError::Transient(err.to_string())
+            } else {
+                SingleStmtError::Sql(err.to_string())
+            });
+        }
+    };
 
     let lease_ok: bool = row
         .try_get("lease_ok")
@@ -1314,30 +1701,70 @@ async fn execute_single_statement(
     ))
 }
 
-async fn verify_op(pool: &PgPool, op: &JournalOp) -> Result<bool> {
-    Ok(match op {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VerifyOutcome {
+    Committed,
+    NotCommitted,
+    Fenced,
+}
+
+async fn verify_op(
+    pool: &PgPool,
+    holder_id: &str,
+    term: u64,
+    op: &JournalOp,
+) -> Result<VerifyOutcome> {
+    let still_leader: Option<i32> = sqlx::query_scalar(
+        "SELECT 1 FROM scheduler_lease
+         WHERE id = 1
+           AND holder_id = $1
+           AND generation = $2
+           AND expires_at > clock_timestamp()",
+    )
+    .bind(holder_id)
+    .bind(term as i64)
+    .fetch_optional(pool)
+    .await?;
+    if still_leader.is_none() {
+        return Ok(VerifyOutcome::Fenced);
+    }
+
+    let matched = match op {
         JournalOp::Accept(r) => {
-            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM jobs WHERE job_id = $1")
+            sqlx::query_scalar::<_, String>("SELECT spec_hash FROM jobs WHERE job_id = $1")
                 .bind(&r.job_id)
-                .fetch_one(pool)
+                .fetch_optional(pool)
                 .await?
-                > 0
+                .is_some_and(|h| h == r.spec_hash)
         }
         JournalOp::AttemptStart(r) => {
-            sqlx::query_scalar::<_, i64>("SELECT attempt_count FROM jobs WHERE job_id = $1")
-                .bind(&r.job_id)
-                .fetch_optional(pool)
-                .await?
-                .is_some_and(|c| c >= i64::from(r.attempt_number))
+            let row: Option<(i64, Option<String>)> =
+                sqlx::query_as("SELECT attempt_count, last_attempt_id FROM jobs WHERE job_id = $1")
+                    .bind(&r.job_id)
+                    .fetch_optional(pool)
+                    .await?;
+            row.is_some_and(|(c, last_attempt)| {
+                c >= i64::from(r.attempt_number)
+                    && match &r.attempt_id {
+                        Some(expected) => last_attempt.as_deref() == Some(expected.as_str()),
+                        None => true,
+                    }
+            })
         }
         JournalOp::Terminal(r) => {
-            sqlx::query_scalar::<_, String>("SELECT state FROM jobs WHERE job_id = $1")
-                .bind(&r.job_id)
-                .fetch_optional(pool)
-                .await?
-                .is_some_and(|s| s == state_text(r.state))
+            let row: Option<(String, Option<String>, Option<String>)> = sqlx::query_as(
+                "SELECT state, winning_lease_id, result_digest FROM jobs WHERE job_id = $1",
+            )
+            .bind(&r.job_id)
+            .fetch_optional(pool)
+            .await?;
+            row.is_some_and(|(s, lease, digest)| {
+                s == state_text(r.state)
+                    && lease == r.winning_lease_id
+                    && digest == r.outcome_digest
+            })
         }
-        JournalOp::Probe => false,
+        JournalOp::Probe => true,
         JournalOp::WorkerUpsert(r) => {
             let expected = serde_json::to_string(r.as_ref())?;
             sqlx::query_scalar::<_, String>(
@@ -1362,7 +1789,36 @@ async fn verify_op(pool: &PgPool, op: &JournalOp) -> Result<bool> {
             .await?
                 == 0
         }
+    };
+    Ok(if matched {
+        VerifyOutcome::Committed
+    } else {
+        VerifyOutcome::NotCommitted
     })
+}
+
+async fn verify_op_with_retry(
+    pool: &PgPool,
+    holder_id: &str,
+    term: u64,
+    op: &JournalOp,
+) -> Result<VerifyOutcome> {
+    let delays = [
+        Duration::ZERO,
+        Duration::from_millis(100),
+        Duration::from_millis(250),
+    ];
+    let mut last_err = None;
+    for delay in delays {
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
+        match verify_op(pool, holder_id, term, op).await {
+            Ok(outcome) => return Ok(outcome),
+            Err(err) => last_err = Some(err),
+        }
+    }
+    Err(last_err.expect("at least one verify attempt"))
 }
 
 #[derive(Default)]
@@ -1473,19 +1929,41 @@ async fn commit_batch_inner(
             {
                 return None;
             }
-            Some(
-                ops.iter()
-                    .map(|op| {
-                        if op_committed(op, &accepted, &started, &terminal) {
-                            CommitOutcome::Committed
-                        } else {
-                            CommitOutcome::RolledBack(
-                                "job is not open in PostgreSQL journal".into(),
-                            )
+            let mut out = Vec::with_capacity(ops.len());
+            let mut fenced = false;
+            for op in ops {
+                if op_committed(op, &accepted, &started, &terminal) {
+                    out.push(CommitOutcome::Committed);
+                    continue;
+                }
+                // A retried Terminal op may find the row already finalized with
+                // our exact outcome (e.g., an earlier timed-out commit succeeded
+                // in PostgreSQL right after client disconnect). Treating that as
+                // Committed prevents an infinite RetryTerminal degradation loop.
+                if matches!(op, JournalOp::Terminal(_)) {
+                    match verify_op(read_pool, holder_id, term, op).await {
+                        Ok(VerifyOutcome::Committed) => {
+                            out.push(CommitOutcome::Committed);
+                            continue;
                         }
-                    })
-                    .collect(),
-            )
+                        Ok(VerifyOutcome::Fenced) => {
+                            fenced = true;
+                            out.push(CommitOutcome::Fenced(
+                                "PostgreSQL scheduler lease expired or superseded".into(),
+                            ));
+                            continue;
+                        }
+                        _ => {}
+                    }
+                }
+                out.push(CommitOutcome::RolledBack(
+                    "job is not open in PostgreSQL journal".into(),
+                ));
+            }
+            if fenced {
+                signal_term_lost(active_lost_tx, term);
+            }
+            Some(out)
         }
         Err(SingleStmtError::Sql(err)) if !allow_split || ops.len() == 1 => {
             Some(vec![CommitOutcome::RolledBack(err); ops.len()])
@@ -1509,23 +1987,31 @@ async fn commit_batch_inner(
             }
             Some(out)
         }
-        Err(SingleStmtError::Transport(err)) => {
+        Err(SingleStmtError::Transient(err)) => {
             let mut out = Vec::with_capacity(ops.len());
-            let mut any_unknown = false;
+            let mut must_fence = false;
             for op in ops {
-                match verify_op(read_pool, op).await {
-                    Ok(true) => out.push(CommitOutcome::Committed),
-                    Ok(false) => out.push(CommitOutcome::RolledBack(err.clone())),
+                match verify_op_with_retry(read_pool, holder_id, term, op).await {
+                    Ok(VerifyOutcome::Committed) => out.push(CommitOutcome::Committed),
+                    Ok(VerifyOutcome::NotCommitted) => {
+                        out.push(CommitOutcome::RolledBack(err.clone()))
+                    }
+                    Ok(VerifyOutcome::Fenced) => {
+                        must_fence = true;
+                        out.push(CommitOutcome::Fenced(
+                            "PostgreSQL scheduler lease expired or superseded".into(),
+                        ));
+                    }
                     Err(verify_err) => {
-                        any_unknown = true;
+                        must_fence = true;
                         out.push(CommitOutcome::Unknown(format!(
                             "PostgreSQL write failed ({err}) and could not be verified: {verify_err:#}"
                         )));
                     }
                 }
             }
-            if any_unknown {
-                // Database connectivity lost; exit immediately so standby takes over cleanly.
+            if must_fence {
+                // Lease lost or database connectivity unrecoverable; exit so standby takes over cleanly.
                 signal_term_lost(active_lost_tx, term);
             }
             Some(out)

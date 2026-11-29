@@ -1,12 +1,14 @@
--- Schema version 4: single-leader scheduler lease, durable journal, and worker registry.
+-- Schema version 5: single-leader scheduler lease (with leader endpoint),
+-- durable journal, worker registry, and cluster runtime settings.
 CREATE TABLE IF NOT EXISTS cluster_schema (version BIGINT PRIMARY KEY);
-INSERT INTO cluster_schema VALUES (4) ON CONFLICT DO NOTHING;
+INSERT INTO cluster_schema VALUES (5) ON CONFLICT DO NOTHING;
 
 CREATE TABLE IF NOT EXISTS scheduler_lease (
     id SMALLINT PRIMARY KEY DEFAULT 1 CHECK (id = 1),
     holder_id TEXT NOT NULL,
     generation BIGINT NOT NULL,
-    expires_at TIMESTAMPTZ NOT NULL
+    expires_at TIMESTAMPTZ NOT NULL,
+    advertise_endpoint TEXT
 );
 
 CREATE TABLE IF NOT EXISTS jobs (
@@ -63,3 +65,9 @@ CREATE TABLE IF NOT EXISTS workers (
 
 CREATE INDEX IF NOT EXISTS workers_updated
     ON workers(updated_at_ms DESC);
+
+CREATE TABLE IF NOT EXISTS cluster_settings (
+    id SMALLINT PRIMARY KEY DEFAULT 1 CHECK (id = 1),
+    settings_json TEXT NOT NULL,
+    updated_at_ms BIGINT NOT NULL
+);

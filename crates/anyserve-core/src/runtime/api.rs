@@ -696,7 +696,7 @@ pub struct PoolTier {
     pub reconnect_grace: Option<Duration>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InterfacePolicy {
     pub max_queue: Option<usize>,
     pub queue_timeout: Option<Duration>,
@@ -706,7 +706,7 @@ pub struct InterfacePolicy {
 
 /// Hot-mutable operational runtime settings that can be updated live via the
 /// Console / management API without restarting the control plane.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LiveRuntimeSettings {
     pub heartbeat_interval: Duration,
     pub heartbeat_timeout: Duration,
@@ -1165,6 +1165,9 @@ pub struct PostgresConfig {
     /// Standby lease-polling interval (default 100ms).
     pub poll_interval: Duration,
     pub max_connections: u32,
+    /// Optional advertised control-plane endpoint stored in `scheduler_lease`
+    /// so standbys and operators can identify the active leader.
+    pub advertise_endpoint: Option<String>,
 }
 
 impl PostgresConfig {
@@ -1175,6 +1178,7 @@ impl PostgresConfig {
             lease_duration: Duration::from_secs(5),
             poll_interval: Duration::from_millis(100),
             max_connections: 8,
+            advertise_endpoint: None,
         }
     }
 }
@@ -1187,6 +1191,7 @@ impl std::fmt::Debug for PostgresConfig {
             .field("lease_duration", &self.lease_duration)
             .field("poll_interval", &self.poll_interval)
             .field("max_connections", &self.max_connections)
+            .field("advertise_endpoint", &self.advertise_endpoint)
             .finish()
     }
 }

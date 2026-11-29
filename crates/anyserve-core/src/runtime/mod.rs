@@ -24,7 +24,7 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use ahash::{AHashMap, AHashSet};
-use arc_swap::{ArcSwap, Guard as ArcSwapGuard};
+use arc_swap::{ArcSwap, ArcSwapOption, Guard as ArcSwapGuard};
 use futures::Stream;
 use parking_lot::{Mutex, MutexGuard};
 use pin_project_lite::pin_project;
@@ -36,13 +36,16 @@ use self::api::{
     JobView, LiveRuntimeSettings, ObjectPreview, PoolStats, RuntimeConfig, RuntimeSnapshot,
     RuntimeStats, SubmitOutcome, SubmitRequest, WorkerStats, WorkerView, codes,
 };
-use self::events::{ByteBudget, JobLog, LogSubscription, Permit};
+use self::events::{ByteBudget, JobLog, LogReadError, LogSubscription, Permit};
 use self::input::InputLog;
 use self::machine::{LeaseEnd, ms};
 use self::state::{Phase, State, TerminalPlan};
 use crate::auth::{DEFAULT_NAMESPACE, validate_namespace};
 use crate::error::RuntimeError;
-use crate::journal::{JournalBackend, Leadership, LeaseHandle, Recovery, SqliteJournal, StoredJob};
+use crate::journal::{
+    CommitOutcome, JournalBackend, Leadership, LeaseDeadline, LeaseHandle, Recovery, SqliteJournal,
+    StoredJob,
+};
 use crate::now_ms;
 
 const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(1);
@@ -190,6 +193,8 @@ pub(crate) struct Inner {
     pub(crate) lease_lost_tx: watch::Sender<bool>,
     pub(crate) stop_tx: watch::Sender<bool>,
     pub(crate) lease_handle: Mutex<Option<LeaseHandle>>,
+    pub(crate) lease_deadline: ArcSwapOption<LeaseDeadline>,
+    pub(crate) purge_in_flight: AtomicBool,
     state: Mutex<State>,
     pub(crate) journal: Option<Arc<dyn JournalBackend>>,
     pub(crate) journal_status: Mutex<JournalStatus>,
@@ -453,18 +458,60 @@ impl Inner {
             return;
         }
         let term = leadership.term;
+        let recovered_settings = leadership.recovery.live_settings_json.clone();
+        if let Some(json) = recovered_settings {
+            match serde_json::from_str::<LiveRuntimeSettings>(&json) {
+                Ok(settings) => match settings.validate(self.config.max_attempts_limit) {
+                    Ok(()) => {
+                        self.live.store(Arc::new(settings));
+                        tracing::info!("loaded cluster live runtime settings from journal");
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "ignoring invalid cluster_settings in journal");
+                    }
+                },
+                Err(error) => {
+                    tracing::warn!(%error, "failed to decode cluster_settings from journal");
+                }
+            }
+        }
         self.generation.store(term, Ordering::Release);
         {
             let mut st = self.lock();
+            if st.shutting_down {
+                drop(st);
+                let lease = leadership.lease;
+                tokio::spawn(async move {
+                    lease.relinquish().await;
+                });
+                return;
+            }
             st.generation = term;
             st.rng = term ^ 0x5DEE_CE66_D1CE_4E5B;
         }
         let pending_worker_ops = self.recover(leadership.recovery);
         let lost_rx = leadership.lease.lost();
-        *self.lease_handle.lock() = Some(leadership.lease);
-        *self.journal_status.lock() = JournalStatus::Healthy;
-        self.leader_active.store(true, Ordering::Release);
-        self.leadership_tx.send_replace(true);
+        let deadline = leadership.lease.deadline();
+        {
+            let st = self.lock();
+            if st.shutting_down
+                || *self.stop_tx.borrow()
+                || self.lease_lost.load(Ordering::Acquire)
+                || *lost_rx.borrow()
+            {
+                drop(st);
+                let lease = leadership.lease;
+                tokio::spawn(async move {
+                    lease.relinquish().await;
+                });
+                return;
+            }
+            *self.lease_handle.lock() = Some(leadership.lease);
+            self.lease_deadline.store(deadline);
+            *self.journal_status.lock() = JournalStatus::Healthy;
+            self.leader_active.store(true, Ordering::Release);
+            self.leadership_tx.send_replace(true);
+        }
         for op in pending_worker_ops {
             self.persist_worker_op(op);
         }
@@ -475,32 +522,77 @@ impl Inner {
         ));
     }
 
+    /// Lock-free hot-path leadership & local monotonic lease check for callers
+    /// that do NOT hold `self.lock()`. Synchronously fences local state if the
+    /// monotonic lease deadline has elapsed.
+    pub(crate) fn has_valid_lease_now(&self) -> bool {
+        if self.lease_lost.load(Ordering::Acquire) || !self.leader_active.load(Ordering::Acquire) {
+            return false;
+        }
+        if let Some(deadline) = self.lease_deadline.load().as_ref()
+            && deadline.is_expired()
+        {
+            self.mark_lease_lost("local monotonic leadership lease deadline expired");
+            return false;
+        }
+        true
+    }
+
+    /// Leadership & local monotonic lease check for callers already holding `st`.
+    pub(crate) fn has_valid_lease_locked(&self, st: &mut State) -> bool {
+        if st.shutting_down
+            || self.lease_lost.load(Ordering::Acquire)
+            || !self.leader_active.load(Ordering::Acquire)
+        {
+            return false;
+        }
+        if let Some(deadline) = self.lease_deadline.load().as_ref()
+            && deadline.is_expired()
+        {
+            self.mark_lease_lost_locked(st, "local monotonic leadership lease deadline expired");
+            return false;
+        }
+        true
+    }
+
     pub(crate) fn mark_lease_lost(&self, reason: &str) {
+        if self.lease_lost.load(Ordering::Acquire) {
+            return;
+        }
+        let mut st = self.lock();
+        self.mark_lease_lost_locked(&mut st, reason);
+    }
+
+    pub(crate) fn mark_lease_lost_locked(&self, st: &mut State, reason: &str) {
         if self.lease_lost.swap(true, Ordering::AcqRel) {
             return;
         }
         tracing::error!(reason = %reason, "control plane lost leadership lease; fencing local state");
         self.leader_active.store(false, Ordering::Release);
+        self.lease_deadline.store(None);
         self.leadership_tx.send_replace(false);
         self.stop_tx.send_replace(true);
         *self.journal_status.lock() = JournalStatus::Failed(reason.to_string());
-        {
-            let mut st = self.lock();
-            st.shutting_down = true;
-            for lease in st.leases.values() {
-                lease.stream.deactivate();
+        st.shutting_down = true;
+        for lease in st.leases.values() {
+            lease.stream.deactivate();
+        }
+        st.leases.clear();
+        for session in st.sessions.values_mut() {
+            session.tx = None;
+        }
+        let reason_msg = format!("control plane lost leadership: {reason}");
+        let err = RuntimeError::unavailable(reason_msg.clone());
+        for job in st.jobs.values_mut() {
+            job.log.abort(&reason_msg);
+            if let Some(input) = &job.input {
+                input.abort();
             }
-            for session in st.sessions.values_mut() {
-                session.tx = None;
+            for waiter in job.accept_waiters.drain(..).chain(job.waiters.drain(..)) {
+                let _ = waiter.send(Err(err.clone()));
             }
-            let err = RuntimeError::unavailable(format!("control plane lost leadership: {reason}"));
-            for job in st.jobs.values_mut() {
-                for waiter in job.accept_waiters.drain(..).chain(job.waiters.drain(..)) {
-                    let _ = waiter.send(Err(err.clone()));
-                }
-                for waiter in job.finish_waiters.drain(..) {
-                    let _ = waiter.send(Err(err.clone()));
-                }
+            for waiter in job.finish_waiters.drain(..) {
+                let _ = waiter.send(Err(err.clone()));
             }
         }
         self.lease_lost_tx.send_replace(true);
@@ -648,6 +740,11 @@ async fn lease_loss_watcher(
         tokio::select! {
             res = lost.changed() => {
                 if res.is_err() {
+                    if !*stop.borrow()
+                        && let Some(inner) = me.upgrade()
+                    {
+                        inner.mark_lease_lost("leadership renewal watcher terminated unexpectedly");
+                    }
                     return;
                 }
             }
@@ -691,9 +788,16 @@ async fn maintenance_loop(me: Weak<Inner>) {
         };
         inner.maintain();
         let now = now_ms();
-        if now.saturating_sub(last_purge) >= PURGE_INTERVAL_MS {
+        if inner.has_valid_lease_now()
+            && now.saturating_sub(last_purge) >= PURGE_INTERVAL_MS
+            && !inner.purge_in_flight.swap(true, Ordering::AcqRel)
+        {
             last_purge = now;
-            inner.purge().await;
+            let purge_inner = Arc::clone(&inner);
+            tokio::spawn(async move {
+                purge_inner.purge().await;
+                purge_inner.purge_in_flight.store(false, Ordering::Release);
+            });
         }
     }
 }
@@ -784,13 +888,17 @@ impl Stream for LogFollowStream {
                 .log
                 .read_after_into(*this.after, *this.track_consumed, this.pending)
             {
-                Err(oldest) if *this.skip_gaps => {
+                Err(LogReadError::CursorExpired(oldest)) if *this.skip_gaps => {
                     *this.after = oldest - 1;
                     continue;
                 }
-                Err(oldest) => {
+                Err(LogReadError::CursorExpired(oldest)) => {
                     *this.done = true;
                     return Poll::Ready(Some(Err(RuntimeError::cursor_expired(oldest))));
+                }
+                Err(LogReadError::Aborted(reason)) => {
+                    *this.done = true;
+                    return Poll::Ready(Some(Err(RuntimeError::unavailable(reason))));
                 }
                 Ok((finished, consumed_inline)) => {
                     *this.finished = finished;
@@ -811,15 +919,20 @@ impl Stream for LogFollowStream {
                 .log
                 .read_after_into(*this.after, *this.track_consumed, this.pending)
             {
-                Err(oldest) if *this.skip_gaps => {
+                Err(LogReadError::CursorExpired(oldest)) if *this.skip_gaps => {
                     this.notified.set(None);
                     *this.after = oldest - 1;
                     continue;
                 }
-                Err(oldest) => {
+                Err(LogReadError::CursorExpired(oldest)) => {
                     this.notified.set(None);
                     *this.done = true;
                     return Poll::Ready(Some(Err(RuntimeError::cursor_expired(oldest))));
+                }
+                Err(LogReadError::Aborted(reason)) => {
+                    this.notified.set(None);
+                    *this.done = true;
+                    return Poll::Ready(Some(Err(RuntimeError::unavailable(reason))));
                 }
                 Ok((finished, consumed_inline)) => {
                     *this.finished = finished;
@@ -918,12 +1031,14 @@ impl Runtime {
             Some(backend) => backend.try_acquire_leadership().await?,
             None => None,
         };
-        let generation = initial_leadership
-            .as_ref()
-            .map(|l| l.term)
-            // Without an active journal term yet, a timestamp in seconds
-            // distinguishes ephemeral runs and keeps sequences in range.
-            .unwrap_or_else(|| now_ms() / 1000);
+        let generation = match (&journal, &initial_leadership) {
+            (_, Some(l)) => l.term,
+            // Standby with a journal has not yet acquired a cluster generation.
+            (Some(_), None) => 0,
+            // Without a journal, a timestamp in seconds distinguishes ephemeral
+            // runs and keeps sequences in range.
+            (None, None) => now_ms() / 1000,
+        };
         let initially_active = journal.is_none() || initial_leadership.is_some();
         let status = if journal.is_some() {
             JournalStatus::Healthy
@@ -953,6 +1068,8 @@ impl Runtime {
             lease_lost_tx,
             stop_tx,
             lease_handle: Mutex::new(None),
+            lease_deadline: ArcSwapOption::empty(),
+            purge_in_flight: AtomicBool::new(false),
             state: Mutex::new(State {
                 generation,
                 job_index: index::JobIndex::with_pending_namespace_tracking(
@@ -1046,8 +1163,79 @@ impl Runtime {
     }
 
     pub fn is_leader_active(&self) -> bool {
-        self.inner.leader_active.load(Ordering::Acquire)
-            && !self.inner.lease_lost.load(Ordering::Acquire)
+        self.inner.has_valid_lease_now()
+    }
+
+    pub fn supports_cluster_settings(&self) -> bool {
+        self.inner
+            .journal
+            .as_ref()
+            .is_some_and(|j| j.supports_cluster_settings())
+    }
+
+    /// Persists live runtime settings to the shared cluster journal (PostgreSQL)
+    /// when supported. Returns `Ok(true)` if persisted to cluster storage, or
+    /// `Ok(false)` when using local SQLite / memory / Cloudflare backends.
+    pub async fn persist_live_settings(
+        &self,
+        settings: &LiveRuntimeSettings,
+    ) -> Result<bool, RuntimeError> {
+        self.ensure_active_leader()?;
+        let Some(journal) = &self.inner.journal else {
+            return Ok(false);
+        };
+        if !journal.supports_cluster_settings() {
+            return Ok(false);
+        }
+        let encoded = serde_json::to_string(settings)
+            .map_err(|err| RuntimeError::invalid(format!("serialize runtime settings: {err}")))?;
+        let term = self.inner.generation.load(Ordering::Acquire);
+        let outcome = journal
+            .save_cluster_settings(term, Some(&encoded))
+            .await
+            .map_err(|err| RuntimeError::unavailable(format!("{err:#}")))?;
+        match outcome {
+            CommitOutcome::Committed => Ok(true),
+            CommitOutcome::Fenced(reason) => {
+                self.inner.mark_lease_lost(&reason);
+                Err(RuntimeError::unavailable(reason))
+            }
+            CommitOutcome::RolledBack(reason) | CommitOutcome::Unknown(reason) => {
+                Err(RuntimeError::unavailable(reason))
+            }
+        }
+    }
+
+    /// Removes persisted cluster runtime settings overrides (restoring baseline).
+    pub async fn clear_persisted_live_settings(&self) -> Result<bool, RuntimeError> {
+        self.ensure_active_leader()?;
+        let Some(journal) = &self.inner.journal else {
+            return Ok(false);
+        };
+        if !journal.supports_cluster_settings() {
+            return Ok(false);
+        }
+        let term = self.inner.generation.load(Ordering::Acquire);
+        let outcome = journal
+            .save_cluster_settings(term, None)
+            .await
+            .map_err(|err| RuntimeError::unavailable(format!("{err:#}")))?;
+        match outcome {
+            CommitOutcome::Committed => Ok(true),
+            CommitOutcome::Fenced(reason) => {
+                self.inner.mark_lease_lost(&reason);
+                Err(RuntimeError::unavailable(reason))
+            }
+            CommitOutcome::RolledBack(reason) | CommitOutcome::Unknown(reason) => {
+                Err(RuntimeError::unavailable(reason))
+            }
+        }
+    }
+
+    /// Best-effort lookup of the currently active leader's advertised endpoint.
+    pub async fn leader_endpoint(&self) -> Option<String> {
+        let journal = self.inner.journal.as_ref()?;
+        journal.leader_endpoint().await
     }
 
     pub fn subscribe_leadership(&self) -> watch::Receiver<bool> {
@@ -1078,6 +1266,11 @@ impl Runtime {
         if !self.inner.leader_active.load(Ordering::Acquire) {
             return Err(RuntimeError::unavailable(
                 "control plane replica is on standby",
+            ));
+        }
+        if !self.inner.has_valid_lease_now() {
+            return Err(RuntimeError::unavailable(
+                "control plane lost its leadership lease",
             ));
         }
         Ok(())
@@ -1886,13 +2079,13 @@ impl Runtime {
         }
         let key = (namespace.to_owned(), worker_id.to_owned());
         {
-            let mut st = self.inner.lock();
+            let st = self.inner.lock();
             if st.has_live_session(namespace, worker_id) {
                 return Err(RuntimeError::conflict(format!(
                     "worker '{worker_id}' has an active session; wait until it is offline before forgetting"
                 )));
             }
-            if st.workers.remove(&key).is_none() {
+            if !st.workers.contains_key(&key) {
                 return Err(RuntimeError::not_found("worker", worker_id));
             }
         }
@@ -1918,6 +2111,12 @@ impl Runtime {
                 | crate::journal::CommitOutcome::Unknown(reason) => {
                     return Err(RuntimeError::unavailable(reason));
                 }
+            }
+        }
+        {
+            let mut st = self.inner.lock();
+            if !st.has_live_session(namespace, worker_id) {
+                st.workers.remove(&key);
             }
         }
         Ok(())
@@ -1952,7 +2151,13 @@ impl Runtime {
     }
 
     fn health_locked(&self, st: &State, journal: api::JournalHealth) -> Health {
-        let live = !self.inner.lease_lost.load(Ordering::Acquire);
+        let lease_expired_locally = self
+            .inner
+            .lease_deadline
+            .load()
+            .as_ref()
+            .is_some_and(|d| d.is_expired());
+        let live = !self.inner.lease_lost.load(Ordering::Acquire) && !lease_expired_locally;
         let active = self.inner.leader_active.load(Ordering::Acquire);
         Health {
             live,
@@ -1968,6 +2173,10 @@ impl Runtime {
     }
 
     pub fn health(&self) -> Health {
+        // Trigger synchronous local lease-expiry fencing if needed before reading health.
+        if self.inner.leader_active.load(Ordering::Acquire) {
+            let _ = self.inner.has_valid_lease_now();
+        }
         let journal = self.inner.journal_health();
         let st = self.inner.lock();
         self.health_locked(&st, journal)
@@ -2208,32 +2417,54 @@ impl Runtime {
         )
     }
 
+    /// Begins graceful draining before network listeners stop: immediately
+    /// flips readiness to `false`, stops admitting/dispatching new work, and
+    /// sends `Drain` frames to connected workers while their streams are still open.
+    pub fn begin_drain(&self) {
+        self.inner.leadership_tx.send_replace(false);
+        let mut st = self.inner.lock();
+        if st.shutting_down {
+            return;
+        }
+        st.shutting_down = true;
+        let now = now_ms();
+        let sessions: Vec<String> = st.sessions.keys().cloned().collect();
+        for session_id in sessions {
+            self.inner.send_locked(
+                &mut st,
+                &session_id,
+                anyserve_proto::v2::server_message::Msg::Drain(anyserve_proto::v2::Drain {}),
+                now,
+            );
+        }
+    }
+
     /// Stops accepting work, asks workers to drain, flushes queued commits, and
     /// relinquishes leadership so a standby can take over immediately.
     pub async fn shutdown(&self) {
+        let already_lost = self.inner.lease_lost.load(Ordering::Acquire);
         self.inner.stop_tx.send_replace(true);
+        self.begin_drain();
         self.inner.leader_active.store(false, Ordering::Release);
-        self.inner.leadership_tx.send_replace(false);
-        {
-            let mut st = self.inner.lock();
-            st.shutting_down = true;
-            let now = now_ms();
-            let sessions: Vec<String> = st.sessions.keys().cloned().collect();
-            for session_id in sessions {
-                self.inner.send_locked(
-                    &mut st,
-                    &session_id,
-                    anyserve_proto::v2::server_message::Msg::Drain(anyserve_proto::v2::Drain {}),
-                    now,
-                );
-            }
-        }
+        self.inner.lease_deadline.store(None);
         if let Some(journal) = &self.inner.journal {
-            journal.close().await;
+            if already_lost {
+                // Fenced leader: bound teardown tightly so a blackholed DB socket
+                // can never wedge process exit into a zombie state.
+                let _ = tokio::time::timeout(Duration::from_secs(2), journal.close()).await;
+            } else {
+                journal.close().await;
+            }
         }
         let lease = self.inner.lease_handle.lock().take();
         if let Some(lease) = lease {
-            lease.relinquish().await;
+            if already_lost {
+                // Dropping `LeaseHandle` stops renewal without waiting on an
+                // unreachable database to relinquish an already-lost lease.
+                drop(lease);
+            } else {
+                lease.relinquish().await;
+            }
         }
         {
             let mut st = self.inner.lock();
@@ -2458,6 +2689,7 @@ mod tests {
                             active: vec![recovered],
                             terminal: Vec::new(),
                             workers: Vec::new(),
+                            live_settings_json: None,
                         },
                         lease: LeaseHandle::new(lost_rx, move || {
                             Box::pin(async move {
@@ -2618,5 +2850,154 @@ mod tests {
             .expect("fenced write must trigger lease loss notification");
         assert!(!runtime2.health().live);
         assert!(!runtime2.health().ready);
+    }
+
+    #[tokio::test]
+    async fn local_monotonic_lease_deadline_fences_ephemeral_and_aborts_streams() {
+        use crate::journal::{BoxFuture, CommitOutcome, JournalOp, LeaseDeadline};
+        use futures::StreamExt;
+        use std::time::Instant;
+
+        struct ExpiringDeadlineBackend {
+            ttl: Duration,
+            _lost_keepalive: Mutex<Option<watch::Sender<bool>>>,
+        }
+
+        impl JournalBackend for ExpiringDeadlineBackend {
+            fn try_acquire_leadership(&self) -> BoxFuture<'_, anyhow::Result<Option<Leadership>>> {
+                let ttl = self.ttl;
+                Box::pin(async move {
+                    let (lost_tx, lost_rx) = watch::channel(false);
+                    *self._lost_keepalive.lock() = Some(lost_tx);
+                    let (stop_tx, _stop_rx) = watch::channel(false);
+                    let deadline = Arc::new(LeaseDeadline::new(Instant::now() + ttl));
+                    Ok(Some(Leadership {
+                        term: 1,
+                        recovery: Recovery {
+                            generation: 1,
+                            active: Vec::new(),
+                            terminal: Vec::new(),
+                            workers: Vec::new(),
+                            live_settings_json: None,
+                        },
+                        lease: LeaseHandle::with_deadline(lost_rx, deadline, stop_tx, || {
+                            Box::pin(async {})
+                        }),
+                    }))
+                })
+            }
+
+            fn enqueue(
+                &self,
+                _term: u64,
+                _op: JournalOp,
+            ) -> Result<oneshot::Receiver<CommitOutcome>, RuntimeError> {
+                let (tx, rx) = oneshot::channel();
+                let _ = tx.send(CommitOutcome::Committed);
+                Ok(rx)
+            }
+
+            fn spec_hash<'a>(
+                &'a self,
+                _id: &'a str,
+            ) -> BoxFuture<'a, anyhow::Result<Option<String>>> {
+                Box::pin(async { Ok(None) })
+            }
+            fn receipt<'a>(
+                &'a self,
+                _lease_id: &'a str,
+            ) -> BoxFuture<'a, anyhow::Result<Option<(String, String)>>> {
+                Box::pin(async { Ok(None) })
+            }
+            fn load_job<'a>(
+                &'a self,
+                _id: &'a str,
+                _include_outputs: bool,
+                _budget: Arc<ByteBudget>,
+            ) -> BoxFuture<'a, anyhow::Result<Option<StoredJob>>> {
+                Box::pin(async { Ok(None) })
+            }
+            fn load_job_preview<'a>(
+                &'a self,
+                _id: &'a str,
+            ) -> BoxFuture<'a, anyhow::Result<Option<(StoredJob, Vec<ObjectPreview>)>>>
+            {
+                Box::pin(async { Ok(None) })
+            }
+            fn scan_jobs<'a>(
+                &'a self,
+                _from: u64,
+                _to: u64,
+                _before: Option<(u64, String)>,
+                _ns: Option<&'a str>,
+                _limit: usize,
+            ) -> BoxFuture<'a, anyhow::Result<Vec<StoredJob>>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn purge<'a>(
+                &'a self,
+                _term: u64,
+                _before: u64,
+            ) -> BoxFuture<'a, anyhow::Result<usize>> {
+                Box::pin(async { Ok(0) })
+            }
+            fn stats(&self) -> api::JournalStats {
+                api::JournalStats::default()
+            }
+            fn close(&self) -> BoxFuture<'_, ()> {
+                Box::pin(async {})
+            }
+        }
+
+        let backend = Arc::new(ExpiringDeadlineBackend {
+            ttl: Duration::from_millis(80),
+            _lost_keepalive: Mutex::new(None),
+        });
+        let runtime = Runtime::start_with_backend(
+            RuntimeConfig::default(),
+            Some(backend as Arc<dyn JournalBackend>),
+        )
+        .await
+        .unwrap();
+
+        // While within the local monotonic lease deadline, ephemeral jobs and watch succeed.
+        let mut spec = JobSpec::default();
+        spec.demand.interface = "demo.ephemeral.v1".into();
+        spec.policy.durability = Some(Durability::Ephemeral);
+        let accepted = runtime
+            .submit(SubmitRequest {
+                spec: spec.clone(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let mut watch_stream = runtime.watch(&accepted.job.job_id, 0).unwrap();
+        let first_event = watch_stream.next().await.unwrap().unwrap();
+        assert!(matches!(first_event.kind, EventKind::Accepted));
+
+        // Sleep past the local monotonic deadline WITHOUT any async lost_tx signal.
+        tokio::time::sleep(Duration::from_millis(120)).await;
+
+        // Even ephemeral submission is synchronously fenced by the monotonic deadline!
+        let err = runtime
+            .submit(SubmitRequest {
+                spec,
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, crate::error::ErrorKind::PersistenceUnavailable);
+        assert!(!runtime.health().live);
+        assert!(!runtime.health().ready);
+
+        // The already-open Watch stream must terminate immediately with Unavailable instead of hanging!
+        let next_watch = tokio::time::timeout(Duration::from_secs(1), watch_stream.next())
+            .await
+            .expect("watch stream must wake immediately on lease loss")
+            .expect("watch stream must yield error");
+        assert_eq!(
+            next_watch.unwrap_err().kind,
+            crate::error::ErrorKind::PersistenceUnavailable
+        );
     }
 }

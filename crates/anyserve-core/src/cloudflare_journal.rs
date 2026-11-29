@@ -23,8 +23,9 @@ use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::error::RuntimeError;
 use crate::journal::{
-    BoxFuture, CommitOutcome, JournalBackend, JournalOp, Leadership, LeaseHandle, Recovery,
-    StoredJob, StoredJobPreview, StoredSpec, StoredSpecRef, decode_worker_records, state_text,
+    BoxFuture, CommitOutcome, JournalBackend, JournalOp, Leadership, LeaseDeadline, LeaseHandle,
+    Recovery, StoredJob, StoredJobPreview, StoredSpec, StoredSpecRef, decode_worker_records,
+    lease_safety_margin, state_text,
 };
 use crate::runtime::api::{
     CloudflareJournalConfig, INSPECTION_PREVIEW_BYTES, JobSpec, JobState, JournalConfig,
@@ -213,6 +214,7 @@ impl JournalBackend for CloudflareJournal {
                 active,
                 terminal: Vec::new(),
                 workers: decode_worker_records(resp.workers),
+                live_settings_json: None,
             };
 
             let (lost_tx, lost_rx) = watch::channel(false);
@@ -230,13 +232,19 @@ impl JournalBackend for CloudflareJournal {
                     .expect("stop renew slot poisoned") = Some(stop_renew_tx.clone());
             }
 
+            let safety_margin = lease_safety_margin(self.config.lease_duration);
+            let local_valid_until =
+                started + self.config.lease_duration.saturating_sub(safety_margin);
+            let lease_deadline = Arc::new(LeaseDeadline::new(local_valid_until));
+
             tokio::spawn(renew_lease_loop(
                 self.client.clone(),
                 self.endpoint.clone(),
                 self.holder_id.clone(),
                 term,
                 self.config.lease_duration,
-                started + self.config.lease_duration,
+                local_valid_until,
+                Arc::clone(&lease_deadline),
                 lost_tx,
                 stop_renew_rx,
                 #[cfg(test)]
@@ -246,12 +254,14 @@ impl JournalBackend for CloudflareJournal {
             let client = self.client.clone();
             let endpoint = self.endpoint.clone();
             let holder_id = self.holder_id.clone();
-            let lease = LeaseHandle::new(lost_rx, move || {
-                Box::pin(async move {
-                    stop_renew_tx.send_replace(true);
-                    let _ = send_relinquish(&client, &endpoint, &holder_id, term).await;
-                })
-            });
+            let stop_on_drop = stop_renew_tx.clone();
+            let lease =
+                LeaseHandle::with_deadline(lost_rx, lease_deadline, stop_on_drop, move || {
+                    Box::pin(async move {
+                        stop_renew_tx.send_replace(true);
+                        let _ = send_relinquish(&client, &endpoint, &holder_id, term).await;
+                    })
+                });
 
             Ok(Some(Leadership {
                 term,
@@ -598,10 +608,13 @@ async fn renew_lease_loop(
     term: u64,
     lease_duration: Duration,
     mut confirmed_until: Instant,
+    lease_deadline: Arc<LeaseDeadline>,
     lost_tx: watch::Sender<bool>,
     mut stop: watch::Receiver<bool>,
     #[cfg(test)] pause_renewal: Arc<std::sync::atomic::AtomicBool>,
 ) {
+    let safety_margin = lease_safety_margin(lease_duration);
+    let effective_lease = lease_duration.saturating_sub(safety_margin);
     let renew_every = Duration::from_millis((lease_duration.as_millis() as u64 * 3 / 10).max(10));
     let lease_ms = u64::try_from(lease_duration.as_millis()).unwrap_or(u64::MAX);
     let mut consecutive_failures: u32 = 0;
@@ -662,12 +675,14 @@ async fn renew_lease_loop(
 
             match res {
                 Ok(RenewResponse { ok: true }) if Instant::now() < confirmed_until => {
-                    confirmed_until = now + lease_duration;
+                    confirmed_until = now + effective_lease;
+                    lease_deadline.extend(confirmed_until);
                     consecutive_failures = 0;
                     break;
                 }
                 Ok(_) => {
                     // Explicitly lost or superseded on the Durable Object, or renewed past deadline.
+                    lease_deadline.expire_now();
                     lost_tx.send_replace(true);
                     return;
                 }
