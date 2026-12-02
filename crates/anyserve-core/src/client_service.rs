@@ -9,15 +9,19 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use anyserve_proto::v2::{self as pb, client_server::Client};
+use anyserve_proto::v2::{self as pb, client_client::ClientClient, client_server::Client};
 use futures::{Stream, StreamExt};
 use pin_project_lite::pin_project;
+use tokio::sync::mpsc;
+use tokio_stream::wrappers::ReceiverStream;
+use tonic::transport::{Channel, Endpoint};
 use tonic::{Request, Response, Status, Streaming};
 
 use crate::auth::{
     AuthPolicy, DEFAULT_NAMESPACE, NAMESPACE_HEADER, Principal, validate_namespace,
     wait_optional_credential_invalidated,
 };
+use crate::router::RuntimeRouter;
 use crate::runtime::{Runtime, api};
 
 fn request_namespace<T>(request: &Request<T>) -> Result<String, Status> {
@@ -47,13 +51,46 @@ fn merge_grpc_trace_headers(
     }
 }
 
+fn has_forward_hop<T>(request: &Request<T>) -> bool {
+    request.metadata().get("x-anyserve-hop").is_some()
+}
+
+async fn peer_client(runtime: &Runtime) -> Result<ClientClient<Channel>, Status> {
+    let endpoint = runtime
+        .leader_endpoint()
+        .await
+        .ok_or_else(|| Status::unavailable("shard leader endpoint is unavailable"))?;
+    let channel = Endpoint::from_shared(endpoint)
+        .map_err(|error| Status::unavailable(format!("invalid shard leader endpoint: {error}")))?
+        .connect()
+        .await
+        .map_err(|error| Status::unavailable(format!("connect shard leader: {error}")))?;
+    Ok(ClientClient::new(channel))
+}
+
+fn forwarded_request<T: Clone>(request: &Request<T>) -> Request<T> {
+    let mut forwarded = Request::new(request.get_ref().clone());
+    *forwarded.metadata_mut() = request.metadata().clone();
+    forwarded.metadata_mut().insert(
+        "x-anyserve-hop",
+        tonic::metadata::MetadataValue::from_static("1"),
+    );
+    forwarded
+}
+
 #[derive(Clone)]
 pub struct ClientGrpcService {
-    runtime: Runtime,
+    router: RuntimeRouter,
 }
 impl ClientGrpcService {
     pub fn new(runtime: Runtime) -> Self {
-        Self { runtime }
+        Self {
+            router: RuntimeRouter::single(runtime),
+        }
+    }
+
+    pub fn from_router(router: RuntimeRouter) -> Self {
+        Self { router }
     }
 }
 type EventStream = Pin<Box<dyn Stream<Item = Result<pb::ExecutionEvent, Status>> + Send>>;
@@ -124,11 +161,18 @@ impl Client for ClientGrpcService {
         &self,
         request: Request<pb::SubmitRequest>,
     ) -> Result<Response<pb::SubmitResponse>, Status> {
-        self.runtime.ensure_active_leader()?;
         let namespace = request_namespace(&request)?;
+        let runtime = self.router.runtime_for_namespace(&namespace);
+        if runtime.ensure_active_leader().is_err() {
+            if has_forward_hop(&request) {
+                return Err(Status::unavailable("shard peer is not the active leader"));
+            }
+            let mut client = peer_client(&runtime).await?;
+            return client.submit(forwarded_request(&request)).await;
+        }
         let (headers, _, mut inner) = request.into_parts();
         merge_grpc_trace_headers(inner.spec.as_mut(), &headers);
-        submit_request(&self.runtime, namespace, inner)
+        submit_request(&runtime, namespace, inner)
             .await
             .map(Response::new)
     }
@@ -138,12 +182,36 @@ impl Client for ClientGrpcService {
         &self,
         request: Request<Streaming<pb::InvokeRequest>>,
     ) -> Result<Response<Self::InvokeStream>, Status> {
-        self.runtime.ensure_active_leader()?;
         let namespace = request_namespace(&request)?;
+        let runtime = self.router.runtime_for_namespace(&namespace);
+        if runtime.ensure_active_leader().is_err() {
+            if has_forward_hop(&request) {
+                return Err(Status::unavailable("shard peer is not the active leader"));
+            }
+            let (metadata, extensions, mut inbound) = request.into_parts();
+            let (tx, rx) = mpsc::channel(64);
+            tokio::spawn(async move {
+                while let Ok(Some(message)) = inbound.message().await {
+                    if tx.send(message).await.is_err() {
+                        break;
+                    }
+                }
+            });
+            let mut forwarded = Request::from_parts(metadata, extensions, ReceiverStream::new(rx));
+            forwarded.metadata_mut().insert(
+                "x-anyserve-hop",
+                tonic::metadata::MetadataValue::from_static("1"),
+            );
+            let mut client = peer_client(&runtime).await?;
+            let response = client.invoke(forwarded).await?;
+            return Ok(Response::new(Box::pin(
+                response.into_inner().map(|item| item),
+            )));
+        }
         let principal = request.extensions().get::<Principal>().cloned();
         let auth = request.extensions().get::<Arc<AuthPolicy>>().cloned();
         let (headers, _, mut incoming) = request.into_parts();
-        let timeout = self.runtime.config().heartbeat_timeout;
+        let timeout = runtime.config().heartbeat_timeout;
         let first = tokio::time::timeout(timeout, incoming.message())
             .await
             .map_err(|_| Status::deadline_exceeded("no invocation Start received"))?;
@@ -164,7 +232,7 @@ impl Client for ClientGrpcService {
             ));
         }
         merge_grpc_trace_headers(start.spec.as_mut(), &headers);
-        let mut execution = start_invoke(&self.runtime, namespace, start).await?;
+        let mut execution = start_invoke(&runtime, namespace, start).await?;
         let input = execution.take_input();
         let has_credential_expiry = auth.is_some()
             && principal
@@ -222,8 +290,18 @@ impl Client for ClientGrpcService {
         &self,
         request: Request<pb::WatchRequest>,
     ) -> Result<Response<Self::WatchStream>, Status> {
-        self.runtime.ensure_active_leader()?;
         let namespace = request_namespace(&request)?;
+        let runtime = self.router.runtime_for_namespace(&namespace);
+        if runtime.ensure_active_leader().is_err() {
+            if has_forward_hop(&request) {
+                return Err(Status::unavailable("shard peer is not the active leader"));
+            }
+            let mut client = peer_client(&runtime).await?;
+            let response = client.watch(forwarded_request(&request)).await?;
+            return Ok(Response::new(Box::pin(
+                response.into_inner().map(|item| item),
+            )));
+        }
         let principal = request.extensions().get::<Principal>().cloned();
         let auth = request.extensions().get::<Arc<AuthPolicy>>().cloned();
         if let (Some(auth), Some(principal)) = (auth.as_deref(), principal.as_ref())
@@ -235,9 +313,7 @@ impl Client for ClientGrpcService {
             ));
         }
         let request = request.into_inner();
-        let mut events =
-            self.runtime
-                .watch_in(&namespace, &request.job_id, request.after_sequence)?;
+        let mut events = runtime.watch_in(&namespace, &request.job_id, request.after_sequence)?;
         if let (Some(auth), Some(principal)) = (auth, principal)
             && (principal.jti.is_some() || principal.exp.is_some())
         {
@@ -276,9 +352,16 @@ impl Client for ClientGrpcService {
         &self,
         request: Request<pb::GetJobRequest>,
     ) -> Result<Response<pb::Job>, Status> {
-        self.runtime.ensure_active_leader()?;
         let namespace = request_namespace(&request)?;
-        get_job_request(&self.runtime, &namespace, request.into_inner())
+        let runtime = self.router.runtime_for_namespace(&namespace);
+        if runtime.ensure_active_leader().is_err() {
+            if has_forward_hop(&request) {
+                return Err(Status::unavailable("shard peer is not the active leader"));
+            }
+            let mut client = peer_client(&runtime).await?;
+            return client.get_job(forwarded_request(&request)).await;
+        }
+        get_job_request(&runtime, &namespace, request.into_inner())
             .await
             .map(Response::new)
     }
@@ -286,9 +369,16 @@ impl Client for ClientGrpcService {
         &self,
         request: Request<pb::CancelRequest>,
     ) -> Result<Response<pb::Job>, Status> {
-        self.runtime.ensure_active_leader()?;
         let namespace = request_namespace(&request)?;
-        cancel_request(&self.runtime, &namespace, request.into_inner())
+        let runtime = self.router.runtime_for_namespace(&namespace);
+        if runtime.ensure_active_leader().is_err() {
+            if has_forward_hop(&request) {
+                return Err(Status::unavailable("shard peer is not the active leader"));
+            }
+            let mut client = peer_client(&runtime).await?;
+            return client.cancel(forwarded_request(&request)).await;
+        }
+        cancel_request(&runtime, &namespace, request.into_inner())
             .await
             .map(Response::new)
     }
@@ -296,9 +386,16 @@ impl Client for ClientGrpcService {
         &self,
         request: Request<pb::ListJobsRequest>,
     ) -> Result<Response<pb::ListJobsResponse>, Status> {
-        self.runtime.ensure_active_leader()?;
         let namespace = request_namespace(&request)?;
-        list_jobs_request(&self.runtime, namespace, request.into_inner())
+        let runtime = self.router.runtime_for_namespace(&namespace);
+        if runtime.ensure_active_leader().is_err() {
+            if has_forward_hop(&request) {
+                return Err(Status::unavailable("shard peer is not the active leader"));
+            }
+            let mut client = peer_client(&runtime).await?;
+            return client.list_jobs(forwarded_request(&request)).await;
+        }
+        list_jobs_request(&runtime, namespace, request.into_inner())
             .await
             .map(Response::new)
     }

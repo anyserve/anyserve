@@ -19,12 +19,13 @@ use axum::serve;
 use tokio::sync::watch;
 
 use anyserve_core::auth::AuthPolicy;
+use anyserve_core::router::RuntimeRouter;
 use anyserve_core::runtime::Runtime;
 
 use crate::serve_config::{RuntimeMode, ServeConsoleConfig};
 
 use api::{AppState, ControlPlaneStatic, runtime_mode_summary};
-use handlers::router;
+use handlers::router as console_router;
 
 #[derive(Clone, Debug)]
 pub struct ControlPlaneMetadata {
@@ -71,6 +72,7 @@ pub async fn run_server(
     .await
 }
 
+#[allow(dead_code)]
 pub async fn run_server_with_listener(
     listener: tokio::net::TcpListener,
     runtime: Runtime,
@@ -78,8 +80,32 @@ pub async fn run_server_with_listener(
     control_plane: ControlPlaneMetadata,
     runtime_mode: RuntimeMode,
     auth: Arc<AuthPolicy>,
+    shutdown: watch::Receiver<bool>,
+) -> Result<()> {
+    run_server_with_router(
+        listener,
+        RuntimeRouter::single(runtime),
+        config,
+        control_plane,
+        runtime_mode,
+        auth,
+        shutdown,
+    )
+    .await
+}
+
+pub async fn run_server_with_router(
+    listener: tokio::net::TcpListener,
+    router: RuntimeRouter,
+    config: ServeConsoleConfig,
+    control_plane: ControlPlaneMetadata,
+    runtime_mode: RuntimeMode,
+    auth: Arc<AuthPolicy>,
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<()> {
+    let runtime = router
+        .runtime_for_shard(0)
+        .expect("runtime router always contains shard zero");
     let console_listen = listener
         .local_addr()
         .map(|local| local.to_string())
@@ -87,6 +113,7 @@ pub async fn run_server_with_listener(
 
     let state = AppState {
         runtime,
+        router,
         auth,
         revocation_sync_ok: control_plane.revocation_sync_ok,
         allowed_origins: Arc::new(
@@ -109,7 +136,7 @@ pub async fn run_server_with_listener(
         settings: settings::SettingsStore::new(control_plane.settings_path),
     };
 
-    serve(listener, router(state))
+    serve(listener, console_router(state))
         .with_graceful_shutdown(async move {
             let _ = shutdown.changed().await;
         })

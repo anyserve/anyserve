@@ -10,6 +10,7 @@ use std::time::Duration;
 use anyserve_client::ExecutionClient;
 use anyserve_client::execution::{Attempt as ClientAttempt, WorkerSession};
 use anyserve_proto::v2 as pb;
+use anyserve_proto::v2::client_client::ClientClient;
 use anyserve_proto::v2::client_server::ClientServer;
 use bytes::Bytes;
 use futures::StreamExt;
@@ -19,7 +20,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::Code;
-use tonic::transport::Server;
+use tonic::transport::{Endpoint, Server};
 
 use super::PgJournal;
 use crate::client_service::ClientGrpcService;
@@ -825,6 +826,108 @@ async fn postgres_standby_gate_and_graceful_relinquish_takeover() {
 
     worker_handle.abort();
     standby.runtime.shutdown().await;
+    schema.drop_schema().await;
+}
+
+#[tokio::test]
+#[ignore = "requires ANYSERVE_TEST_POSTGRES_URL"]
+async fn postgres_standby_forwards_client_unary_to_advertised_leader() {
+    let schema = TestSchema::create("pg_forward").await;
+    let cfg1 = schema.journal_config(4_000, 50);
+    let cfg2 = schema.journal_config(4_000, 50);
+    let cp1 = start_grpc(
+        Runtime::start(RuntimeConfig {
+            journal: Some(cfg1),
+            ..Default::default()
+        })
+        .await
+        .unwrap(),
+    )
+    .await;
+    let cp2 = start_grpc(
+        Runtime::start(RuntimeConfig {
+            journal: Some(cfg2),
+            ..Default::default()
+        })
+        .await
+        .unwrap(),
+    )
+    .await;
+    let (leader, standby) = if cp1.runtime.is_leader_active() {
+        (&cp1, &cp2)
+    } else {
+        (&cp2, &cp1)
+    };
+    let pool = PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&schema.url)
+        .await
+        .unwrap();
+    sqlx::query(&format!(
+        "UPDATE \"{}\".scheduler_lease SET advertise_endpoint = $1 WHERE id = 1",
+        schema.schema
+    ))
+    .bind(&leader.endpoint)
+    .execute(&pool)
+    .await
+    .unwrap();
+    pool.close().await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    let mut client = ExecutionClient::connect(&standby.endpoint).await.unwrap();
+    let response = client
+        .submit(
+            Some("forwarded-job".into()),
+            pb::JobSpec {
+                demand: Some(pb::Demand {
+                    interface: "forward.v1".into(),
+                    ..Default::default()
+                }),
+                policy: Some(pb::ExecutionPolicy {
+                    durability: pb::Durability::Durable as i32,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(response.created);
+    assert!(leader.runtime.get_job("forwarded-job", false).await.is_ok());
+    let mut forwarded_worker = WorkerSession::connect(
+        &standby.endpoint,
+        None,
+        pb::Hello {
+            worker_id: "forwarded-worker".into(),
+            interfaces: vec!["forward.v1".into()],
+            max_concurrency: 1,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        forwarded_worker
+            .messages
+            .message()
+            .await
+            .unwrap()
+            .unwrap()
+            .msg,
+        Some(pb::server_message::Msg::Welcome(_))
+    ));
+    let channel = Endpoint::from_shared(standby.endpoint.clone())
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let mut peer_client = ClientClient::new(channel);
+    let invoke_error = peer_client
+        .invoke(tokio_stream::iter([pb::InvokeRequest { msg: None }]))
+        .await
+        .unwrap_err();
+    assert_eq!(invoke_error.code(), Code::InvalidArgument);
+    cp1.runtime.shutdown().await;
+    cp2.runtime.shutdown().await;
     schema.drop_schema().await;
 }
 
@@ -1679,5 +1782,175 @@ async fn postgres_dropped_lease_handle_stops_renewal_loop_cleanly() {
     l2.lease.relinquish().await;
     j2.close().await;
     j1.close().await;
+    schema.drop_schema().await;
+}
+
+#[tokio::test]
+#[ignore = "requires ANYSERVE_TEST_POSTGRES_URL"]
+async fn postgres_v6_shards_isolate_leases_and_durable_rows() {
+    let schema = TestSchema::create("v6_shards").await;
+    let mut cfg0 = schema.journal_config(3_000, 50);
+    let pg0 = cfg0.postgres.as_mut().unwrap();
+    pg0.shard_count = 2;
+    pg0.shard_id = 0;
+    pg0.advertise_endpoint = Some("http://shard-0:50052".into());
+    let mut cfg1 = schema.journal_config(3_000, 50);
+    let pg1 = cfg1.postgres.as_mut().unwrap();
+    pg1.shard_count = 2;
+    pg1.shard_id = 1;
+    pg1.advertise_endpoint = Some("http://shard-1:50052".into());
+
+    let (journal0, journal1) = tokio::join!(
+        PgJournal::open_concrete(&cfg0),
+        PgJournal::open_concrete(&cfg1),
+    );
+    let journal0 = journal0.unwrap();
+    let journal1 = journal1.unwrap();
+    let leader0 = journal0.try_acquire_leadership().await.unwrap().unwrap();
+    let leader1 = journal1.try_acquire_leadership().await.unwrap().unwrap();
+    assert_eq!(leader0.term, 2);
+    assert_eq!(leader1.term, 2);
+
+    let mut names = [String::new(), String::new()];
+    for index in 0..10_000 {
+        let namespace = format!("v6-tenant-{index}");
+        let shard = crate::sharding::shard_of(&namespace, 2) as usize;
+        if names[shard].is_empty() {
+            names[shard] = namespace;
+        }
+        if names.iter().all(|name| !name.is_empty()) {
+            break;
+        }
+    }
+    assert!(names.iter().all(|name| !name.is_empty()));
+
+    for (journal, leader, namespace, shard_id) in [
+        (&journal0, &leader0, &names[0], 0_u32),
+        (&journal1, &leader1, &names[1], 1_u32),
+    ] {
+        let job_id = crate::runtime::identity::encode_scoped_id(namespace, "job-1");
+        let op = JournalOp::Accept(Box::new(crate::journal::AcceptRecord {
+            job_id: job_id.clone(),
+            spec_hash: format!("hash-{shard_id}"),
+            spec: Arc::new(JobSpec::default()),
+            max_attempts: 1,
+            created_at_ms: crate::now_ms(),
+        }));
+        let reply = journal.enqueue(leader.term, op).unwrap();
+        assert_eq!(reply.await.unwrap(), CommitOutcome::Committed);
+        assert_eq!(
+            journal.spec_hash(&job_id).await.unwrap(),
+            Some(format!("hash-{shard_id}"))
+        );
+    }
+
+    let pool = PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&schema.url)
+        .await
+        .unwrap();
+    let rows: Vec<(String, i32)> = sqlx::query_as(&format!(
+        "SELECT namespace, shard_id FROM \"{}\".jobs ORDER BY namespace",
+        schema.schema
+    ))
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().any(|(_, shard)| *shard == 0));
+    assert!(rows.iter().any(|(_, shard)| *shard == 1));
+    pool.close().await;
+
+    assert_eq!(
+        journal0
+            .save_cluster_settings(leader0.term, Some("{}"))
+            .await
+            .unwrap(),
+        CommitOutcome::Committed
+    );
+    assert_eq!(
+        journal0
+            .save_cluster_settings(leader0.term, None)
+            .await
+            .unwrap(),
+        CommitOutcome::Committed
+    );
+    let version = journal0.cluster_settings_version().await.unwrap().unwrap();
+    assert_eq!(
+        journal0
+            .save_cluster_settings_if_version(leader0.term, Some("{}"), Some(version))
+            .await
+            .unwrap(),
+        CommitOutcome::Committed
+    );
+    assert!(matches!(
+        journal0
+            .save_cluster_settings_if_version(leader0.term, Some("{}"), Some(version))
+            .await
+            .unwrap(),
+        CommitOutcome::RolledBack(reason) if reason.contains("version conflict")
+    ));
+
+    leader0.lease.relinquish().await;
+    leader1.lease.relinquish().await;
+    journal0.close().await;
+    journal1.close().await;
+    let reopened = PgJournal::open_concrete(&cfg0).await.unwrap();
+    let reopened_leader = reopened.try_acquire_leadership().await.unwrap().unwrap();
+    reopened_leader.lease.relinquish().await;
+    reopened.close().await;
+    schema.drop_schema().await;
+}
+
+#[tokio::test]
+#[ignore = "requires ANYSERVE_TEST_POSTGRES_URL"]
+async fn postgres_v5_to_v6_backfills_namespace_shards_after_stop_write() {
+    let schema = TestSchema::create("v5_to_v6_shards").await;
+    let mut legacy_cfg = schema.journal_config(3_000, 50);
+    legacy_cfg.postgres.as_mut().unwrap().shard_count = 1;
+    let legacy = PgJournal::open_concrete(&legacy_cfg).await.unwrap();
+    let legacy_leader = legacy.try_acquire_leadership().await.unwrap().unwrap();
+    let namespace = (0..10_000)
+        .map(|index| format!("legacy-tenant-{index}"))
+        .find(|namespace| crate::sharding::shard_of(namespace, 2) == 1)
+        .unwrap();
+    let job_id = crate::runtime::identity::encode_scoped_id(&namespace, "legacy-job");
+    let reply = legacy
+        .enqueue(
+            legacy_leader.term,
+            JournalOp::Accept(Box::new(crate::journal::AcceptRecord {
+                job_id: job_id.clone(),
+                spec_hash: "legacy-hash".into(),
+                spec: Arc::new(JobSpec::default()),
+                max_attempts: 1,
+                created_at_ms: crate::now_ms(),
+            })),
+        )
+        .unwrap();
+    assert_eq!(reply.await.unwrap(), CommitOutcome::Committed);
+    legacy_leader.lease.relinquish().await;
+    legacy.close().await;
+
+    let mut sharded_cfg = schema.journal_config(3_000, 50);
+    let pg = sharded_cfg.postgres.as_mut().unwrap();
+    pg.shard_count = 2;
+    pg.shard_id = 0;
+    let sharded = PgJournal::open_concrete(&sharded_cfg).await.unwrap();
+    let pool = PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&schema.url)
+        .await
+        .unwrap();
+    let stored: i32 = sqlx::query_scalar(&format!(
+        "SELECT shard_id FROM \"{}\".jobs WHERE job_id = $1",
+        schema.schema
+    ))
+    .bind(&job_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(stored, 1);
+    pool.close().await;
+    sharded.close().await;
     schema.drop_schema().await;
 }

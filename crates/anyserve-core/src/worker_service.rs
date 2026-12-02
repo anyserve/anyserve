@@ -8,35 +8,62 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyserve_proto::v2::{self as pb, worker_server::Worker};
+use anyserve_proto::v2::{self as pb, worker_client::WorkerClient, worker_server::Worker};
 use bytes::{Bytes, BytesMut};
 use futures::{Stream, StreamExt};
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
+use tonic::transport::{Channel, Endpoint};
 use tonic::{Request, Response, Status, Streaming};
 
 use crate::auth::{
     AuthPolicy, DEFAULT_NAMESPACE, NAMESPACE_HEADER, Principal, Role, validate_namespace,
 };
 use crate::error::ErrorKind;
+use crate::router::RuntimeRouter;
 use crate::runtime::Runtime;
 use crate::runtime::api::{ErrorInfo, Limits, Metadata, Object, codes};
 use crate::runtime::events::{ByteBudget, Permit, budgeted_bytes};
 use crate::runtime::input::InputStatus;
 use crate::runtime::state::FinishStatus;
 use crate::runtime::worker::{AttemptLink, AttemptOutcome, InputPlan, WorkerOpenError};
+use crate::sharding::{parse_lease_shard_prefix, shard_of};
 
 type ResponseStream<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send>>;
 
+fn has_forward_hop<T>(request: &Request<T>) -> bool {
+    request.metadata().get("x-anyserve-hop").is_some()
+}
+
+async fn peer_worker_client(runtime: &Runtime) -> Result<WorkerClient<Channel>, Status> {
+    let endpoint = runtime
+        .leader_endpoint()
+        .await
+        .ok_or_else(|| Status::unavailable("shard leader endpoint is unavailable"))?;
+    let channel = Endpoint::from_shared(endpoint)
+        .map_err(|error| Status::unavailable(format!("invalid shard leader endpoint: {error}")))?
+        .connect()
+        .await
+        .map_err(|error| Status::unavailable(format!("connect shard leader: {error}")))?;
+    Ok(WorkerClient::new(channel))
+}
+
 pub struct WorkerGrpcService {
-    runtime: Runtime,
+    router: RuntimeRouter,
     default_auth: AuthPolicy,
 }
 
 impl WorkerGrpcService {
     pub fn new(runtime: Runtime) -> Self {
         Self {
-            runtime,
+            router: RuntimeRouter::single(runtime),
+            default_auth: AuthPolicy::default(),
+        }
+    }
+
+    pub fn from_router(router: RuntimeRouter) -> Self {
+        Self {
+            router,
             default_auth: AuthPolicy::default(),
         }
     }
@@ -44,6 +71,12 @@ impl WorkerGrpcService {
     /// The tonic server with message limits matching the runtime's budgets.
     pub fn server(runtime: Runtime) -> pb::worker_server::WorkerServer<Self> {
         pb::worker_server::WorkerServer::new(Self::new(runtime))
+            .max_decoding_message_size(anyserve_proto::MAX_MESSAGE_SIZE)
+            .max_encoding_message_size(anyserve_proto::MAX_MESSAGE_SIZE)
+    }
+
+    pub fn server_from_router(router: RuntimeRouter) -> pb::worker_server::WorkerServer<Self> {
+        pb::worker_server::WorkerServer::new(Self::from_router(router))
             .max_decoding_message_size(anyserve_proto::MAX_MESSAGE_SIZE)
             .max_encoding_message_size(anyserve_proto::MAX_MESSAGE_SIZE)
     }
@@ -115,11 +148,45 @@ impl Worker for WorkerGrpcService {
         &self,
         request: Request<Streaming<pb::WorkerMessage>>,
     ) -> Result<Response<Self::SessionStream>, Status> {
-        self.runtime.ensure_active_leader()?;
         let principal = worker_principal(&request)?;
+        let runtime = self.router.runtime_for_namespace(&principal.namespace);
+        if runtime.ensure_active_leader().is_err() {
+            if has_forward_hop(&request) {
+                return Err(Status::unavailable("shard peer is not the active leader"));
+            }
+            let timeout = runtime.config().heartbeat_timeout;
+            let (metadata, extensions, mut inbound) = request.into_parts();
+            let hello = match tokio::time::timeout(timeout, inbound.message()).await {
+                Ok(Ok(Some(message))) => message,
+                Ok(Ok(None)) => return Err(Status::invalid_argument("no Hello received")),
+                Ok(Err(status)) => return Err(status),
+                Err(_) => return Err(Status::deadline_exceeded("no Hello received")),
+            };
+            let (tx, rx) = mpsc::channel(64);
+            tx.send(hello)
+                .await
+                .map_err(|_| Status::unavailable("peer worker stream closed"))?;
+            tokio::spawn(async move {
+                while let Ok(Some(message)) = inbound.message().await {
+                    if tx.send(message).await.is_err() {
+                        break;
+                    }
+                }
+            });
+            let mut forwarded = Request::from_parts(metadata, extensions, ReceiverStream::new(rx));
+            forwarded.metadata_mut().insert(
+                "x-anyserve-hop",
+                tonic::metadata::MetadataValue::from_static("1"),
+            );
+            let mut client = peer_worker_client(&runtime).await?;
+            let response = client.session(forwarded).await?;
+            return Ok(Response::new(Box::pin(
+                response.into_inner().map(|item| item),
+            )));
+        }
         let auth = request.extensions().get::<Arc<AuthPolicy>>().cloned();
         let mut inbound = request.into_inner();
-        let timeout = self.runtime.config().heartbeat_timeout;
+        let timeout = runtime.config().heartbeat_timeout;
         let hello = match tokio::time::timeout(timeout, inbound.message()).await {
             Ok(Ok(Some(pb::WorkerMessage {
                 msg: Some(pb::worker_message::Msg::Hello(hello)),
@@ -128,12 +195,12 @@ impl Worker for WorkerGrpcService {
             Ok(Err(status)) => return Err(status),
             Err(_) => return Err(Status::deadline_exceeded("no Hello received")),
         };
-        let handle = self.runtime.open_session_for(
+        let handle = runtime.open_session_for(
             hello,
             principal,
             auth.as_deref().unwrap_or(&self.default_auth),
         )?;
-        let runtime = self.runtime.clone();
+        let runtime = runtime.clone();
         let (session_id, connection) = (handle.session_id.clone(), handle.connection);
         let (closed_tx, mut closed_rx) = tokio::sync::oneshot::channel::<()>();
         tokio::spawn(async move {
@@ -197,11 +264,45 @@ impl Worker for WorkerGrpcService {
         &self,
         request: Request<Streaming<pb::AttemptUp>>,
     ) -> Result<Response<Self::AttemptStream>, Status> {
-        self.runtime.ensure_active_leader()?;
         let principal = worker_principal(&request)?;
+        let runtime = self.router.runtime_for_namespace(&principal.namespace);
+        if runtime.ensure_active_leader().is_err() {
+            if has_forward_hop(&request) {
+                return Err(Status::unavailable("shard peer is not the active leader"));
+            }
+            let timeout = runtime.config().heartbeat_timeout;
+            let (metadata, extensions, mut inbound) = request.into_parts();
+            let open = match tokio::time::timeout(timeout, inbound.message()).await {
+                Ok(Ok(Some(message))) => message,
+                Ok(Ok(None)) => return Err(Status::invalid_argument("no Open received")),
+                Ok(Err(status)) => return Err(status),
+                Err(_) => return Err(Status::deadline_exceeded("no Open received")),
+            };
+            let (tx, rx) = mpsc::channel(64);
+            tx.send(open)
+                .await
+                .map_err(|_| Status::unavailable("peer worker stream closed"))?;
+            tokio::spawn(async move {
+                while let Ok(Some(message)) = inbound.message().await {
+                    if tx.send(message).await.is_err() {
+                        break;
+                    }
+                }
+            });
+            let mut forwarded = Request::from_parts(metadata, extensions, ReceiverStream::new(rx));
+            forwarded.metadata_mut().insert(
+                "x-anyserve-hop",
+                tonic::metadata::MetadataValue::from_static("1"),
+            );
+            let mut client = peer_worker_client(&runtime).await?;
+            let response = client.attempt(forwarded).await?;
+            return Ok(Response::new(Box::pin(
+                response.into_inner().map(|item| item),
+            )));
+        }
         let auth = request.extensions().get::<Arc<AuthPolicy>>().cloned();
         let mut inbound = request.into_inner();
-        let timeout = self.runtime.config().heartbeat_timeout;
+        let timeout = runtime.config().heartbeat_timeout;
         let open = match tokio::time::timeout(timeout, inbound.message()).await {
             Ok(Ok(Some(pb::AttemptUp {
                 msg: Some(pb::attempt_up::Msg::Open(open)),
@@ -215,8 +316,20 @@ impl Worker for WorkerGrpcService {
             Err(_) => return Err(Status::deadline_exceeded("no Open received")),
         };
         let (tx, rx) = mpsc::channel::<Result<pb::AttemptDown, Status>>(64);
-        let (link, resume_from) = match self
-            .runtime
+        if let Some(prefix_shard) = parse_lease_shard_prefix(&open.lease_id)
+            && (prefix_shard >= self.router.shard_count()
+                || prefix_shard != shard_of(&principal.namespace, self.router.shard_count()))
+        {
+            let _ = tx
+                .send(Ok(finished(
+                    pb::attempt_finished::Status::Fenced,
+                    "lease is not active in this generation and has no recorded outcome",
+                )))
+                .await;
+            tokio::spawn(drain(inbound, timeout));
+            return Ok(Response::new(Box::pin(ReceiverStream::new(rx))));
+        }
+        let (link, resume_from) = match runtime
             .open_attempt_for(
                 &principal,
                 auth.as_deref().unwrap_or(&self.default_auth),
@@ -246,7 +359,7 @@ impl Worker for WorkerGrpcService {
                 terminal_replay: matches!(link, AttemptLink::Replay { .. }),
             }))))
             .await;
-        let limits = self.runtime.config().limits;
+        let limits = runtime.config().limits;
         let link = match link {
             AttemptLink::Live {
                 lease_id,
@@ -271,7 +384,7 @@ impl Worker for WorkerGrpcService {
             replay => replay,
         };
         tokio::spawn(receive_uploads(
-            self.runtime.clone(),
+            runtime.clone(),
             link,
             inbound,
             tx,

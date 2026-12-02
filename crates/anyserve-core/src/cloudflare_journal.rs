@@ -25,7 +25,7 @@ use crate::error::RuntimeError;
 use crate::journal::{
     BoxFuture, CommitOutcome, JournalBackend, JournalOp, Leadership, LeaseDeadline, LeaseHandle,
     Recovery, StoredJob, StoredJobPreview, StoredSpec, StoredSpecRef, decode_worker_records,
-    lease_safety_margin, state_text,
+    lease_clock_nanos, lease_safety_margin, state_text,
 };
 use crate::runtime::api::{
     CloudflareJournalConfig, INSPECTION_PREVIEW_BYTES, JobSpec, JobState, JournalConfig,
@@ -644,7 +644,7 @@ async fn renew_lease_loop(
         if *stop.borrow() {
             return;
         }
-        if Instant::now() >= confirmed_until {
+        if lease_deadline.is_expired() || Instant::now() >= confirmed_until {
             lost_tx.send_replace(true);
             return;
         }
@@ -654,7 +654,8 @@ async fn renew_lease_loop(
                 return;
             }
             let now = Instant::now();
-            if now >= confirmed_until {
+            let started_ns = lease_clock_nanos();
+            if lease_deadline.is_expired() || now >= confirmed_until {
                 lost_tx.send_replace(true);
                 return;
             }
@@ -674,9 +675,16 @@ async fn renew_lease_loop(
             .await;
 
             match res {
-                Ok(RenewResponse { ok: true }) if Instant::now() < confirmed_until => {
+                Ok(RenewResponse { ok: true })
+                    if !lease_deadline.is_expired()
+                        && lease_clock_nanos()
+                            < started_ns.saturating_add(
+                                u64::try_from(effective_lease.as_nanos()).unwrap_or(u64::MAX),
+                            )
+                        && Instant::now() < confirmed_until =>
+                {
                     confirmed_until = now + effective_lease;
-                    lease_deadline.extend(confirmed_until);
+                    lease_deadline.extend_from_nanos(started_ns, effective_lease);
                     consecutive_failures = 0;
                     break;
                 }
@@ -694,7 +702,7 @@ async fn renew_lease_loop(
                 Err(err) => {
                     consecutive_failures = consecutive_failures.saturating_add(1);
                     let now = Instant::now();
-                    if now >= confirmed_until {
+                    if lease_deadline.is_expired() || now >= confirmed_until {
                         tracing::error!(
                             consecutive_failures,
                             error = %err.message,

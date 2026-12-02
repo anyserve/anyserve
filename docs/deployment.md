@@ -41,6 +41,10 @@ schema = "anyserve"
 lease_duration_ms = 5000
 poll_interval_ms = 100
 max_connections = 8
+# Optional read replica URL environment variable for cold reads.
+# read_url_env = "ANYSERVE_READ_DATABASE_URL"
+# Optional Stage 1 virtual-shard mode. Use the same value on every replica.
+# shard_count = 16
 ```
 
 Provide the PostgreSQL URL through `ANYSERVE_DATABASE_URL`, preferably from a
@@ -53,6 +57,14 @@ pooling remain database responsibilities. Schema v5 (`scheduler_lease`, `jobs`,
 place automatically; legacy v1/v2 releases must drain and recreate the schema
 before upgrading. See [HA Architecture Guide](ha-architecture.md) for the full
 fencing analysis and comparison with Redis/Raft/sharded topologies.
+
+For Stage 1 virtual shards, start every control-plane instance with the same
+`--shards COUNT` value, for example `--shards 16`. A v5 schema upgrade creates
+the v6 shard columns with one shard. Changing an existing cluster from one
+shard to many requires an offline reshard operation. New shard-enabled
+deployments use one PostgreSQL lease row and one Runtime per virtual shard.
+See [the distributed sharding design](distributed-sharding-design.md) for the
+namespace routing and per-shard fencing contract.
 
 Exactly one instance holds the single-row `scheduler_lease` (`generation`
 fencing token + database `clock_timestamp()` expiry + optional `advertise_endpoint`)

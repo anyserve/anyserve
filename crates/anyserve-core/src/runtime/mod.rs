@@ -1166,6 +1166,30 @@ impl Runtime {
         self.inner.has_valid_lease_now()
     }
 
+    pub fn lease_lost(&self) -> bool {
+        self.inner.lease_lost.load(Ordering::Acquire)
+    }
+
+    pub fn shard_id(&self) -> u32 {
+        self.inner
+            .config
+            .journal
+            .as_ref()
+            .and_then(|journal| journal.postgres.as_ref())
+            .map(|postgres| postgres.shard_id)
+            .unwrap_or(0)
+    }
+
+    pub fn shard_count(&self) -> u32 {
+        self.inner
+            .config
+            .journal
+            .as_ref()
+            .and_then(|journal| journal.postgres.as_ref())
+            .map(|postgres| postgres.shard_count)
+            .unwrap_or(1)
+    }
+
     pub fn supports_cluster_settings(&self) -> bool {
         self.inner
             .journal
@@ -1180,6 +1204,14 @@ impl Runtime {
         &self,
         settings: &LiveRuntimeSettings,
     ) -> Result<bool, RuntimeError> {
+        self.persist_live_settings_if_version(settings, None).await
+    }
+
+    pub async fn persist_live_settings_if_version(
+        &self,
+        settings: &LiveRuntimeSettings,
+        expected_version: Option<u64>,
+    ) -> Result<bool, RuntimeError> {
         self.ensure_active_leader()?;
         let Some(journal) = &self.inner.journal else {
             return Ok(false);
@@ -1191,7 +1223,7 @@ impl Runtime {
             .map_err(|err| RuntimeError::invalid(format!("serialize runtime settings: {err}")))?;
         let term = self.inner.generation.load(Ordering::Acquire);
         let outcome = journal
-            .save_cluster_settings(term, Some(&encoded))
+            .save_cluster_settings_if_version(term, Some(&encoded), expected_version)
             .await
             .map_err(|err| RuntimeError::unavailable(format!("{err:#}")))?;
         match outcome {
@@ -1199,6 +1231,9 @@ impl Runtime {
             CommitOutcome::Fenced(reason) => {
                 self.inner.mark_lease_lost(&reason);
                 Err(RuntimeError::unavailable(reason))
+            }
+            CommitOutcome::RolledBack(reason) if reason.contains("version conflict") => {
+                Err(RuntimeError::conflict(reason))
             }
             CommitOutcome::RolledBack(reason) | CommitOutcome::Unknown(reason) => {
                 Err(RuntimeError::unavailable(reason))
@@ -1208,6 +1243,13 @@ impl Runtime {
 
     /// Removes persisted cluster runtime settings overrides (restoring baseline).
     pub async fn clear_persisted_live_settings(&self) -> Result<bool, RuntimeError> {
+        self.clear_persisted_live_settings_if_version(None).await
+    }
+
+    pub async fn clear_persisted_live_settings_if_version(
+        &self,
+        expected_version: Option<u64>,
+    ) -> Result<bool, RuntimeError> {
         self.ensure_active_leader()?;
         let Some(journal) = &self.inner.journal else {
             return Ok(false);
@@ -1217,7 +1259,7 @@ impl Runtime {
         }
         let term = self.inner.generation.load(Ordering::Acquire);
         let outcome = journal
-            .save_cluster_settings(term, None)
+            .save_cluster_settings_if_version(term, None, expected_version)
             .await
             .map_err(|err| RuntimeError::unavailable(format!("{err:#}")))?;
         match outcome {
@@ -1226,10 +1268,62 @@ impl Runtime {
                 self.inner.mark_lease_lost(&reason);
                 Err(RuntimeError::unavailable(reason))
             }
+            CommitOutcome::RolledBack(reason) if reason.contains("version conflict") => {
+                Err(RuntimeError::conflict(reason))
+            }
             CommitOutcome::RolledBack(reason) | CommitOutcome::Unknown(reason) => {
                 Err(RuntimeError::unavailable(reason))
             }
         }
+    }
+
+    pub async fn cluster_settings_version(&self) -> Result<Option<u64>, RuntimeError> {
+        let Some(journal) = &self.inner.journal else {
+            return Ok(None);
+        };
+        journal
+            .cluster_settings_version()
+            .await
+            .map_err(|error| RuntimeError::unavailable(format!("read settings version: {error:#}")))
+    }
+
+    pub async fn refresh_persisted_live_settings(&self) -> Result<bool, RuntimeError> {
+        let Some(journal) = &self.inner.journal else {
+            return Ok(false);
+        };
+        let Some(encoded) = journal.load_cluster_settings().await.map_err(|error| {
+            RuntimeError::unavailable(format!("read persisted settings: {error:#}"))
+        })?
+        else {
+            return Ok(false);
+        };
+        let settings: LiveRuntimeSettings = serde_json::from_str(&encoded).map_err(|error| {
+            RuntimeError::unavailable(format!("decode persisted settings: {error}"))
+        })?;
+        self.update_live_settings(settings)?;
+        Ok(true)
+    }
+
+    pub async fn handoff_to(&self, target: &str) -> Result<(), RuntimeError> {
+        self.ensure_active_leader()?;
+        let Some(journal) = &self.inner.journal else {
+            return Err(RuntimeError::unavailable(
+                "shard handoff requires a durable journal",
+            ));
+        };
+        let term = self.inner.generation.load(Ordering::Acquire);
+        let accepted = journal
+            .handoff(term, target)
+            .await
+            .map_err(|error| RuntimeError::unavailable(format!("handoff shard: {error:#}")))?;
+        if !accepted {
+            return Err(RuntimeError::stale(
+                "shard handoff was not accepted by the current lease",
+            ));
+        }
+        self.inner.mark_lease_lost("shard handoff requested");
+        self.shutdown().await;
+        Ok(())
     }
 
     /// Best-effort lookup of the currently active leader's advertised endpoint.
@@ -1651,8 +1745,19 @@ impl Runtime {
             match runtime.get_job_in(&ns, &raw, true).await {
                 Err(error) => yield Err(error),
                 Ok(job) => {
-                    for event in runtime.replayed_events(&job, after_sequence) {
-                        yield Ok(event);
+                    if !job.state.is_terminal() {
+                        yield Err(RuntimeError::unavailable(
+                            "job is active but its event log is not retained",
+                        ));
+                        return;
+                    }
+                    match runtime.replayed_events(&job, after_sequence) {
+                        Ok(events) => {
+                            for event in events {
+                                yield Ok(event);
+                            }
+                        }
+                        Err(error) => yield Err(error),
                     }
                 }
             }
@@ -1704,7 +1809,12 @@ impl Runtime {
             return Err(RuntimeError::not_found("job", job_id));
         }
         let job = self.get_job_in(ns, job_id, true).await?;
-        Ok((self.replayed_events(&job, after_sequence), true))
+        if !job.state.is_terminal() {
+            return Err(RuntimeError::unavailable(
+                "job is active but its event log is not retained",
+            ));
+        }
+        Ok((self.replayed_events(&job, after_sequence)?, true))
     }
 
     /// The specification of a job held in memory. Inputs and params are
@@ -1724,12 +1834,19 @@ impl Runtime {
     }
 
     /// Acceptance and outcome of a job known only to the journal.
-    fn replayed_events(&self, job: &JobView, after_sequence: u64) -> Vec<ExecutionEvent> {
+    fn replayed_events(
+        &self,
+        job: &JobView,
+        after_sequence: u64,
+    ) -> Result<Vec<ExecutionEvent>, RuntimeError> {
         // Finished takes the generation's last sequence: above anything the
         // job's live log handed out, below the next generation.
         let base = self.generation() << 32;
         let accepted_seq = base + 1;
         let finished_seq = base + 0xFFFF_FFFF;
+        if after_sequence > 0 && (after_sequence < base || after_sequence > finished_seq) {
+            return Err(RuntimeError::cursor_expired(accepted_seq));
+        }
         let mut out = Vec::with_capacity(
             usize::from(accepted_seq > after_sequence) + usize::from(finished_seq > after_sequence),
         );
@@ -1756,7 +1873,7 @@ impl Runtime {
                 },
             });
         }
-        out
+        Ok(out)
     }
 
     pub async fn get_job(
@@ -1860,7 +1977,7 @@ impl Runtime {
                 // Admission raced the lookup: read its live log on the next pass.
                 continue;
             }
-            let events = self.replayed_events(&job, 0);
+            let events = self.replayed_events(&job, 0).unwrap_or_default();
             return Ok(JobInspection {
                 job,
                 spec: None,
@@ -1921,7 +2038,7 @@ impl Runtime {
                 continue;
             }
             let job = view_from_stored(stored, false);
-            let events = self.replayed_events(&job, 0);
+            let events = self.replayed_events(&job, 0).unwrap_or_default();
             return Ok(JobPreview {
                 job,
                 spec: None,

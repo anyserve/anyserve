@@ -21,6 +21,7 @@ use super::machine::{LeaseEnd, new_id};
 use super::state::{AttemptStream, FinishStatus, Phase, Session, TerminalPlan};
 use crate::error::RuntimeError;
 use crate::now_ms;
+use crate::sharding::parse_lease_shard_prefix;
 
 /// How often a frame waiting for room in the shared event budget retries.
 const BUDGET_RETRY: Duration = Duration::from_millis(250);
@@ -701,6 +702,14 @@ impl Runtime {
         open: &pb::AttemptOpen,
     ) -> Result<(AttemptLink, u64), WorkerOpenError> {
         self.ensure_active_leader()?;
+        if let Some(prefix_shard) = parse_lease_shard_prefix(&open.lease_id)
+            && (prefix_shard >= self.shard_count() || prefix_shard != self.shard_id())
+        {
+            return Err(RuntimeError::stale(
+                "lease is not active in this generation and has no recorded outcome",
+            )
+            .into());
+        }
         if let Some(opened) = self.open_attempt_in_memory(principal, auth, open)? {
             return Ok(opened);
         }

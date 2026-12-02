@@ -2,10 +2,14 @@ pub mod auth;
 pub mod client_service;
 pub mod cloudflare_journal;
 pub mod error;
+pub mod gateway_service;
 pub mod http_ws_service;
 pub mod journal;
 mod postgres;
+pub mod relay;
+pub mod router;
 pub mod runtime;
+pub mod sharding;
 pub mod trace;
 pub mod worker_service;
 

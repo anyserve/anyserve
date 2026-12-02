@@ -13,7 +13,7 @@ use axum::http::header::{
     ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_ALLOW_METHODS, ACCESS_CONTROL_ALLOW_ORIGIN,
     ACCESS_CONTROL_EXPOSE_HEADERS, ORIGIN, VARY,
 };
-use axum::http::{HeaderValue, Method, Request, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, Method, Request, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -37,7 +37,8 @@ use super::snapshot::{
 pub(crate) fn router(state: AppState) -> Router {
     let auth = Arc::clone(&state.auth);
     let allowed_origins = Arc::clone(&state.allowed_origins);
-    let http_ws = anyserve_core::http_ws_service::router(state.runtime.clone(), Arc::clone(&auth));
+    let http_ws =
+        anyserve_core::http_ws_service::router_from_router(state.router.clone(), Arc::clone(&auth));
     let app = Router::new()
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
@@ -76,8 +77,11 @@ async fn analytics_jobs(
     Query(query): Query<AnalyticsQuery>,
 ) -> Result<Json<AnalyticsResponse>, ApiError> {
     let namespace = enforce_namespace(&state.auth, &principal, query.namespace, false)?;
-    let page = state
-        .runtime
+    let runtime = namespace
+        .as_deref()
+        .map(|namespace| state.router.runtime_for_namespace(namespace))
+        .unwrap_or_else(|| state.runtime.clone());
+    let page = runtime
         .scan_job_metadata(JobScan {
             archived: matches!(query.source, AnalyticsSource::Archive),
             from_ms: query.from_ms,
@@ -95,7 +99,12 @@ async fn analytics_jobs(
 }
 
 async fn healthz(State(state): State<AppState>) -> StatusCode {
-    if state.runtime.health().live {
+    if state
+        .router
+        .runtimes()
+        .iter()
+        .any(|runtime| runtime.health().live)
+    {
         StatusCode::NO_CONTENT
     } else {
         StatusCode::SERVICE_UNAVAILABLE
@@ -103,9 +112,13 @@ async fn healthz(State(state): State<AppState>) -> StatusCode {
 }
 
 async fn readyz(State(state): State<AppState>) -> Response {
-    let health = state.runtime.health();
-    let active_leader = state.runtime.is_leader_active();
-    let status = if health.ready {
+    let any_live = state
+        .router
+        .runtimes()
+        .iter()
+        .any(|runtime| runtime.health().live);
+    let active_leader = state.router.any_ready_leader();
+    let status = if active_leader {
         StatusCode::NO_CONTENT
     } else {
         StatusCode::SERVICE_UNAVAILABLE
@@ -113,7 +126,7 @@ async fn readyz(State(state): State<AppState>) -> Response {
     let mut response = status.into_response();
     let role = if active_leader {
         "leader"
-    } else if health.live {
+    } else if any_live {
         "standby"
     } else {
         "fenced"
@@ -167,7 +180,7 @@ async fn overview(
 ) -> Result<Json<OverviewResponse>, ApiError> {
     state.runtime.ensure_active_leader().map_err(api_error)?;
     let snapshot = if principal.is_operator {
-        state.runtime.snapshot()
+        state.router.snapshot()
     } else {
         state.runtime.snapshot_namespace(&principal.namespace)
     };
@@ -347,8 +360,11 @@ async fn list_jobs(
             anyserve_core::runtime::api::MAX_INTERFACE_BYTES
         )));
     }
-    let result = state
-        .runtime
+    let runtime = namespace
+        .as_deref()
+        .map(|namespace| state.router.runtime_for_namespace(namespace))
+        .unwrap_or_else(|| state.runtime.clone());
+    let result = runtime
         .query_jobs(JobQuery {
             states: parse_states(query.states.as_deref())?,
             interface,
@@ -378,13 +394,13 @@ async fn get_job(
 ) -> Result<Json<JobDetailResponse>, ApiError> {
     let ns = enforce_namespace(&state.auth, &principal, query.namespace, false)?
         .unwrap_or_else(|| DEFAULT_NAMESPACE.to_owned());
-    let preview = state
-        .runtime
+    let runtime = state.router.runtime_for_namespace(&ns);
+    let preview = runtime
         .inspect_job_preview_in(&ns, &job_id)
         .await
         .map_err(api_error)?;
     Ok(Json(job_detail_response(preview, |ns, worker_id| {
-        state.runtime.find_worker(ns, worker_id)
+        runtime.find_worker(ns, worker_id)
     })))
 }
 
@@ -396,8 +412,8 @@ async fn cancel_job(
 ) -> Result<Json<CancelJobResponse>, ApiError> {
     let ns = enforce_namespace(&state.auth, &principal, query.namespace, false)?
         .unwrap_or_else(|| DEFAULT_NAMESPACE.to_owned());
-    let job = state
-        .runtime
+    let runtime = state.router.runtime_for_namespace(&ns);
+    let job = runtime
         .cancel_in(&ns, &job_id, "cancelled from console".into())
         .await
         .map_err(api_error)?;
@@ -410,8 +426,13 @@ async fn list_workers(
     State(state): State<AppState>,
     Extension(principal): Extension<Principal>,
 ) -> Result<Json<WorkersResponse>, ApiError> {
-    state.runtime.ensure_active_leader().map_err(api_error)?;
-    let workers_view = state.runtime.list_workers();
+    let runtime = if principal.is_operator {
+        state.runtime.clone()
+    } else {
+        state.router.runtime_for_namespace(&principal.namespace)
+    };
+    runtime.ensure_active_leader().map_err(api_error)?;
+    let workers_view = runtime.list_workers();
     let mut live_total = 0usize;
     let mut healthy = 0usize;
     let mut draining = 0usize;
@@ -486,13 +507,19 @@ async fn forget_worker(
     }))
 }
 
-fn build_settings_response(state: &AppState) -> SettingsResponse {
+async fn build_settings_response(state: &AppState) -> Result<SettingsResponse, ApiError> {
     let config = state.runtime.config();
     let live = state.runtime.live_settings();
     let baseline = state.runtime.baseline_settings();
     let storage_path = state.settings.path().map(|p| p.display().to_string());
     let cluster_persisted = state.runtime.supports_cluster_settings();
-    SettingsResponse {
+    let version = state
+        .runtime
+        .cluster_settings_version()
+        .await
+        .map_err(api_error)?;
+    Ok(SettingsResponse {
+        version,
         editable: true,
         persisted: storage_path.is_some() || cluster_persisted,
         storage_path: storage_path
@@ -505,19 +532,22 @@ fn build_settings_response(state: &AppState) -> SettingsResponse {
             max_attempts_limit: config.max_attempts_limit,
             priority_levels: config.priority_levels,
         },
-    }
+    })
 }
 
 async fn get_settings(State(state): State<AppState>) -> Result<Json<SettingsResponse>, ApiError> {
     state.runtime.ensure_active_leader().map_err(api_error)?;
-    Ok(Json(build_settings_response(&state)))
+    Ok(Json(build_settings_response(&state).await?))
 }
 
 async fn update_settings(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(payload): Json<RuntimeSettingsDto>,
 ) -> Result<Json<SettingsResponse>, ApiError> {
     state.runtime.ensure_active_leader().map_err(api_error)?;
+    let expected_version = parse_expected_settings_version(&headers)?;
+    let previous = state.runtime.live_settings();
     let next = payload.into_live();
     let applied = state
         .runtime
@@ -526,27 +556,38 @@ async fn update_settings(
     if state.runtime.supports_cluster_settings() {
         state
             .runtime
-            .persist_live_settings(&applied)
+            .persist_live_settings_if_version(&applied, expected_version)
             .await
-            .map_err(api_error)?;
+            .map_err(|error| {
+                let _ = state.runtime.update_live_settings(previous.clone());
+                api_error(error)
+            })?;
     } else if let Err(err) = state.settings.save(&applied) {
         return Err(ApiError {
             status: StatusCode::INTERNAL_SERVER_ERROR,
             message: format!("settings applied in memory but failed to persist: {err:#}"),
         });
     }
-    Ok(Json(build_settings_response(&state)))
+    Ok(Json(build_settings_response(&state).await?))
 }
 
-async fn reset_settings(State(state): State<AppState>) -> Result<Json<SettingsResponse>, ApiError> {
+async fn reset_settings(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<SettingsResponse>, ApiError> {
     state.runtime.ensure_active_leader().map_err(api_error)?;
+    let expected_version = parse_expected_settings_version(&headers)?;
+    let previous = state.runtime.live_settings();
     let _ = state.runtime.reset_live_settings();
     if state.runtime.supports_cluster_settings() {
         state
             .runtime
-            .clear_persisted_live_settings()
+            .clear_persisted_live_settings_if_version(expected_version)
             .await
-            .map_err(api_error)?;
+            .map_err(|error| {
+                let _ = state.runtime.update_live_settings(previous.clone());
+                api_error(error)
+            })?;
     } else if let Err(err) = state.settings.remove() {
         return Err(ApiError {
             status: StatusCode::INTERNAL_SERVER_ERROR,
@@ -555,7 +596,21 @@ async fn reset_settings(State(state): State<AppState>) -> Result<Json<SettingsRe
             ),
         });
     }
-    Ok(Json(build_settings_response(&state)))
+    Ok(Json(build_settings_response(&state).await?))
+}
+
+fn parse_expected_settings_version(headers: &HeaderMap) -> Result<Option<u64>, ApiError> {
+    let Some(value) = headers.get("if-match") else {
+        return Ok(None);
+    };
+    let raw = value
+        .to_str()
+        .map_err(|_| ApiError::bad_request("If-Match must be an integer settings version"))?
+        .trim()
+        .trim_matches('"');
+    raw.parse::<u64>()
+        .map(Some)
+        .map_err(|_| ApiError::bad_request("If-Match must be an integer settings version"))
 }
 
 async fn cors_middleware(

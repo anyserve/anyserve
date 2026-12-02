@@ -21,17 +21,21 @@ parking_lot.workspace = true
 pin-project-lite.workspace = true
 prost.workspace = true
 reqwest.workspace = true
+redis.workspace = true
+async-nats.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2 = "0.10"
 sqlx.workspace = true
 libsqlite3-sys.workspace = true
+libc.workspace = true
 tokio.workspace = true
 tokio-stream.workspace = true
 tonic.workspace = true
 tower.workspace = true
 tracing.workspace = true
 uuid.workspace = true
+xxhash-rust.workspace = true
 
 [dev-dependencies]
 anyserve-client = { path = "../anyserve-client" }

@@ -319,11 +319,14 @@ pub(super) struct JournalConfigFile {
     backend: Option<JournalBackend>,
     endpoint: Option<String>,
     url_env: Option<String>,
+    read_url_env: Option<String>,
     token_env: Option<String>,
     schema: Option<String>,
     lease_duration_ms: Option<u64>,
     poll_interval_ms: Option<u64>,
     max_connections: Option<u32>,
+    shard_count: Option<u32>,
+    shard_id: Option<u32>,
     r2_spill_threshold_bytes: Option<usize>,
     path: Option<PathBuf>,
     full_sync: Option<bool>,
@@ -348,12 +351,20 @@ mod postgres_tests {
     #[test]
     fn postgres_config_uses_environment_and_redacts_the_url() {
         let file: JournalConfigFile =
-            toml::from_str("backend='postgres'\nschema='cluster_a'\nlease_duration_ms=9000")
+            toml::from_str("backend='postgres'\nschema='cluster_a'\nlease_duration_ms=9000\nshard_count=4\nshard_id=2\nread_url_env='ANYSERVE_READ_DATABASE_URL'")
                 .unwrap();
         let config = file
             .resolve_with_env(None, |name| {
-                assert_eq!(name, "ANYSERVE_DATABASE_URL");
-                Some("postgresql://user:secret@localhost/anyserve".into())
+                Some(
+                    match name {
+                        "ANYSERVE_DATABASE_URL" => "postgresql://user:secret@localhost/anyserve",
+                        "ANYSERVE_READ_DATABASE_URL" => {
+                            "postgresql://readonly:secret@replica/anyserve"
+                        }
+                        _ => panic!("unexpected env {name}"),
+                    }
+                    .into(),
+                )
             })
             .unwrap()
             .unwrap();
@@ -361,6 +372,12 @@ mod postgres_tests {
         assert_eq!(
             config.postgres.as_ref().unwrap().lease_duration,
             Duration::from_secs(9)
+        );
+        assert_eq!(config.postgres.as_ref().unwrap().shard_count, 4);
+        assert_eq!(config.postgres.as_ref().unwrap().shard_id, 2);
+        assert_eq!(
+            config.postgres.as_ref().unwrap().read_url.as_deref(),
+            Some("postgresql://readonly:secret@replica/anyserve")
         );
         assert!(!format!("{config:?}").contains("secret"));
     }
@@ -609,6 +626,9 @@ impl JournalConfigFile {
                 .with_context(|| format!("PostgreSQL requires connection URL in env var {name}"))?;
             let mut config = JournalConfig::postgres(url);
             let pg = config.postgres.as_mut().expect("PostgreSQL config");
+            if let Some(read_url_env) = self.read_url_env {
+                pg.read_url = env(&read_url_env).filter(|value| !value.trim().is_empty());
+            }
             if let Some(schema) = self.schema {
                 pg.schema = schema;
             }
@@ -621,6 +641,20 @@ impl JournalConfigFile {
             if let Some(value) = self.max_connections {
                 pg.max_connections = value;
             }
+            if let Some(value) = self.shard_count {
+                pg.shard_count = value;
+            }
+            if let Some(value) = self.shard_id {
+                pg.shard_id = value;
+            }
+            anyhow::ensure!(
+                pg.shard_count > 0 && pg.shard_count <= 1024,
+                "journal.shard_count must be between 1 and 1024"
+            );
+            anyhow::ensure!(
+                pg.shard_id < pg.shard_count,
+                "journal.shard_id must be less than journal.shard_count"
+            );
             config
         } else if cloudflare {
             if self.path.is_some() || self.full_sync == Some(false) {

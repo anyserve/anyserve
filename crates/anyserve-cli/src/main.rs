@@ -10,7 +10,9 @@ use tracing_subscriber::fmt::format::Writer;
 use tracing_subscriber::fmt::{FmtContext, FormatEvent, FormatFields};
 use tracing_subscriber::registry::LookupSpan;
 
+mod db_commands;
 mod extra_commands;
+mod gateway_runtime;
 mod job_commands;
 mod serve_auth;
 mod serve_config;
@@ -19,10 +21,12 @@ mod serve_runtime;
 #[cfg(test)]
 mod test_support;
 
+use db_commands::{DbCommands, run_db_command};
 use extra_commands::{
     DoctorArgs, InvokeArgs, TokenCommands, run_doctor_command, run_invoke_command,
     run_token_command,
 };
+use gateway_runtime::{GatewayArgs, run as run_gateway};
 use job_commands::{JobArgs, run_job_command};
 use serve_runtime::{ServeArgs, run as run_serve};
 
@@ -65,6 +69,11 @@ enum Commands {
     },
     Invoke(InvokeArgs),
     Doctor(DoctorArgs),
+    Db {
+        #[command(subcommand)]
+        command: DbCommands,
+    },
+    Gateway(GatewayArgs),
 }
 
 /// The trimmed flag value, else the trimmed `var` from `env`; blank values count as unset.
@@ -107,6 +116,8 @@ async fn main() -> Result<()> {
         Commands::Token { command } => run_token_command(command),
         Commands::Invoke(args) => run_invoke_command(&endpoint, args).await,
         Commands::Doctor(args) => run_doctor_command(&endpoint, args).await,
+        Commands::Db { command } => run_db_command(command).await,
+        Commands::Gateway(args) => run_gateway(args).await,
     }
 }
 

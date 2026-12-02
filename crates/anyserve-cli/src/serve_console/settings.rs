@@ -57,6 +57,7 @@ pub(crate) struct SettingsLimitsMeta {
 
 #[derive(Clone, Debug, Serialize)]
 pub(crate) struct SettingsResponse {
+    pub(crate) version: Option<u64>,
     pub(crate) editable: bool,
     pub(crate) persisted: bool,
     pub(crate) storage_path: Option<String>,

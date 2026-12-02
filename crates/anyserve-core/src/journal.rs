@@ -47,6 +47,34 @@ fn monotonic_nanos(at: Instant) -> u64 {
     u64::try_from(nanos).unwrap_or(u64::MAX).max(1)
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) fn lease_clock_nanos() -> u64 {
+    let mut timespec = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // CLOCK_BOOTTIME includes time spent suspended, which is the clock domain
+    // required for a local lease deadline backed by PostgreSQL wall time.
+    let result = unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut timespec) };
+    if result == 0 {
+        let seconds = u64::try_from(timespec.tv_sec).unwrap_or(0);
+        let nanos = u64::try_from(timespec.tv_nsec).unwrap_or(0);
+        seconds.saturating_mul(1_000_000_000).saturating_add(nanos)
+    } else {
+        monotonic_nanos(Instant::now())
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn lease_clock_nanos() -> u64 {
+    monotonic_nanos(Instant::now())
+}
+
+fn deadline_nanos(valid_until: Instant) -> u64 {
+    let remaining = valid_until.saturating_duration_since(Instant::now());
+    lease_clock_nanos().saturating_add(u64::try_from(remaining.as_nanos()).unwrap_or(u64::MAX))
+}
+
 /// Clock-skew safety margin subtracted from local lease validity so a leader
 /// self-fences before remote wall-clock expiry even under clock drift or pauses.
 pub(crate) fn lease_safety_margin(lease_duration: Duration) -> Duration {
@@ -63,13 +91,14 @@ pub(crate) struct LeaseDeadline {
 impl LeaseDeadline {
     pub(crate) fn new(valid_until: Instant) -> Self {
         Self {
-            until_ns: AtomicU64::new(monotonic_nanos(valid_until)),
+            until_ns: AtomicU64::new(deadline_nanos(valid_until)),
         }
     }
 
-    pub(crate) fn extend(&self, valid_until: Instant) {
+    pub(crate) fn extend_from_nanos(&self, started_ns: u64, duration: Duration) {
+        let duration_ns = u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX);
         self.until_ns
-            .store(monotonic_nanos(valid_until), Ordering::Release);
+            .store(started_ns.saturating_add(duration_ns), Ordering::Release);
     }
 
     pub(crate) fn expire_now(&self) {
@@ -77,7 +106,7 @@ impl LeaseDeadline {
     }
 
     pub(crate) fn is_expired(&self) -> bool {
-        monotonic_nanos(Instant::now()) >= self.until_ns.load(Ordering::Acquire)
+        lease_clock_nanos() >= self.until_ns.load(Ordering::Acquire)
     }
 }
 
@@ -256,6 +285,27 @@ pub(crate) trait JournalBackend: Send + Sync {
         _settings_json: Option<&'a str>,
     ) -> BoxFuture<'a, Result<CommitOutcome>> {
         Box::pin(async { Ok(CommitOutcome::Committed) })
+    }
+
+    fn save_cluster_settings_if_version<'a>(
+        &'a self,
+        term: u64,
+        settings_json: Option<&'a str>,
+        _expected_version: Option<u64>,
+    ) -> BoxFuture<'a, Result<CommitOutcome>> {
+        self.save_cluster_settings(term, settings_json)
+    }
+
+    fn cluster_settings_version(&self) -> BoxFuture<'_, Result<Option<u64>>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    fn load_cluster_settings(&self) -> BoxFuture<'_, Result<Option<String>>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    fn handoff<'a>(&'a self, _term: u64, _target: &'a str) -> BoxFuture<'a, Result<bool>> {
+        Box::pin(async { Ok(false) })
     }
 
     /// Best-effort lookup of the currently active leader's advertised endpoint

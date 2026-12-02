@@ -7,10 +7,14 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use anyserve_core::auth::{AuthLayer, AuthPolicy};
 use anyserve_core::client_service::ClientGrpcService;
+use anyserve_core::router::RuntimeRouter;
 use anyserve_core::runtime::Runtime;
+use anyserve_core::sharding::{RebalanceInput, ShardLeaseOwner, plan_next_move};
 use anyserve_core::worker_service::WorkerGrpcService;
 use anyserve_proto::v2::{client_server::ClientServer, worker_server::WorkerServer};
 use clap::Args;
+use sqlx::Row;
+use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use tonic::transport::server::TcpIncoming;
 use tonic::transport::{Identity, Server, ServerTlsConfig};
 use tracing::{info, warn};
@@ -18,9 +22,7 @@ use tracing::{info, warn};
 use crate::serve_config::{
     AuthRevocationConfig, AutoTokens, GrpcConfig, ResolvedServeConfig, ServeOverrides,
 };
-use crate::serve_console::{
-    ControlPlaneMetadata, format_host_port, run_server_with_listener as run_console_server,
-};
+use crate::serve_console::{ControlPlaneMetadata, format_host_port};
 
 #[cfg(test)]
 mod tests;
@@ -77,6 +79,9 @@ pub(crate) struct ServeArgs {
     /// Generate (or reload from <journal_dir>/tokens.env) random client and worker tokens when no auth is configured.
     #[arg(long = "auto-token")]
     auto_token: bool,
+    /// Number of PostgreSQL virtual shards to host in this control-plane process.
+    #[arg(long = "shards", value_name = "COUNT")]
+    shards: Option<u32>,
 }
 
 #[derive(Clone, Debug)]
@@ -327,6 +332,7 @@ async fn bind_listeners(
 }
 
 pub(crate) async fn run(args: ServeArgs, json_logs: bool) -> Result<()> {
+    let requested_shards = args.shards;
     let config = ResolvedServeConfig::load(ServeOverrides {
         config: args.config,
         grpc_host: args.grpc_host,
@@ -403,10 +409,63 @@ pub(crate) async fn run(args: ServeArgs, json_logs: bool) -> Result<()> {
                 })
             });
     }
-
-    let runtime = Runtime::start(runtime_config)
-        .await
-        .context("start execution runtime")?;
+    let configured_shards = runtime_config
+        .journal
+        .as_ref()
+        .and_then(|journal| journal.postgres.as_ref())
+        .map(|postgres| postgres.shard_count)
+        .unwrap_or(1);
+    let shard_count = requested_shards.unwrap_or(configured_shards);
+    anyhow::ensure!(
+        (1..=anyserve_core::sharding::MAX_SHARD_COUNT).contains(&shard_count),
+        "--shards must be between 1 and {}",
+        anyserve_core::sharding::MAX_SHARD_COUNT
+    );
+    if shard_count > 1
+        && runtime_config
+            .journal
+            .as_ref()
+            .and_then(|journal| journal.postgres.as_ref())
+            .is_none()
+    {
+        anyhow::bail!("--shards requires the PostgreSQL journal backend");
+    }
+    if let Some(postgres) = runtime_config
+        .journal
+        .as_mut()
+        .and_then(|journal| journal.postgres.as_mut())
+    {
+        if shard_count > 1 && postgres.shard_id != 0 {
+            warn!(
+                configured_shard_id = postgres.shard_id,
+                "ignoring journal.shard_id because this process hosts every configured shard"
+            );
+        }
+        postgres.shard_count = shard_count;
+        postgres.shard_id = 0;
+    }
+    let mut runtimes = Vec::with_capacity(shard_count as usize);
+    for shard_id in 0..shard_count {
+        let mut shard_config = runtime_config.clone();
+        if let Some(postgres) = shard_config
+            .journal
+            .as_mut()
+            .and_then(|journal| journal.postgres.as_mut())
+        {
+            postgres.shard_count = shard_count;
+            postgres.shard_id = shard_id;
+        }
+        runtimes.push(
+            Runtime::start(shard_config)
+                .await
+                .with_context(|| format!("start execution runtime for shard {shard_id}"))?,
+        );
+    }
+    let router = RuntimeRouter::new(runtimes, shard_count)
+        .context("build namespace shard runtime router")?;
+    let runtime = router
+        .runtime_for_shard(0)
+        .expect("router always has shard zero");
     if let Some(ref path) = settings_path {
         match crate::serve_console::settings::SettingsStore::load_file(path) {
             Ok(Some(saved)) => match runtime.update_live_settings(saved) {
@@ -437,7 +496,7 @@ pub(crate) async fn run(args: ServeArgs, json_logs: bool) -> Result<()> {
     let (grpc_bound, console_bound) = match bind_listeners(grpc_addr, console_addr).await {
         Ok(bound) => bound,
         Err(err) => {
-            runtime.shutdown().await;
+            router.shutdown().await;
             return Err(err);
         }
     };
@@ -458,6 +517,55 @@ pub(crate) async fn run(args: ServeArgs, json_logs: bool) -> Result<()> {
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
 
+    let supervisor_handle = tokio::runtime::Handle::current();
+    let supervisor_router = router.clone();
+    let supervisor_config = runtime_config.clone();
+    let supervisor_shutdown = shutdown_tx.subscribe();
+    let supervisor_task = tokio::task::spawn_blocking(move || {
+        supervisor_handle.block_on(supervise_shards(
+            supervisor_router,
+            supervisor_config,
+            shard_count,
+            supervisor_shutdown,
+        ));
+    });
+    let rebalance_task = runtime_config
+        .journal
+        .as_ref()
+        .and_then(|journal| journal.postgres.as_ref())
+        .filter(|_| shard_count > 1)
+        .and_then(|postgres| {
+            let endpoint = postgres.advertise_endpoint.clone()?;
+            Some(tokio::spawn(run_rebalance_loop(
+                postgres.url.clone(),
+                postgres.schema.clone(),
+                endpoint,
+                router.clone(),
+                shutdown_tx.subscribe(),
+            )))
+        });
+    let settings_sync_router = router.clone();
+    let mut settings_sync_shutdown = shutdown_tx.subscribe();
+    let settings_sync_task = tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(2));
+        loop {
+            tokio::select! {
+                _ = interval.tick() => {
+                    for runtime in settings_sync_router.runtimes().iter() {
+                        if let Err(error) = runtime.refresh_persisted_live_settings().await {
+                            warn!(error = %error, "persisted settings refresh failed");
+                        }
+                    }
+                }
+                changed = settings_sync_shutdown.changed() => {
+                    if changed.is_err() || *settings_sync_shutdown.borrow() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+
     // Run one bounded startup revocation sync before serving traffic to close
     // the restart window when the auth service is reachable.
     let mut revocation_sync_ok: Option<Arc<AtomicBool>> = None;
@@ -468,7 +576,7 @@ pub(crate) async fn run(args: ServeArgs, json_logs: bool) -> Result<()> {
             Ok(client) => {
                 let (initial_failures, initial_error) = match tokio::time::timeout(
                     REVOCATION_STARTUP_TIMEOUT,
-                    poll_revocations_once(&client, &rev_cfg, &auth, &runtime, &sync_ok),
+                    poll_revocations_once_all(&client, &rev_cfg, &auth, &router, &sync_ok),
                 )
                 .await
                 {
@@ -491,7 +599,7 @@ pub(crate) async fn run(args: ServeArgs, json_logs: bool) -> Result<()> {
                     client,
                     rev_cfg,
                     Arc::clone(&auth),
-                    runtime.clone(),
+                    router.clone(),
                     sync_ok,
                     initial_failures,
                     initial_error,
@@ -520,10 +628,10 @@ pub(crate) async fn run(args: ServeArgs, json_logs: bool) -> Result<()> {
 
     let mut servers = tokio::task::JoinSet::new();
     if let Some((listener, _)) = grpc_bound {
-        servers.spawn(run_grpc_server(
+        servers.spawn(run_grpc_server_with_router(
             listener,
             grpc_tls,
-            runtime.clone(),
+            router.clone(),
             AuthPolicy::clone(&auth),
             shutdown_rx,
         ));
@@ -531,9 +639,9 @@ pub(crate) async fn run(args: ServeArgs, json_logs: bool) -> Result<()> {
         drop(shutdown_rx);
     }
     if let (Some(adapter), Some((listener, _))) = (console_config, console_bound) {
-        servers.spawn(run_console_server(
+        servers.spawn(crate::serve_console::run_server_with_router(
             listener,
-            runtime.clone(),
+            router.clone(),
             adapter,
             console_meta,
             runtime_mode,
@@ -567,47 +675,41 @@ pub(crate) async fn run(args: ServeArgs, json_logs: bool) -> Result<()> {
     };
     emit_startup_ready(&summary, json_logs);
 
-    let mut lease_lost = false;
     let failure = tokio::select! {
         signal = shutdown_signal() => { signal?; None }
-        _ = runtime.wait_for_lease_loss() => {
-            lease_lost = true;
-            Some(anyhow::anyhow!("leadership lease lost; exiting so standby or supervisor can recover"))
-        }
         ended = servers.join_next() => Some(match ended {
             Some(Ok(Err(error))) => error,
             Some(Err(error)) => error.into(),
             _ => anyhow::anyhow!("a configured server stopped unexpectedly"),
         }),
     };
-    if lease_lost {
-        // Sever active HTTP/2 connections immediately when fenced so clients and
-        // workers reconnect to the new leader without waiting for drain grace.
-        let _ = shutdown_tx.send(true);
-        servers.abort_all();
-        runtime.shutdown().await;
-    } else {
-        // 1. Begin runtime drain FIRST while listeners are still open so /readyz
-        //    and gRPC health flip to NOT_SERVING immediately and connected workers
-        //    actually receive Drain frames over live streams.
-        runtime.begin_drain();
-        let _ = shutdown_tx.send(true);
-        // 2. Give active streams a short bounded grace window to deliver Drain
-        //    frames and finish fast in-flight RPCs before relinquishing the lease.
-        let drained = tokio::time::timeout(Duration::from_secs(2), async {
-            while let Some(joined) = servers.join_next().await {
-                if let Ok(Err(error)) = joined {
-                    warn!(%error, "server stopped during shutdown");
-                }
+    // 1. Begin runtime drain FIRST while listeners are still open so /readyz
+    //    and gRPC health flip to NOT_SERVING immediately and connected workers
+    //    actually receive Drain frames over live streams.
+    router.begin_drain();
+    let _ = shutdown_tx.send(true);
+    // 2. Give active streams a short bounded grace window to deliver Drain
+    //    frames and finish fast in-flight RPCs before relinquishing the lease.
+    let drained = tokio::time::timeout(Duration::from_secs(2), async {
+        while let Some(joined) = servers.join_next().await {
+            if let Ok(Err(error)) = joined {
+                warn!(%error, "server stopped during shutdown");
             }
-        })
-        .await;
-        if drained.is_err() {
-            servers.abort_all();
         }
-        // 3. Flush pending journal commits and relinquish scheduler_lease cleanly.
-        runtime.shutdown().await;
+    })
+    .await;
+    if drained.is_err() {
+        servers.abort_all();
     }
+    // 3. Stop shard supervisors before the final runtime snapshot so a
+    // replacement cannot appear after shutdown has begun.
+    let _ = tokio::time::timeout(Duration::from_secs(2), supervisor_task).await;
+    if let Some(rebalance_task) = rebalance_task {
+        rebalance_task.abort();
+    }
+    settings_sync_task.abort();
+    // 4. Flush pending journal commits and relinquish scheduler_lease cleanly.
+    router.shutdown().await;
     if let Some(error) = failure {
         return Err(error);
     }
@@ -634,7 +736,7 @@ async fn run_revocation_poller(
     client: reqwest::Client,
     cfg: AuthRevocationConfig,
     auth: Arc<AuthPolicy>,
-    runtime: Runtime,
+    router: RuntimeRouter,
     sync_ok: Arc<AtomicBool>,
     mut consecutive_failures: u32,
     mut last_error: Option<String>,
@@ -653,7 +755,7 @@ async fn run_revocation_poller(
         if *shutdown.borrow() {
             break;
         }
-        match poll_revocations_once(&client, &cfg, &auth, &runtime, &sync_ok).await {
+        match poll_revocations_once_all(&client, &cfg, &auth, &router, &sync_ok).await {
             Ok(()) => {
                 consecutive_failures = 0;
                 last_error = None;
@@ -673,6 +775,25 @@ async fn run_revocation_poller(
             }
         }
     }
+}
+
+async fn poll_revocations_once_all(
+    client: &reqwest::Client,
+    cfg: &AuthRevocationConfig,
+    auth: &AuthPolicy,
+    router: &RuntimeRouter,
+    sync_ok: &AtomicBool,
+) -> Result<(), String> {
+    let runtime = router
+        .runtime_for_shard(0)
+        .expect("runtime router always contains shard zero");
+    let result = poll_revocations_once(client, cfg, auth, &runtime, sync_ok).await;
+    if result.is_ok() {
+        for runtime in router.runtimes().iter() {
+            runtime.disconnect_revoked_and_expired_sessions(auth);
+        }
+    }
+    result
 }
 
 async fn poll_revocations_once(
@@ -753,6 +874,211 @@ async fn shutdown_signal() -> Result<()> {
     Ok(())
 }
 
+async fn run_rebalance_loop(
+    url: String,
+    schema: String,
+    node_endpoint: String,
+    router: RuntimeRouter,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) {
+    let options = match url.parse::<PgConnectOptions>() {
+        Ok(options) => options.options([
+            ("search_path", format!("\"{schema}\",pg_catalog")),
+            ("statement_timeout", "5000".to_string()),
+            ("lock_timeout", "1000".to_string()),
+        ]),
+        Err(error) => {
+            warn!(%error, "cannot start shard rebalancer with invalid PostgreSQL URL");
+            return;
+        }
+    };
+    let pool = match PgPoolOptions::new()
+        .max_connections(2)
+        .acquire_timeout(Duration::from_secs(5))
+        .connect_with(options)
+        .await
+    {
+        Ok(pool) => pool,
+        Err(error) => {
+            warn!(%error, "cannot start shard rebalancer PostgreSQL pool");
+            return;
+        }
+    };
+    loop {
+        tokio::select! {
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow() {
+                    break;
+                }
+            }
+            _ = tokio::time::sleep(Duration::from_secs(2)) => {
+                if let Err(error) = rebalance_once(&pool, &node_endpoint, &router).await {
+                    warn!(%error, "shard rebalance cycle failed");
+                }
+            }
+        }
+    }
+    pool.close().await;
+}
+
+async fn rebalance_once(
+    pool: &sqlx::PgPool,
+    node_endpoint: &str,
+    router: &RuntimeRouter,
+) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO cluster_nodes (node_id, advertise_endpoint, state, last_heartbeat_at)
+         VALUES ($1, $1, 'active', clock_timestamp())
+         ON CONFLICT (node_id) DO UPDATE SET
+             advertise_endpoint = EXCLUDED.advertise_endpoint,
+             state = 'active',
+             last_heartbeat_at = EXCLUDED.last_heartbeat_at",
+    )
+    .bind(node_endpoint)
+    .execute(pool)
+    .await?;
+    let active_nodes: Vec<String> = sqlx::query_scalar(
+        "SELECT node_id FROM cluster_nodes
+         WHERE state = 'active' AND last_heartbeat_at > clock_timestamp() - interval '15 seconds'
+         ORDER BY node_id",
+    )
+    .fetch_all(pool)
+    .await?;
+    if active_nodes.len() < 2 {
+        return Ok(());
+    }
+    let shard_count: i32 =
+        sqlx::query_scalar("SELECT shard_count FROM cluster_config WHERE id = 1")
+            .fetch_one(pool)
+            .await?;
+    let rows = sqlx::query(
+        "SELECT shard_id, COALESCE(advertise_endpoint, holder_id) AS owner,
+                EXTRACT(EPOCH FROM acquired_at)::bigint AS acquired_at_ms
+         FROM scheduler_lease ORDER BY shard_id",
+    )
+    .fetch_all(pool)
+    .await?;
+    let leases = rows
+        .into_iter()
+        .map(|row| {
+            Ok(ShardLeaseOwner {
+                shard_id: row.try_get::<i32, _>("shard_id")? as u32,
+                owner: row.try_get("owner")?,
+                acquired_at_ms: row.try_get::<i64, _>("acquired_at_ms")? as u64,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let Some(move_) = plan_next_move(&RebalanceInput {
+        shard_count: shard_count as u32,
+        active_nodes,
+        leases,
+        now_ms: anyserve_core::now_ms(),
+        cooldown_ms: 120_000,
+    })
+    .map_err(|error| anyhow::anyhow!(error))?
+    else {
+        return Ok(());
+    };
+    if move_.source != node_endpoint {
+        return Ok(());
+    }
+    let runtime = router
+        .runtime_for_shard(move_.shard_id)
+        .ok_or_else(|| anyhow::anyhow!("missing runtime for shard {}", move_.shard_id))?;
+    info!(
+        shard_id = move_.shard_id,
+        source = %move_.source,
+        destination = %move_.destination,
+        "handing off shard according to bounded-load planner"
+    );
+    runtime.handoff_to(&move_.destination).await?;
+    Ok(())
+}
+
+async fn supervise_shard(
+    router: RuntimeRouter,
+    base_config: anyserve_core::runtime::api::RuntimeConfig,
+    shard_id: u32,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) {
+    loop {
+        let Some(runtime) = router.runtime_for_shard(shard_id) else {
+            return;
+        };
+        tokio::select! {
+            _ = runtime.wait_for_lease_loss() => {
+                if *shutdown.borrow() {
+                    return;
+                }
+                warn!(shard_id, "shard leadership lost; rebuilding only this shard runtime");
+                runtime.shutdown().await;
+                loop {
+                    if *shutdown.borrow() {
+                        return;
+                    }
+                    let mut config = base_config.clone();
+                    if let Some(postgres) = config
+                        .journal
+                        .as_mut()
+                        .and_then(|journal| journal.postgres.as_mut())
+                    {
+                        postgres.shard_id = shard_id;
+                    }
+                    match Runtime::start(config).await {
+                        Ok(replacement) => {
+                            if *shutdown.borrow() {
+                                replacement.shutdown().await;
+                                return;
+                            }
+                            if let Err(error) = router.replace_shard(shard_id, replacement.clone()) {
+                                warn!(shard_id, %error, "failed to install replacement shard runtime");
+                                replacement.shutdown().await;
+                                return;
+                            }
+                            info!(shard_id, "replacement shard runtime started");
+                            break;
+                        }
+                        Err(error) => {
+                            warn!(shard_id, %error, "shard runtime restart failed; retrying");
+                            tokio::select! {
+                                _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+                                changed = shutdown.changed() => {
+                                    if changed.is_err() || *shutdown.borrow() {
+                                        return;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow() {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+async fn supervise_shards(
+    router: RuntimeRouter,
+    base_config: anyserve_core::runtime::api::RuntimeConfig,
+    shard_count: u32,
+    shutdown: tokio::sync::watch::Receiver<bool>,
+) {
+    let mut supervisors = futures::stream::FuturesUnordered::new();
+    for shard_id in 0..shard_count {
+        supervisors.push(supervise_shard(
+            router.clone(),
+            base_config.clone(),
+            shard_id,
+            shutdown.clone(),
+        ));
+    }
+    while futures::StreamExt::next(&mut supervisors).await.is_some() {}
+}
+
 async fn set_grpc_health(reporter: &mut tonic_health::server::HealthReporter, serving: bool) {
     let status = if serving {
         tonic_health::ServingStatus::Serving
@@ -777,10 +1103,10 @@ async fn set_grpc_health(reporter: &mut tonic_health::server::HealthReporter, se
     }
 }
 
-async fn run_grpc_server(
+async fn run_grpc_server_with_router(
     listener: tokio::net::TcpListener,
     tls_config: Option<ServerTlsConfig>,
-    runtime: Runtime,
+    router: RuntimeRouter,
     auth: AuthPolicy,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> Result<()> {
@@ -791,20 +1117,27 @@ async fn run_grpc_server(
     let incoming = TcpIncoming::from_listener(listener, true, None)
         .map_err(|error| anyhow::anyhow!("configure gRPC TCP listener: {error}"))?;
 
-    let client_service = ClientServer::new(ClientGrpcService::new(runtime.clone()))
+    let client_service = ClientServer::new(ClientGrpcService::from_router(router.clone()))
         .max_decoding_message_size(anyserve_proto::MAX_MESSAGE_SIZE)
         .max_encoding_message_size(anyserve_proto::MAX_MESSAGE_SIZE);
-    let worker_service = WorkerGrpcService::server(runtime.clone());
+    let worker_service = WorkerGrpcService::server_from_router(router.clone());
     let (mut health_reporter, health_service) = tonic_health::server::health_reporter();
-    // Subscribe BEFORE reading initial readiness so no transition can be missed.
-    let mut leader_rx = runtime.subscribe_leadership();
-    set_grpc_health(&mut health_reporter, runtime.health().ready).await;
-
-    let health_runtime = runtime.clone();
+    set_grpc_health(&mut health_reporter, router.any_ready_leader()).await;
+    let health_router = router.clone();
+    let mut health_shutdown = shutdown.clone();
     let health_watch = tokio::spawn(async move {
-        while leader_rx.changed().await.is_ok() {
-            let serving = *leader_rx.borrow() && health_runtime.health().ready;
-            set_grpc_health(&mut health_reporter, serving).await;
+        let mut interval = tokio::time::interval(Duration::from_millis(200));
+        loop {
+            tokio::select! {
+                _ = interval.tick() => {
+                    set_grpc_health(&mut health_reporter, health_router.any_ready_leader()).await;
+                }
+                changed = health_shutdown.changed() => {
+                    if changed.is_err() || *health_shutdown.borrow() {
+                        break;
+                    }
+                }
+            }
         }
     });
 
@@ -926,6 +1259,8 @@ mod grpc_toggle_tests {
             "https://relay.example.com",
             "--no-grpc",
             "--auto-token",
+            "--shards",
+            "3",
             "--console-listen",
             "0.0.0.0:3001",
         ])
@@ -938,6 +1273,7 @@ mod grpc_toggle_tests {
         );
         assert!(parsed.serve.no_grpc);
         assert!(parsed.serve.auto_token);
+        assert_eq!(parsed.serve.shards, Some(3));
         assert_eq!(parsed.serve.console_listen.as_deref(), Some("0.0.0.0:3001"));
     }
 

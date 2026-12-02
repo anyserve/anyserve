@@ -1159,12 +1159,19 @@ impl std::fmt::Debug for CloudflareJournalConfig {
 #[derive(Clone, PartialEq, Eq)]
 pub struct PostgresConfig {
     pub url: String,
+    /// Optional read-only PostgreSQL URL for cold reads and diagnostics.
+    pub read_url: Option<String>,
     pub schema: String,
     /// Database-clock scheduler lease duration (default 5s).
     pub lease_duration: Duration,
     /// Standby lease-polling interval (default 100ms).
     pub poll_interval: Duration,
     pub max_connections: u32,
+    /// Number of virtual shards in the v6 PostgreSQL layout. A value of one
+    /// keeps the legacy single-row lease layout for backwards compatibility.
+    pub shard_count: u32,
+    /// Shard owned by this journal instance in the v6 layout.
+    pub shard_id: u32,
     /// Optional advertised control-plane endpoint stored in `scheduler_lease`
     /// so standbys and operators can identify the active leader.
     pub advertise_endpoint: Option<String>,
@@ -1174,10 +1181,13 @@ impl PostgresConfig {
     pub fn new(url: impl Into<String>) -> Self {
         Self {
             url: url.into(),
+            read_url: None,
             schema: "anyserve".to_string(),
             lease_duration: Duration::from_secs(5),
             poll_interval: Duration::from_millis(100),
             max_connections: 8,
+            shard_count: 1,
+            shard_id: 0,
             advertise_endpoint: None,
         }
     }
@@ -1187,10 +1197,13 @@ impl std::fmt::Debug for PostgresConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PostgresConfig")
             .field("url", &"[redacted]")
+            .field("read_url", &self.read_url.as_ref().map(|_| "[redacted]"))
             .field("schema", &self.schema)
             .field("lease_duration", &self.lease_duration)
             .field("poll_interval", &self.poll_interval)
             .field("max_connections", &self.max_connections)
+            .field("shard_count", &self.shard_count)
+            .field("shard_id", &self.shard_id)
             .field("advertise_endpoint", &self.advertise_endpoint)
             .finish()
     }

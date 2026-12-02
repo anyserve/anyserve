@@ -34,8 +34,10 @@ use crate::client_service::{
     start_invoke, submit_request,
 };
 use crate::error::ErrorKind;
+use crate::router::RuntimeRouter;
 use crate::runtime::worker::WorkerOpenError;
 use crate::runtime::{Runtime, api};
+use crate::sharding::parse_lease_shard_prefix;
 use crate::worker_service::{down, finished, receive_uploads, send_inputs};
 
 pub const GRPC_CODE_HEADER: &str = "x-anyserve-grpc-code";
@@ -50,7 +52,7 @@ type WsRx = SplitStream<WebSocket>;
 
 #[derive(Clone)]
 struct HttpWsState {
-    runtime: Runtime,
+    router: RuntimeRouter,
     auth: Arc<AuthPolicy>,
     ping_interval: Duration,
 }
@@ -58,16 +60,20 @@ struct HttpWsState {
 /// Builds the Axum router serving the HTTP unary (`/rpc/v2/client/*`) and
 /// WebSocket streaming (`/ws/v2/*`) Protobuf protocol.
 pub fn router(runtime: Runtime, auth: Arc<AuthPolicy>) -> Router<()> {
-    router_with_ping_interval(runtime, auth, WS_PING_INTERVAL)
+    router_from_router(RuntimeRouter::single(runtime), auth)
+}
+
+pub fn router_from_router(router: RuntimeRouter, auth: Arc<AuthPolicy>) -> Router<()> {
+    router_with_ping_interval(router, auth, WS_PING_INTERVAL)
 }
 
 fn router_with_ping_interval(
-    runtime: Runtime,
+    router: RuntimeRouter,
     auth: Arc<AuthPolicy>,
     ping_interval: Duration,
 ) -> Router<()> {
     let state = HttpWsState {
-        runtime,
+        router,
         auth,
         ping_interval,
     };
@@ -116,6 +122,15 @@ fn status_response(status: Status) -> Response {
     if let Ok(value) = HeaderValue::from_str(&grpc_code) {
         headers.insert(HeaderName::from_static(GRPC_CODE_HEADER), value);
     }
+    for name in ["x-anyserve-error", "x-anyserve-leader"] {
+        if let Some(value) = status.metadata().get(name)
+            && let Ok(value) = HeaderValue::from_bytes(value.as_bytes())
+        {
+            if let Ok(header_name) = HeaderName::try_from(name) {
+                headers.insert(header_name, value);
+            }
+        }
+    }
     response
 }
 
@@ -129,10 +144,6 @@ fn authorize_http(
         Role::Worker => state.auth.verify_worker_headers(headers),
     }
     .map_err(status_response)?;
-    state
-        .runtime
-        .ensure_active_leader()
-        .map_err(|err| status_response(Status::from(err)))?;
     Ok(principal)
 }
 
@@ -146,10 +157,6 @@ fn authorize_ws(
         Role::Worker => state.auth.verify_ws_worker_headers(headers),
     }
     .map_err(status_response)?;
-    state
-        .runtime
-        .ensure_active_leader()
-        .map_err(|err| status_response(Status::from(err)))?;
     Ok(result)
 }
 
@@ -179,6 +186,10 @@ where
         Ok(principal) => principal,
         Err(response) => return response,
     };
+    let runtime = state.router.runtime_for_namespace(&principal.namespace);
+    if let Err(error) = runtime.ensure_active_leader() {
+        return status_response(Status::from(error));
+    }
     let req = match Req::decode(body) {
         Ok(req) => req,
         Err(err) => {
@@ -187,7 +198,7 @@ where
             )));
         }
     };
-    match handler(state.runtime, state.auth, principal, req).await {
+    match handler(runtime, state.auth, principal, req).await {
         Ok(resp) => {
             let mut out = Vec::with_capacity(resp.encoded_len());
             if let Err(err) = resp.encode(&mut out) {
@@ -343,13 +354,19 @@ async fn ws_worker_session(
         Ok(res) => res,
         Err(response) => return response,
     };
-    let max_ctrl = state.runtime.config().limits.max_control_message_bytes as usize;
+    let runtime = state
+        .router
+        .runtime_for_namespace(&auth_res.principal.namespace);
+    if let Err(error) = runtime.ensure_active_leader() {
+        return status_response(Status::from(error));
+    }
+    let max_ctrl = runtime.config().limits.max_control_message_bytes as usize;
     apply_ws_subprotocol(ws, auth_res.selected_protocol)
         .max_frame_size(max_ctrl)
         .max_message_size(max_ctrl)
         .on_upgrade(move |socket| {
             handle_worker_session(
-                state.runtime,
+                runtime,
                 state.auth,
                 auth_res.principal,
                 socket,
@@ -367,12 +384,18 @@ async fn ws_worker_attempt(
         Ok(res) => res,
         Err(response) => return response,
     };
+    let runtime = state
+        .router
+        .runtime_for_namespace(&auth_res.principal.namespace);
+    if let Err(error) = runtime.ensure_active_leader() {
+        return status_response(Status::from(error));
+    }
     apply_ws_subprotocol(ws, auth_res.selected_protocol)
         .max_frame_size(WS_MAX_FRAME_SIZE)
         .max_message_size(anyserve_proto::MAX_MESSAGE_SIZE)
         .on_upgrade(move |socket| {
             handle_worker_attempt(
-                state.runtime,
+                runtime,
                 state.auth,
                 auth_res.principal,
                 socket,
@@ -390,13 +413,19 @@ async fn ws_client_invoke(
         Ok(res) => res,
         Err(response) => return response,
     };
+    let runtime = state
+        .router
+        .runtime_for_namespace(&auth_res.principal.namespace);
+    if let Err(error) = runtime.ensure_active_leader() {
+        return status_response(Status::from(error));
+    }
     let trace_headers = extract_http_trace_headers(&headers);
     apply_ws_subprotocol(ws, auth_res.selected_protocol)
         .max_frame_size(WS_MAX_FRAME_SIZE)
         .max_message_size(anyserve_proto::MAX_MESSAGE_SIZE)
         .on_upgrade(move |socket| {
             handle_client_invoke(
-                state.runtime,
+                runtime,
                 state.auth,
                 auth_res.principal,
                 socket,
@@ -415,12 +444,18 @@ async fn ws_client_watch(
         Ok(res) => res,
         Err(response) => return response,
     };
+    let runtime = state
+        .router
+        .runtime_for_namespace(&auth_res.principal.namespace);
+    if let Err(error) = runtime.ensure_active_leader() {
+        return status_response(Status::from(error));
+    }
     apply_ws_subprotocol(ws, auth_res.selected_protocol)
         .max_frame_size(WS_WATCH_MAX_BYTES)
         .max_message_size(WS_WATCH_MAX_BYTES)
         .on_upgrade(move |socket| {
             handle_client_watch(
-                state.runtime,
+                runtime,
                 state.auth,
                 auth_res.principal,
                 socket,
@@ -704,6 +739,21 @@ async fn handle_worker_attempt(
             return;
         }
     };
+
+    if let Some(prefix_shard) = parse_lease_shard_prefix(&open.lease_id)
+        && (prefix_shard >= runtime.shard_count() || prefix_shard != runtime.shard_id())
+    {
+        let _ = send_ok(
+            &mut ws_tx,
+            &finished(
+                pb::attempt_finished::Status::Fenced,
+                "lease is not active in this generation and has no recorded outcome",
+            ),
+        )
+        .await;
+        send_close(&mut ws_tx).await;
+        return;
+    }
 
     let (link, resume_from) = match runtime.open_attempt_for(&principal, &auth, &open).await {
         Ok(opened) => opened,
@@ -1176,7 +1226,11 @@ mod tests {
         ) -> Self {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
-            let app = router_with_ping_interval(runtime.clone(), Arc::new(auth), ping_interval);
+            let app = router_with_ping_interval(
+                RuntimeRouter::single(runtime.clone()),
+                Arc::new(auth),
+                ping_interval,
+            );
             let task = tokio::spawn(async move {
                 axum::serve(listener, app).await.unwrap();
             });

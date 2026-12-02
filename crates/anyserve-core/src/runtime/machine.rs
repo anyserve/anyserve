@@ -28,6 +28,7 @@ use super::state::{
 use super::{Inner, JournalStatus, TimerKey};
 use crate::error::RuntimeError;
 use crate::journal::{AcceptRecord, AttemptStartRecord, CommitOutcome, JournalOp, TerminalRecord};
+use crate::sharding::encode_lease_id;
 
 /// Jobs examined per interface on each dispatch pass.
 const DISPATCH_SCAN: usize = 256;
@@ -44,6 +45,20 @@ pub(crate) fn ms(duration: Duration) -> u64 {
 
 pub(crate) fn new_id() -> String {
     Uuid::new_v4().to_string()
+}
+
+fn new_lease_id(inner: &Inner) -> String {
+    let raw = new_id();
+    match inner
+        .config
+        .journal
+        .as_ref()
+        .and_then(|journal| journal.postgres.as_ref())
+        .filter(|postgres| postgres.shard_count > 1)
+    {
+        Some(postgres) => encode_lease_id(postgres.shard_id, &raw),
+        None => raw,
+    }
 }
 
 fn spec_payload_bytes(spec: &JobSpec) -> u64 {
@@ -950,7 +965,7 @@ impl Inner {
 
         st.unfinished_jobs += 1;
         let limit = self.config.limits.assign_inline_limit as u64;
-        let lease_id = new_id();
+        let lease_id = new_lease_id(self);
         let attempt_id = new_id();
         let session = st.sessions.get_mut(&session_id).expect("picked session");
         let worker_id = session.worker_id.clone();
@@ -1109,7 +1124,7 @@ impl Inner {
         };
         let session = st.sessions.get_mut(session_id).expect("picked session");
         let worker_id = session.worker_id.clone();
-        let lease_id = new_id();
+        let lease_id = new_lease_id(self);
         let attempt_id = new_id();
         session.attach(lease_id.clone(), &reserved);
         session.assigned_since_report += 1;

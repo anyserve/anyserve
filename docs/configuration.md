@@ -315,9 +315,12 @@ For leader-standby high availability, select `backend="postgres"`, omit `path`, 
 `url_env="ANYSERVE_DATABASE_URL"`. Optional PG keys are `schema="anyserve"`,
 `lease_duration_ms=5000` (500–300,000 ms), `poll_interval_ms=100` (10 ms up to half
 the lease), and `max_connections=8` (at least 2, plus dedicated write and lease
-connections). `full_sync=false` and the embedded SQLite `max_bytes` cap are rejected
-for PG. PostgreSQL uses schema v5 (`scheduler_lease` with `advertise_endpoint`,
-`jobs`, `objects`, `workers`, `cluster_settings`), migrating v3 and v4 schemas
+connections). `read_url_env` optionally points cold reads at a read replica while
+schema, lease, purge, settings and durable writes remain on the primary. Stage 1 can set `shard_count=16` or use `--shards 16` on every
+control-plane replica. `full_sync=false` and the embedded SQLite `max_bytes` cap are rejected
+for PG. PostgreSQL uses schema v5 for the single-row layout and schema v6 for
+virtual shards (`scheduler_lease(shard_id)` with `advertise_endpoint`, `jobs`,
+`objects`, `workers`, `cluster_settings`), migrating v3 and v4 schemas
 in place while rejecting legacy v1/v2 schemas at startup. `--journal PATH`
 explicitly selects SQLite and `--ephemeral` disables persistence. See
 [PG deployment](deployment.md#postgresql-high-availability) and

@@ -45,6 +45,7 @@ impl ConsoleClient {
             None => RuntimeMode::Memory,
         };
         let state = AppState {
+            router: anyserve_core::router::RuntimeRouter::single(runtime.clone()),
             runtime,
             auth: Arc::new(auth),
             revocation_sync_ok: meta.revocation_sync_ok,
@@ -1607,8 +1608,10 @@ async fn cors_middleware_allows_only_configured_origins() {
     // Empty allowed_origins emits zero Vary / Access-Control-* headers.
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
+    let runtime = test_runtime().await;
     let state = AppState {
-        runtime: test_runtime().await,
+        router: anyserve_core::router::RuntimeRouter::single(runtime.clone()),
+        runtime,
         auth: Arc::new(AuthPolicy::default()),
         revocation_sync_ok: None,
         allowed_origins: Arc::new(BTreeSet::new()),

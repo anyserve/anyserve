@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::serve_config::RuntimeMode;
 use anyserve_core::auth::AuthPolicy;
+use anyserve_core::router::RuntimeRouter;
 use anyserve_core::runtime::{
     Runtime,
     api::{Demand, ExecutionPolicy},
@@ -17,6 +18,7 @@ use anyserve_core::runtime::{
 #[derive(Clone)]
 pub(crate) struct AppState {
     pub(crate) runtime: Runtime,
+    pub(crate) router: RuntimeRouter,
     pub(crate) auth: Arc<AuthPolicy>,
     pub(crate) revocation_sync_ok: Option<Arc<AtomicBool>>,
     pub(crate) allowed_origins: Arc<BTreeSet<String>>,
