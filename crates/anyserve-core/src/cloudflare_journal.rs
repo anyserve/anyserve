@@ -7,9 +7,8 @@
 //! side while keeping the `JournalBackend` contract identical to `SqliteJournal`
 //! and `PgJournal`.
 
-use std::collections::{BTreeSet, HashSet};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::collections::BTreeSet;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -19,36 +18,24 @@ use bytes::Bytes;
 use reqwest::StatusCode;
 use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue};
 use serde::{Deserialize, Serialize};
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::oneshot;
 
 use crate::error::RuntimeError;
 use crate::journal::{
-    BoxFuture, CommitOutcome, JournalBackend, JournalOp, Leadership, LeaseDeadline, LeaseHandle,
-    Recovery, StoredJob, StoredJobPreview, StoredSpec, StoredSpecRef, decode_worker_records,
-    lease_clock_nanos, lease_safety_margin, state_text,
+    ActiveTermSlot, BoxFuture, CommitOutcome, JournalBackend, JournalOp, JournalQueue, Leadership,
+    Recovery, RenewOutcome, StoredJob, StoredJobPreview, StoredSpec, StoredSpecRef,
+    decode_worker_records, isolate_failed_batch, reserve_loaded_results, scoped_scan_cursor,
+    state_from_text, state_text,
 };
 use crate::runtime::api::{
     CloudflareJournalConfig, INSPECTION_PREVIEW_BYTES, JobSpec, JobState, JournalConfig,
     JournalStats, Metadata, Object, ObjectPreview,
 };
-use crate::runtime::events::{ByteBudget, Permit, budgeted_bytes};
-use crate::runtime::identity::{decode_scoped_id, encode_scoped_id};
+use crate::runtime::events::ByteBudget;
+use crate::runtime::identity::decode_scoped_id;
 
 const PURGE_BATCH: usize = 500;
 const DEFAULT_HTTP_TIMEOUT: Duration = Duration::from_secs(30);
-
-enum WriteRequest {
-    Op {
-        term: u64,
-        op: JournalOp,
-        reply: oneshot::Sender<CommitOutcome>,
-    },
-    Close {
-        reply: oneshot::Sender<()>,
-    },
-}
-
-type ActiveTermSender = Mutex<Option<(u64, watch::Sender<bool>)>>;
 
 /// Single-leader journal backend talking to a Cloudflare Durable Object SQLite + R2 gateway.
 pub(crate) struct CloudflareJournal {
@@ -56,14 +43,8 @@ pub(crate) struct CloudflareJournal {
     endpoint: String,
     config: CloudflareJournalConfig,
     holder_id: String,
-    tx: mpsc::Sender<WriteRequest>,
-    pending: Arc<AtomicUsize>,
-    stats: Arc<Mutex<JournalStats>>,
-    active_lost_tx: Arc<ActiveTermSender>,
-    #[cfg(test)]
-    pause_renewal: Arc<std::sync::atomic::AtomicBool>,
-    #[cfg(test)]
-    active_stop_renew_tx: Arc<Mutex<Option<watch::Sender<bool>>>>,
+    queue: JournalQueue,
+    active_term: Arc<ActiveTermSlot>,
 }
 
 impl CloudflareJournal {
@@ -114,58 +95,45 @@ impl CloudflareJournal {
             .context("build Cloudflare journal HTTP client")?;
 
         let holder_id = uuid::Uuid::new_v4().to_string();
-        let (tx, rx) = mpsc::channel(journal.queue_capacity.max(1));
-        let pending = Arc::new(AtomicUsize::new(0));
-        let stats = Arc::new(Mutex::new(JournalStats::default()));
-        let active_lost_tx = Arc::new(Mutex::new(None));
-        #[cfg(test)]
-        let pause_renewal = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        #[cfg(test)]
-        let active_stop_renew_tx = Arc::new(Mutex::new(None));
-
-        tokio::spawn(writer_loop(
-            client.clone(),
-            endpoint.clone(),
-            holder_id.clone(),
-            rx,
-            journal.max_batch.max(1),
-            Arc::clone(&pending),
-            Arc::clone(&stats),
-            Arc::clone(&active_lost_tx),
-        ));
+        let active_term = Arc::new(ActiveTermSlot::new());
+        let queue_client = client.clone();
+        let queue_endpoint = endpoint.clone();
+        let queue_holder_id = holder_id.clone();
+        let queue_active_term = Arc::clone(&active_term);
+        let queue = JournalQueue::spawn(
+            "Cloudflare",
+            journal.queue_capacity,
+            journal.max_batch,
+            move |term, ops| {
+                let client = queue_client.clone();
+                let endpoint = queue_endpoint.clone();
+                let holder_id = queue_holder_id.clone();
+                let active_term = Arc::clone(&queue_active_term);
+                Box::pin(async move {
+                    commit_batch(&client, &endpoint, &holder_id, term, &ops, &active_term).await
+                })
+            },
+        );
 
         Ok(Arc::new(Self {
             client,
             endpoint,
             config: config.clone(),
             holder_id,
-            tx,
-            pending,
-            stats,
-            active_lost_tx,
-            #[cfg(test)]
-            pause_renewal,
-            #[cfg(test)]
-            active_stop_renew_tx,
+            queue,
+            active_term,
         }))
     }
 
     #[cfg(test)]
     pub(crate) fn set_pause_renewal(&self, paused: bool) {
-        self.pause_renewal.store(paused, Ordering::SeqCst);
+        self.active_term.set_pause_renewal(paused);
     }
 
     #[cfg(test)]
     pub(crate) async fn abort_without_relinquish(&self) {
-        self.pause_renewal.store(true, Ordering::SeqCst);
-        if let Some(tx) = self
-            .active_stop_renew_tx
-            .lock()
-            .expect("stop renew slot poisoned")
-            .take()
-        {
-            tx.send_replace(true);
-        }
+        self.active_term.set_pause_renewal(true);
+        self.active_term.stop_renewal();
         self.close().await;
     }
 }
@@ -217,51 +185,53 @@ impl JournalBackend for CloudflareJournal {
                 live_settings_json: None,
             };
 
-            let (lost_tx, lost_rx) = watch::channel(false);
-            *self
-                .active_lost_tx
-                .lock()
-                .expect("active lost sender poisoned") = Some((term, lost_tx.clone()));
-
-            let (stop_renew_tx, stop_renew_rx) = watch::channel(false);
-            #[cfg(test)]
-            {
-                *self
-                    .active_stop_renew_tx
-                    .lock()
-                    .expect("stop renew slot poisoned") = Some(stop_renew_tx.clone());
-            }
-
-            let safety_margin = lease_safety_margin(self.config.lease_duration);
-            let local_valid_until =
-                started + self.config.lease_duration.saturating_sub(safety_margin);
-            let lease_deadline = Arc::new(LeaseDeadline::new(local_valid_until));
-
-            tokio::spawn(renew_lease_loop(
-                self.client.clone(),
-                self.endpoint.clone(),
-                self.holder_id.clone(),
+            let renew_client = self.client.clone();
+            let renew_endpoint = self.endpoint.clone();
+            let renew_holder_id = self.holder_id.clone();
+            let rel_client = self.client.clone();
+            let rel_endpoint = self.endpoint.clone();
+            let rel_holder_id = self.holder_id.clone();
+            let lease = self.active_term.spawn_lease_renewal(
                 term,
                 self.config.lease_duration,
-                local_valid_until,
-                Arc::clone(&lease_deadline),
-                lost_tx,
-                stop_renew_rx,
-                #[cfg(test)]
-                Arc::clone(&self.pause_renewal),
-            ));
-
-            let client = self.client.clone();
-            let endpoint = self.endpoint.clone();
-            let holder_id = self.holder_id.clone();
-            let stop_on_drop = stop_renew_tx.clone();
-            let lease =
-                LeaseHandle::with_deadline(lost_rx, lease_deadline, stop_on_drop, move || {
+                started,
+                move |req_timeout| {
+                    let client = renew_client.clone();
+                    let endpoint = renew_endpoint.clone();
+                    let holder_id = renew_holder_id.clone();
                     Box::pin(async move {
-                        stop_renew_tx.send_replace(true);
+                        match post_json_detailed::<RenewRequest, RenewResponse>(
+                            &client,
+                            &endpoint,
+                            "renew",
+                            &RenewRequest {
+                                holder_id: &holder_id,
+                                term,
+                                lease_duration_ms: lease_ms,
+                            },
+                            Some(req_timeout),
+                        )
+                        .await
+                        {
+                            Ok(RenewResponse { ok: true }) => RenewOutcome::Renewed,
+                            Ok(RenewResponse { ok: false }) => RenewOutcome::Lost,
+                            Err(err) if err.is_auth_or_client() => {
+                                tracing::error!(error = %err.message, "lease renewal rejected");
+                                RenewOutcome::Lost
+                            }
+                            Err(err) => RenewOutcome::Retry(err.message),
+                        }
+                    })
+                },
+                move || {
+                    let client = rel_client.clone();
+                    let endpoint = rel_endpoint.clone();
+                    let holder_id = rel_holder_id.clone();
+                    Box::pin(async move {
                         let _ = send_relinquish(&client, &endpoint, &holder_id, term).await;
                     })
-                });
+                },
+            );
 
             Ok(Some(Leadership {
                 term,
@@ -280,22 +250,7 @@ impl JournalBackend for CloudflareJournal {
         term: u64,
         op: JournalOp,
     ) -> Result<oneshot::Receiver<CommitOutcome>, RuntimeError> {
-        let (reply, receiver) = oneshot::channel();
-        self.pending.fetch_add(1, Ordering::Relaxed);
-        match self.tx.try_send(WriteRequest::Op { term, op, reply }) {
-            Ok(()) => Ok(receiver),
-            Err(err) => {
-                self.pending.fetch_sub(1, Ordering::Relaxed);
-                Err(match err {
-                    mpsc::error::TrySendError::Full(_) => {
-                        RuntimeError::exhausted("Cloudflare journal commit queue is full")
-                    }
-                    mpsc::error::TrySendError::Closed(_) => {
-                        RuntimeError::unavailable("Cloudflare journal is closed")
-                    }
-                })
-            }
-        }
+        self.queue.enqueue(term, op)
     }
 
     fn spec_hash<'a>(&'a self, job_id: &'a str) -> BoxFuture<'a, Result<Option<String>>> {
@@ -360,27 +315,7 @@ impl JournalBackend for CloudflareJournal {
                 job.outputs.clear();
                 return Ok(Some(job));
             }
-            let total_bytes: usize = job
-                .outputs
-                .iter()
-                .filter_map(|obj| match obj {
-                    Object::Inline { data, .. } => Some(data.len()),
-                    Object::Uri { .. } => None,
-                })
-                .sum();
-            let mut permit = Permit::new(result_budget);
-            if !permit.grow(total_bytes) {
-                return Err(RuntimeError::exhausted(
-                    "result budget is exhausted; retry the read later",
-                )
-                .into());
-            }
-            for obj in &mut job.outputs {
-                if let Object::Inline { data, .. } = obj {
-                    let reserved = permit.split(data.len());
-                    *data = budgeted_bytes(std::mem::take(data), reserved);
-                }
-            }
+            reserve_loaded_results(&mut job.outputs, result_budget)?;
             Ok(Some(job))
         })
     }
@@ -426,12 +361,11 @@ impl JournalBackend for CloudflareJournal {
         limit: usize,
     ) -> BoxFuture<'a, Result<Vec<StoredJob>>> {
         Box::pin(async move {
-            let before = before.map(|(created_at_ms, id)| WireScanCursor {
-                created_at_ms,
-                job_id: match namespace {
-                    Some(ns) => encode_scoped_id(ns, &id),
-                    None => id,
-                },
+            let before = scoped_scan_cursor(before, namespace).map(|(created_at_ms, job_id)| {
+                WireScanCursor {
+                    created_at_ms,
+                    job_id,
+                }
             });
             let resp: ScanJobsResponse = post_json(
                 &self.client,
@@ -472,7 +406,7 @@ impl JournalBackend for CloudflareJournal {
                 )
                 .await?;
                 if resp.fenced {
-                    signal_term_lost(&self.active_lost_tx, term);
+                    self.active_term.signal_lost(term);
                     bail!("Cloudflare scheduler lease lost during purge");
                 }
                 total += resp.deleted;
@@ -484,22 +418,11 @@ impl JournalBackend for CloudflareJournal {
     }
 
     fn stats(&self) -> JournalStats {
-        let mut stats = self
-            .stats
-            .lock()
-            .expect("Cloudflare journal stats poisoned")
-            .clone();
-        stats.pending_ops = self.pending.load(Ordering::Relaxed);
-        stats
+        self.queue.stats()
     }
 
     fn close(&self) -> BoxFuture<'_, ()> {
-        Box::pin(async move {
-            let (reply, receiver) = oneshot::channel();
-            if self.tx.send(WriteRequest::Close { reply }).await.is_ok() {
-                let _ = tokio::time::timeout(Duration::from_secs(5), receiver).await;
-            }
-        })
+        Box::pin(self.queue.close(None, Duration::from_secs(5)))
     }
 }
 
@@ -518,14 +441,6 @@ fn normalize_endpoint(raw: &str) -> Result<String> {
         bail!("Cloudflare journal endpoint must be an http:// or https:// URL with authority");
     }
     Ok(trimmed.to_string())
-}
-
-fn signal_term_lost(slot: &ActiveTermSender, term: u64) {
-    if let Some((active_term, tx)) = slot.lock().expect("lost slot poisoned").as_ref()
-        && *active_term == term
-    {
-        tx.send_replace(true);
-    }
 }
 
 async fn send_relinquish(
@@ -600,307 +515,6 @@ async fn post_json_detailed<Req: Serialize + ?Sized, Resp: for<'de> Deserialize<
     })
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn renew_lease_loop(
-    client: reqwest::Client,
-    endpoint: String,
-    holder_id: String,
-    term: u64,
-    lease_duration: Duration,
-    mut confirmed_until: Instant,
-    lease_deadline: Arc<LeaseDeadline>,
-    lost_tx: watch::Sender<bool>,
-    mut stop: watch::Receiver<bool>,
-    #[cfg(test)] pause_renewal: Arc<std::sync::atomic::AtomicBool>,
-) {
-    let safety_margin = lease_safety_margin(lease_duration);
-    let effective_lease = lease_duration.saturating_sub(safety_margin);
-    let renew_every = Duration::from_millis((lease_duration.as_millis() as u64 * 3 / 10).max(10));
-    let lease_ms = u64::try_from(lease_duration.as_millis()).unwrap_or(u64::MAX);
-    let mut consecutive_failures: u32 = 0;
-
-    loop {
-        #[cfg(test)]
-        if pause_renewal.load(Ordering::Acquire) {
-            tokio::select! {
-                res = stop.changed() => {
-                    if res.is_err() || *stop.borrow() {
-                        return;
-                    }
-                }
-                _ = tokio::time::sleep(Duration::from_millis(20)) => {}
-            }
-            continue;
-        }
-        let sleep_until = confirmed_until.min(Instant::now() + renew_every);
-        tokio::select! {
-            res = stop.changed() => {
-                if res.is_err() || *stop.borrow() {
-                    return;
-                }
-            }
-            _ = tokio::time::sleep_until(sleep_until.into()) => {}
-        }
-        if *stop.borrow() {
-            return;
-        }
-        if lease_deadline.is_expired() || Instant::now() >= confirmed_until {
-            lost_tx.send_replace(true);
-            return;
-        }
-
-        loop {
-            if *stop.borrow() {
-                return;
-            }
-            let now = Instant::now();
-            let started_ns = lease_clock_nanos();
-            if lease_deadline.is_expired() || now >= confirmed_until {
-                lost_tx.send_replace(true);
-                return;
-            }
-            let remaining = confirmed_until.saturating_duration_since(now);
-            let req_timeout = remaining.min(renew_every.max(Duration::from_millis(250)));
-            let res = post_json_detailed::<RenewRequest, RenewResponse>(
-                &client,
-                &endpoint,
-                "renew",
-                &RenewRequest {
-                    holder_id: &holder_id,
-                    term,
-                    lease_duration_ms: lease_ms,
-                },
-                Some(req_timeout),
-            )
-            .await;
-
-            match res {
-                Ok(RenewResponse { ok: true })
-                    if !lease_deadline.is_expired()
-                        && lease_clock_nanos()
-                            < started_ns.saturating_add(
-                                u64::try_from(effective_lease.as_nanos()).unwrap_or(u64::MAX),
-                            )
-                        && Instant::now() < confirmed_until =>
-                {
-                    confirmed_until = now + effective_lease;
-                    lease_deadline.extend_from_nanos(started_ns, effective_lease);
-                    consecutive_failures = 0;
-                    break;
-                }
-                Ok(_) => {
-                    // Explicitly lost or superseded on the Durable Object, or renewed past deadline.
-                    lease_deadline.expire_now();
-                    lost_tx.send_replace(true);
-                    return;
-                }
-                Err(err) if err.is_auth_or_client() => {
-                    tracing::error!(error = %err.message, "lease renewal rejected");
-                    lost_tx.send_replace(true);
-                    return;
-                }
-                Err(err) => {
-                    consecutive_failures = consecutive_failures.saturating_add(1);
-                    let now = Instant::now();
-                    if lease_deadline.is_expired() || now >= confirmed_until {
-                        tracing::error!(
-                            consecutive_failures,
-                            error = %err.message,
-                            "lease renewal failed past lease expiration"
-                        );
-                        lost_tx.send_replace(true);
-                        return;
-                    }
-                    tracing::warn!(
-                        consecutive_failures,
-                        error = %err.message,
-                        "lease renewal failed; retrying before deadline"
-                    );
-                    let retry_delay = confirmed_until
-                        .saturating_duration_since(now)
-                        .min(Duration::from_millis(50));
-                    tokio::select! {
-                        res = stop.changed() => {
-                            if res.is_err() || *stop.borrow() {
-                                return;
-                            }
-                        }
-                        _ = tokio::time::sleep(retry_delay) => {}
-                    }
-                }
-            }
-        }
-    }
-}
-
-fn op_job_id(op: &JournalOp) -> Option<&str> {
-    match op {
-        JournalOp::Accept(r) => Some(&r.job_id),
-        JournalOp::AttemptStart(r) => Some(&r.job_id),
-        JournalOp::Terminal(r) => Some(&r.job_id),
-        JournalOp::Probe | JournalOp::WorkerUpsert(_) | JournalOp::WorkerForget { .. } => None,
-    }
-}
-
-fn drain_op_batch(
-    first_term: u64,
-    first_op: JournalOp,
-    first_reply: oneshot::Sender<CommitOutcome>,
-    rx: &mut mpsc::Receiver<WriteRequest>,
-    max_batch: usize,
-) -> (
-    Vec<(JournalOp, oneshot::Sender<CommitOutcome>)>,
-    Option<WriteRequest>,
-) {
-    let mut batch = vec![(first_op, first_reply)];
-    let mut seen_ids: Option<HashSet<String>> = None;
-    let mut deferred = None;
-    while batch.len() < max_batch {
-        match rx.try_recv() {
-            Ok(WriteRequest::Op {
-                term: next_term,
-                op: next_op,
-                reply: next_reply,
-            }) => {
-                let seen = seen_ids.get_or_insert_with(|| {
-                    op_job_id(&batch[0].0)
-                        .map(str::to_string)
-                        .into_iter()
-                        .collect()
-                });
-                let duplicate = op_job_id(&next_op).is_some_and(|id| seen.contains(id));
-                if next_term != first_term || duplicate {
-                    deferred = Some(WriteRequest::Op {
-                        term: next_term,
-                        op: next_op,
-                        reply: next_reply,
-                    });
-                    break;
-                }
-                if let Some(id) = op_job_id(&next_op) {
-                    seen.insert(id.to_string());
-                }
-                batch.push((next_op, next_reply));
-            }
-            Ok(other) => {
-                deferred = Some(other);
-                break;
-            }
-            Err(_) => break,
-        }
-    }
-    (batch, deferred)
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn flush_write_batch(
-    client: &reqwest::Client,
-    endpoint: &str,
-    holder_id: &str,
-    term: u64,
-    batch: Vec<(JournalOp, oneshot::Sender<CommitOutcome>)>,
-    pending: &AtomicUsize,
-    stats: &Mutex<JournalStats>,
-    active_lost_tx: &ActiveTermSender,
-) {
-    let started = Instant::now();
-    let ops: Vec<&JournalOp> = batch.iter().map(|(op, _)| op).collect();
-    let outcomes = commit_batch(client, endpoint, holder_id, term, &ops, active_lost_tx).await;
-    drop(ops);
-    let elapsed = started.elapsed();
-    let batch_len = batch.len();
-    let committed = match &outcomes {
-        None => batch_len as u64,
-        Some(v) => v.iter().filter(|o| **o == CommitOutcome::Committed).count() as u64,
-    };
-    {
-        let mut st = stats.lock().expect("Cloudflare stats poisoned");
-        st.committed_batches += 1;
-        st.committed_ops += committed;
-        st.last_batch_size = batch_len;
-        st.last_commit_micros = elapsed.as_micros() as u64;
-    }
-    pending.fetch_sub(batch_len, Ordering::Relaxed);
-    match outcomes {
-        None => {
-            for (_, reply) in batch {
-                let _ = reply.send(CommitOutcome::Committed);
-            }
-        }
-        Some(outcomes) => {
-            for ((_, reply), outcome) in batch.into_iter().zip(outcomes) {
-                let _ = reply.send(outcome);
-            }
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn writer_loop(
-    client: reqwest::Client,
-    endpoint: String,
-    holder_id: String,
-    mut rx: mpsc::Receiver<WriteRequest>,
-    max_batch: usize,
-    pending: Arc<AtomicUsize>,
-    stats: Arc<Mutex<JournalStats>>,
-    active_lost_tx: Arc<ActiveTermSender>,
-) {
-    let mut deferred: Option<WriteRequest> = None;
-    loop {
-        let first = match deferred.take() {
-            Some(req) => req,
-            None => match rx.recv().await {
-                Some(req) => req,
-                None => break,
-            },
-        };
-        match first {
-            WriteRequest::Close { reply } => {
-                let mut tail = deferred.take().or_else(|| rx.try_recv().ok());
-                while let Some(req) = tail.take() {
-                    if let WriteRequest::Op { term, op, reply } = req {
-                        let (batch, next_deferred) =
-                            drain_op_batch(term, op, reply, &mut rx, max_batch);
-                        flush_write_batch(
-                            &client,
-                            &endpoint,
-                            &holder_id,
-                            term,
-                            batch,
-                            &pending,
-                            &stats,
-                            &active_lost_tx,
-                        )
-                        .await;
-                        tail = next_deferred.or_else(|| rx.try_recv().ok());
-                    } else {
-                        tail = rx.try_recv().ok();
-                    }
-                }
-                rx.close();
-                let _ = reply.send(());
-                return;
-            }
-            WriteRequest::Op { term, op, reply } => {
-                let (batch, next_deferred) = drain_op_batch(term, op, reply, &mut rx, max_batch);
-                deferred = next_deferred;
-                flush_write_batch(
-                    &client,
-                    &endpoint,
-                    &holder_id,
-                    term,
-                    batch,
-                    &pending,
-                    &stats,
-                    &active_lost_tx,
-                )
-                .await;
-            }
-        }
-    }
-}
-
 enum CommitHttpResult {
     Response(CommitBatchResponse),
     Rejected(String),
@@ -912,11 +526,11 @@ async fn send_commit_batch(
     endpoint: &str,
     holder_id: &str,
     term: u64,
-    ops: &[&JournalOp],
+    ops: &[JournalOp],
 ) -> CommitHttpResult {
     let wire_ops = match ops
         .iter()
-        .map(|op| WireCommitOp::try_from(*op))
+        .map(WireCommitOp::try_from)
         .collect::<Result<Vec<_>>>()
     {
         Ok(v) => v,
@@ -1032,10 +646,10 @@ async fn commit_batch(
     endpoint: &str,
     holder_id: &str,
     term: u64,
-    ops: &[&JournalOp],
-    active_lost_tx: &ActiveTermSender,
+    ops: &[JournalOp],
+    active_term: &ActiveTermSlot,
 ) -> Option<Vec<CommitOutcome>> {
-    commit_batch_inner(client, endpoint, holder_id, term, ops, active_lost_tx, true).await
+    commit_batch_inner(client, endpoint, holder_id, term, ops, active_term, true).await
 }
 
 async fn commit_batch_inner(
@@ -1043,10 +657,26 @@ async fn commit_batch_inner(
     endpoint: &str,
     holder_id: &str,
     term: u64,
-    ops: &[&JournalOp],
-    active_lost_tx: &ActiveTermSender,
+    ops: &[JournalOp],
+    active_term: &ActiveTermSlot,
     allow_split: bool,
 ) -> Option<Vec<CommitOutcome>> {
+    let split_or_rollback = |reason: String| async move {
+        Some(
+            isolate_failed_batch(ops, allow_split, reason, |op| {
+                Box::pin(commit_batch_inner(
+                    client,
+                    endpoint,
+                    holder_id,
+                    term,
+                    std::slice::from_ref(op),
+                    active_term,
+                    false,
+                ))
+            })
+            .await,
+        )
+    };
     match send_commit_batch(client, endpoint, holder_id, term, ops).await {
         CommitHttpResult::Response(resp) => match resp.outcome.as_str() {
             "committed" => None,
@@ -1054,67 +684,25 @@ async fn commit_batch_inner(
                 let reason = resp
                     .reason
                     .unwrap_or_else(|| "Cloudflare scheduler lease expired or superseded".into());
-                signal_term_lost(active_lost_tx, term);
+                active_term.signal_lost(term);
                 Some(vec![CommitOutcome::Fenced(reason); ops.len()])
             }
             "rolled_back" => {
                 let reason = resp
                     .reason
                     .unwrap_or_else(|| "Cloudflare journal commit rolled back".into());
-                if !allow_split || ops.len() == 1 {
-                    Some(vec![CommitOutcome::RolledBack(reason); ops.len()])
-                } else {
-                    let mut out = Vec::with_capacity(ops.len());
-                    for op in ops {
-                        let outcome = Box::pin(commit_batch_inner(
-                            client,
-                            endpoint,
-                            holder_id,
-                            term,
-                            &[op],
-                            active_lost_tx,
-                            false,
-                        ))
-                        .await
-                        .and_then(|mut v| v.pop())
-                        .unwrap_or(CommitOutcome::Committed);
-                        out.push(outcome);
-                    }
-                    Some(out)
-                }
+                split_or_rollback(reason).await
             }
             other => {
                 let reason = format!(
                     "unexpected /v1/commit_batch outcome '{other}': {}",
                     resp.reason.unwrap_or_default()
                 );
-                signal_term_lost(active_lost_tx, term);
+                active_term.signal_lost(term);
                 Some(vec![CommitOutcome::Unknown(reason); ops.len()])
             }
         },
-        CommitHttpResult::Rejected(err) => {
-            if !allow_split || ops.len() == 1 {
-                Some(vec![CommitOutcome::RolledBack(err); ops.len()])
-            } else {
-                let mut out = Vec::with_capacity(ops.len());
-                for op in ops {
-                    let outcome = Box::pin(commit_batch_inner(
-                        client,
-                        endpoint,
-                        holder_id,
-                        term,
-                        &[op],
-                        active_lost_tx,
-                        false,
-                    ))
-                    .await
-                    .and_then(|mut v| v.pop())
-                    .unwrap_or(CommitOutcome::Committed);
-                    out.push(outcome);
-                }
-                Some(out)
-            }
-        }
+        CommitHttpResult::Rejected(err) => split_or_rollback(err).await,
         CommitHttpResult::Ambiguous(err) => {
             let mut out = Vec::with_capacity(ops.len());
             let mut any_unknown = false;
@@ -1131,22 +719,11 @@ async fn commit_batch_inner(
                 }
             }
             if any_unknown {
-                signal_term_lost(active_lost_tx, term);
+                active_term.signal_lost(term);
             }
             Some(out)
         }
     }
-}
-
-fn state_from_text(text: &str) -> Result<JobState> {
-    Ok(match text {
-        "queued" => JobState::Queued,
-        "running" => JobState::Running,
-        "succeeded" => JobState::Succeeded,
-        "failed" => JobState::Failed,
-        "cancelled" => JobState::Cancelled,
-        other => return Err(anyhow!("unknown Cloudflare journal job state '{other}'")),
-    })
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1596,6 +1173,7 @@ mod tests {
     use crate::runtime::api::{
         Durability, ErrorInfo, EventKind, JobScan, RuntimeConfig, SubmitRequest,
     };
+    use crate::runtime::identity::encode_scoped_id;
     use crate::worker_service::WorkerGrpcService;
 
     #[derive(Clone)]

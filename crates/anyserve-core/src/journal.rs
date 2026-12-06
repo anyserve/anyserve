@@ -8,6 +8,7 @@
 mod preview;
 
 use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -177,6 +178,10 @@ impl LeaseHandle {
         self.deadline.clone()
     }
 
+    pub(crate) fn is_lost_or_expired(&self) -> bool {
+        *self.lost.borrow() || self.deadline.as_ref().is_some_and(|d| d.is_expired())
+    }
+
     pub(crate) async fn relinquish(&self) {
         if let Some(deadline) = &self.deadline {
             deadline.expire_now();
@@ -190,6 +195,621 @@ impl LeaseHandle {
             cb().await;
         }
     }
+}
+
+pub(crate) enum RenewOutcome {
+    Renewed,
+    Lost,
+    Retry(String),
+}
+
+struct ActiveTerm {
+    term: u64,
+    lost_tx: watch::Sender<bool>,
+    #[cfg(test)]
+    stop_renew_tx: watch::Sender<bool>,
+}
+
+/// Tracks the active leader term so fenced writes/purges notify only the
+/// matching lease-loss watcher, and owns the shared lease-renewal loop.
+pub(crate) struct ActiveTermSlot {
+    inner: Mutex<Option<ActiveTerm>>,
+    #[cfg(test)]
+    pause_renewal: std::sync::atomic::AtomicBool,
+}
+
+impl ActiveTermSlot {
+    pub(crate) fn new() -> Self {
+        Self {
+            inner: Mutex::new(None),
+            #[cfg(test)]
+            pause_renewal: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    pub(crate) fn signal_lost(&self, term: u64) {
+        if let Some(active) = self
+            .inner
+            .lock()
+            .expect("active term slot poisoned")
+            .as_ref()
+            && active.term == term
+        {
+            active.lost_tx.send_replace(true);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_pause_renewal(&self, paused: bool) {
+        self.pause_renewal.store(paused, Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stop_renewal(&self) {
+        if let Some(active) = self
+            .inner
+            .lock()
+            .expect("active term slot poisoned")
+            .as_ref()
+        {
+            active.stop_renew_tx.send_replace(true);
+        }
+    }
+
+    pub(crate) fn spawn_lease_renewal<R, Q>(
+        self: &Arc<Self>,
+        term: u64,
+        lease_duration: Duration,
+        started: Instant,
+        mut renew: R,
+        relinquish: Q,
+    ) -> LeaseHandle
+    where
+        R: FnMut(Duration) -> BoxFuture<'static, RenewOutcome> + Send + 'static,
+        Q: Fn() -> BoxFuture<'static, ()> + Send + Sync + 'static,
+    {
+        let (lost_tx, lost_rx) = watch::channel(false);
+        let (stop_renew_tx, mut stop) = watch::channel(false);
+        *self.inner.lock().expect("active term slot poisoned") = Some(ActiveTerm {
+            term,
+            lost_tx: lost_tx.clone(),
+            #[cfg(test)]
+            stop_renew_tx: stop_renew_tx.clone(),
+        });
+
+        let safety_margin = lease_safety_margin(lease_duration);
+        let effective_lease = lease_duration.saturating_sub(safety_margin);
+        let effective_lease_ns = u64::try_from(effective_lease.as_nanos()).unwrap_or(u64::MAX);
+        let mut confirmed_until = started + effective_lease;
+        let lease_deadline = Arc::new(LeaseDeadline::new(confirmed_until));
+        let relinquish = Arc::new(relinquish);
+
+        let loop_deadline = Arc::clone(&lease_deadline);
+        let loop_relinquish = Arc::clone(&relinquish);
+        #[cfg(test)]
+        let pause_slot = Arc::clone(self);
+        tokio::spawn(async move {
+            let renew_every =
+                Duration::from_millis((lease_duration.as_millis() as u64 * 3 / 10).max(10));
+            let mut consecutive_failures: u32 = 0;
+
+            let expire_and_lose = |deadline: &LeaseDeadline, tx: &watch::Sender<bool>| {
+                deadline.expire_now();
+                tx.send_replace(true);
+            };
+
+            loop {
+                #[cfg(test)]
+                if pause_slot.pause_renewal.load(Ordering::Acquire) {
+                    tokio::select! {
+                        res = stop.changed() => {
+                            if res.is_err() || *stop.borrow() {
+                                return;
+                            }
+                        }
+                        _ = tokio::time::sleep(Duration::from_millis(20)) => {}
+                    }
+                    continue;
+                }
+                let sleep_until = confirmed_until.min(Instant::now() + renew_every);
+                tokio::select! {
+                    res = stop.changed() => {
+                        if res.is_err() || *stop.borrow() {
+                            return;
+                        }
+                    }
+                    _ = tokio::time::sleep_until(sleep_until.into()) => {}
+                }
+                if *stop.borrow() {
+                    return;
+                }
+                if loop_deadline.is_expired() || Instant::now() >= confirmed_until {
+                    expire_and_lose(&loop_deadline, &lost_tx);
+                    return;
+                }
+
+                loop {
+                    if *stop.borrow() {
+                        return;
+                    }
+                    let attempt_started = Instant::now();
+                    let started_ns = lease_clock_nanos();
+                    if loop_deadline.is_expired() || attempt_started >= confirmed_until {
+                        expire_and_lose(&loop_deadline, &lost_tx);
+                        return;
+                    }
+                    let remaining = confirmed_until.saturating_duration_since(attempt_started);
+                    let req_timeout = remaining.min(renew_every.max(Duration::from_millis(250)));
+                    let outcome = match tokio::time::timeout(req_timeout, renew(req_timeout)).await
+                    {
+                        Ok(outcome) => outcome,
+                        Err(_) => RenewOutcome::Retry("lease renewal timed out".into()),
+                    };
+
+                    match outcome {
+                        RenewOutcome::Renewed
+                            if !loop_deadline.is_expired()
+                                && lease_clock_nanos()
+                                    < started_ns.saturating_add(effective_lease_ns)
+                                && Instant::now() < confirmed_until =>
+                        {
+                            confirmed_until = attempt_started + effective_lease;
+                            loop_deadline.extend_from_nanos(started_ns, effective_lease);
+                            consecutive_failures = 0;
+                            break;
+                        }
+                        RenewOutcome::Renewed => {
+                            // Reply arrived past our local deadline even though the backend extended
+                            // the lease; best-effort relinquish so standbys do not wait out a leak.
+                            loop_deadline.expire_now();
+                            let _ =
+                                tokio::time::timeout(Duration::from_millis(500), loop_relinquish())
+                                    .await;
+                            lost_tx.send_replace(true);
+                            return;
+                        }
+                        RenewOutcome::Lost => {
+                            expire_and_lose(&loop_deadline, &lost_tx);
+                            return;
+                        }
+                        RenewOutcome::Retry(err) => {
+                            consecutive_failures = consecutive_failures.saturating_add(1);
+                            let now = Instant::now();
+                            if loop_deadline.is_expired() || now >= confirmed_until {
+                                tracing::error!(
+                                    consecutive_failures,
+                                    error = %err,
+                                    "lease renewal failed past lease expiration"
+                                );
+                                expire_and_lose(&loop_deadline, &lost_tx);
+                                return;
+                            }
+                            tracing::warn!(
+                                consecutive_failures,
+                                error = %err,
+                                "lease renewal failed; retrying before deadline"
+                            );
+                            let retry_delay = confirmed_until
+                                .saturating_duration_since(now)
+                                .min(Duration::from_millis(50));
+                            tokio::select! {
+                                res = stop.changed() => {
+                                    if res.is_err() || *stop.borrow() {
+                                        return;
+                                    }
+                                }
+                                _ = tokio::time::sleep(retry_delay) => {}
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        let stop_on_drop = stop_renew_tx.clone();
+        LeaseHandle::with_deadline(lost_rx, lease_deadline, stop_on_drop, move || {
+            Box::pin(async move {
+                stop_renew_tx.send_replace(true);
+                let _ = tokio::time::timeout(Duration::from_secs(2), relinquish()).await;
+            })
+        })
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct BatchMetrics {
+    pending: AtomicUsize,
+    stats: Mutex<JournalStats>,
+}
+
+impl BatchMetrics {
+    pub(crate) fn inc_pending(&self) {
+        self.pending.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn dec_pending(&self, count: usize) {
+        self.pending.fetch_sub(count, Ordering::Relaxed);
+    }
+
+    pub(crate) fn record_batch(&self, batch_len: usize, committed: u64, elapsed: Duration) {
+        {
+            let mut stats = self.stats.lock().expect("journal stats poisoned");
+            stats.committed_batches += 1;
+            stats.committed_ops += committed;
+            stats.last_batch_size = batch_len;
+            stats.last_commit_micros = elapsed.as_micros() as u64;
+        }
+        self.dec_pending(batch_len);
+    }
+
+    pub(crate) fn snapshot(&self) -> JournalStats {
+        let mut stats = self.stats.lock().expect("journal stats poisoned").clone();
+        stats.pending_ops = self.pending.load(Ordering::Relaxed);
+        stats
+    }
+}
+
+#[derive(PartialEq, Eq, Hash)]
+pub(crate) enum OpBatchKey {
+    Job(String),
+    Worker(String, String),
+}
+
+pub(crate) fn op_batch_key(op: &JournalOp) -> Option<OpBatchKey> {
+    match op {
+        JournalOp::Accept(r) => Some(OpBatchKey::Job(r.job_id.clone())),
+        JournalOp::AttemptStart(r) => Some(OpBatchKey::Job(r.job_id.clone())),
+        JournalOp::Terminal(r) => Some(OpBatchKey::Job(r.job_id.clone())),
+        JournalOp::WorkerUpsert(r) => {
+            Some(OpBatchKey::Worker(r.namespace.clone(), r.worker_id.clone()))
+        }
+        JournalOp::WorkerForget {
+            namespace,
+            worker_id,
+        } => Some(OpBatchKey::Worker(namespace.clone(), worker_id.clone())),
+        JournalOp::Probe => None,
+    }
+}
+
+pub(crate) fn reply_batch_outcomes(
+    replies: impl IntoIterator<Item = oneshot::Sender<CommitOutcome>>,
+    outcomes: Option<Vec<CommitOutcome>>,
+) {
+    match outcomes {
+        None => {
+            for reply in replies {
+                let _ = reply.send(CommitOutcome::Committed);
+            }
+        }
+        Some(outcomes) => {
+            for (reply, outcome) in replies.into_iter().zip(outcomes) {
+                let _ = reply.send(outcome);
+            }
+        }
+    }
+}
+
+pub(crate) fn finish_batch(
+    metrics: &BatchMetrics,
+    replies: impl ExactSizeIterator<Item = oneshot::Sender<CommitOutcome>>,
+    outcomes: Option<Vec<CommitOutcome>>,
+    elapsed: Duration,
+) {
+    let batch_len = replies.len();
+    let committed = match &outcomes {
+        None => batch_len as u64,
+        Some(outcomes) => outcomes
+            .iter()
+            .filter(|outcome| **outcome == CommitOutcome::Committed)
+            .count() as u64,
+    };
+    metrics.record_batch(batch_len, committed, elapsed);
+    reply_batch_outcomes(replies, outcomes);
+}
+
+pub(crate) async fn isolate_failed_batch<'a, F, Fut>(
+    ops: &'a [JournalOp],
+    allow_split: bool,
+    error: String,
+    mut run_single: F,
+) -> Vec<CommitOutcome>
+where
+    F: FnMut(&'a JournalOp) -> Fut,
+    Fut: std::future::Future<Output = Option<Vec<CommitOutcome>>>,
+{
+    if !allow_split || ops.len() == 1 {
+        return vec![CommitOutcome::RolledBack(error); ops.len()];
+    }
+    let mut out = Vec::with_capacity(ops.len());
+    for op in ops {
+        let outcome = run_single(op)
+            .await
+            .and_then(|mut outcomes| outcomes.pop())
+            .unwrap_or(CommitOutcome::Committed);
+        out.push(outcome);
+    }
+    out
+}
+
+pub(crate) enum WriteRequest {
+    Op {
+        term: u64,
+        op: JournalOp,
+        reply: oneshot::Sender<CommitOutcome>,
+    },
+    Close {
+        reply: oneshot::Sender<()>,
+    },
+}
+
+fn drain_term_op_batch(
+    first_term: u64,
+    first_op: JournalOp,
+    first_reply: oneshot::Sender<CommitOutcome>,
+    rx: &mut mpsc::Receiver<WriteRequest>,
+    max_batch: usize,
+) -> (
+    Vec<JournalOp>,
+    Vec<oneshot::Sender<CommitOutcome>>,
+    Option<WriteRequest>,
+) {
+    let mut ops = vec![first_op];
+    let mut replies = vec![first_reply];
+    let mut seen_keys: Option<HashSet<OpBatchKey>> = None;
+    let mut deferred = None;
+    while ops.len() < max_batch {
+        match rx.try_recv() {
+            Ok(WriteRequest::Op {
+                term: next_term,
+                op: next_op,
+                reply: next_reply,
+            }) => {
+                let seen =
+                    seen_keys.get_or_insert_with(|| op_batch_key(&ops[0]).into_iter().collect());
+                let next_key = op_batch_key(&next_op);
+                if next_term != first_term
+                    || next_key.as_ref().is_some_and(|key| seen.contains(key))
+                {
+                    deferred = Some(WriteRequest::Op {
+                        term: next_term,
+                        op: next_op,
+                        reply: next_reply,
+                    });
+                    break;
+                }
+                if let Some(key) = next_key {
+                    seen.insert(key);
+                }
+                ops.push(next_op);
+                replies.push(next_reply);
+            }
+            Ok(other) => {
+                deferred = Some(other);
+                break;
+            }
+            Err(_) => break,
+        }
+    }
+    (ops, replies, deferred)
+}
+
+/// Group-commit queue shared by term-fenced backends (PostgreSQL, Cloudflare).
+pub(crate) struct JournalQueue {
+    tx: mpsc::Sender<WriteRequest>,
+    metrics: Arc<BatchMetrics>,
+    backend_name: &'static str,
+}
+
+impl JournalQueue {
+    pub(crate) fn spawn<F>(
+        backend_name: &'static str,
+        queue_capacity: usize,
+        max_batch: usize,
+        mut commit: F,
+    ) -> Self
+    where
+        F: FnMut(u64, Vec<JournalOp>) -> BoxFuture<'static, Option<Vec<CommitOutcome>>>
+            + Send
+            + 'static,
+    {
+        let (tx, mut rx) = mpsc::channel(queue_capacity.max(1));
+        let metrics = Arc::new(BatchMetrics::default());
+        let loop_metrics = Arc::clone(&metrics);
+        let max_batch = max_batch.max(1);
+        tokio::spawn(async move {
+            let mut deferred: Option<WriteRequest> = None;
+            loop {
+                let first = match deferred.take() {
+                    Some(req) => req,
+                    None => match rx.recv().await {
+                        Some(req) => req,
+                        None => break,
+                    },
+                };
+                match first {
+                    WriteRequest::Close { reply } => {
+                        rx.close();
+                        let mut close_replies = vec![reply];
+                        let mut tail = rx.try_recv().ok();
+                        while let Some(req) = tail.take() {
+                            match req {
+                                WriteRequest::Op { term, op, reply } => {
+                                    let (ops, replies, next_deferred) =
+                                        drain_term_op_batch(term, op, reply, &mut rx, max_batch);
+                                    let started = Instant::now();
+                                    let outcomes = commit(term, ops).await;
+                                    finish_batch(
+                                        &loop_metrics,
+                                        replies.into_iter(),
+                                        outcomes,
+                                        started.elapsed(),
+                                    );
+                                    tail = next_deferred.or_else(|| rx.try_recv().ok());
+                                }
+                                WriteRequest::Close { reply } => {
+                                    close_replies.push(reply);
+                                    tail = rx.try_recv().ok();
+                                }
+                            }
+                        }
+                        for reply in close_replies {
+                            let _ = reply.send(());
+                        }
+                        return;
+                    }
+                    WriteRequest::Op { term, op, reply } => {
+                        let (ops, replies, next_deferred) =
+                            drain_term_op_batch(term, op, reply, &mut rx, max_batch);
+                        deferred = next_deferred;
+                        let started = Instant::now();
+                        let outcomes = commit(term, ops).await;
+                        finish_batch(
+                            &loop_metrics,
+                            replies.into_iter(),
+                            outcomes,
+                            started.elapsed(),
+                        );
+                    }
+                }
+            }
+        });
+        Self {
+            tx,
+            metrics,
+            backend_name,
+        }
+    }
+
+    pub(crate) fn enqueue(
+        &self,
+        term: u64,
+        op: JournalOp,
+    ) -> Result<oneshot::Receiver<CommitOutcome>, RuntimeError> {
+        let (reply, receiver) = oneshot::channel();
+        self.metrics.inc_pending();
+        match self.tx.try_send(WriteRequest::Op { term, op, reply }) {
+            Ok(()) => Ok(receiver),
+            Err(err) => {
+                self.metrics.dec_pending(1);
+                Err(match err {
+                    mpsc::error::TrySendError::Full(_) => RuntimeError::exhausted(format!(
+                        "{} journal commit queue is full",
+                        self.backend_name
+                    )),
+                    mpsc::error::TrySendError::Closed(_) => RuntimeError::unavailable(format!(
+                        "{} journal is closed",
+                        self.backend_name
+                    )),
+                })
+            }
+        }
+    }
+
+    pub(crate) fn stats(&self) -> JournalStats {
+        self.metrics.snapshot()
+    }
+
+    pub(crate) async fn close(&self, send_timeout: Option<Duration>, wait_timeout: Duration) {
+        let (reply, receiver) = oneshot::channel();
+        let sent = match send_timeout {
+            Some(timeout) => {
+                tokio::time::timeout(timeout, self.tx.send(WriteRequest::Close { reply }))
+                    .await
+                    .is_ok_and(|res| res.is_ok())
+            }
+            None => self.tx.send(WriteRequest::Close { reply }).await.is_ok(),
+        };
+        if sent {
+            let _ = tokio::time::timeout(wait_timeout, receiver).await;
+        }
+    }
+}
+
+pub(crate) fn reserve_result_permit(
+    result_budget: Arc<ByteBudget>,
+    total_bytes: usize,
+) -> Result<Permit> {
+    let mut permit = Permit::new(result_budget);
+    if !permit.grow(total_bytes) {
+        return Err(
+            RuntimeError::exhausted("result budget is exhausted; retry the read later").into(),
+        );
+    }
+    Ok(permit)
+}
+
+pub(crate) fn budget_inline_object(object: &mut Object, permit: &mut Permit) {
+    if let Object::Inline { data, .. } = object {
+        let reserved = permit.split(data.len());
+        *data = budgeted_bytes(std::mem::take(data), reserved);
+    }
+}
+
+pub(crate) fn reserve_loaded_results(
+    outputs: &mut [Object],
+    result_budget: Arc<ByteBudget>,
+) -> Result<()> {
+    let total_bytes: usize = outputs
+        .iter()
+        .filter_map(|obj| match obj {
+            Object::Inline { data, .. } => Some(data.len()),
+            Object::Uri { .. } => None,
+        })
+        .sum();
+    let mut permit = reserve_result_permit(result_budget, total_bytes)?;
+    for obj in outputs {
+        budget_inline_object(obj, &mut permit);
+    }
+    Ok(())
+}
+
+pub(crate) fn scoped_scan_cursor(
+    before: Option<(u64, String)>,
+    namespace: Option<&str>,
+) -> Option<(u64, String)> {
+    before.map(|(at, id)| match namespace {
+        Some(ns) => (at, crate::runtime::identity::encode_scoped_id(ns, &id)),
+        None => (at, id),
+    })
+}
+
+pub(crate) fn terminal_recovery_bounds(terminal_recovery: TerminalRecovery) -> Option<(i64, i64)> {
+    if terminal_recovery.limit == 0 || terminal_recovery.retention.is_zero() {
+        return None;
+    }
+    let retention_ms = u64::try_from(terminal_recovery.retention.as_millis()).unwrap_or(u64::MAX);
+    let cutoff_ms = crate::now_ms().saturating_sub(retention_ms);
+    let limit = i64::try_from(terminal_recovery.limit).unwrap_or(i64::MAX);
+    Some((cutoff_ms.min(i64::MAX as u64) as i64, limit))
+}
+
+pub(crate) fn attach_recovery_object<'r, R: Row>(
+    batch: &mut [StoredJob],
+    positions: &HashMap<String, usize>,
+    row: &'r R,
+) -> Result<()>
+where
+    for<'c> &'c str: sqlx::ColumnIndex<R>,
+    &'r str: sqlx::Type<R::Database> + sqlx::Decode<'r, R::Database>,
+    String: sqlx::Type<R::Database> + sqlx::Decode<'r, R::Database>,
+    i64: sqlx::Type<R::Database> + sqlx::Decode<'r, R::Database>,
+    Vec<u8>: sqlx::Type<R::Database> + sqlx::Decode<'r, R::Database>,
+    Option<String>: sqlx::Decode<'r, R::Database>,
+    Option<Vec<u8>>: sqlx::Decode<'r, R::Database>,
+{
+    let id: &str = row.try_get("job_id")?;
+    let job = &mut batch[positions[id]];
+    let object = object_from_row(row)?;
+    match row.try_get::<&str, _>("role")? {
+        ROLE_INPUT => job.spec.inputs.push(object),
+        ROLE_PARAMS if row.try_get::<i64, _>("idx")? == 0 => {
+            if let Object::Inline { data, .. } = object {
+                job.spec.params = data;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 pub(crate) struct Leadership {
@@ -480,8 +1100,7 @@ enum Request {
 pub(crate) struct Journal {
     tx: mpsc::Sender<Request>,
     read_pool: SqlitePool,
-    pending: Arc<AtomicUsize>,
-    stats: Arc<Mutex<JournalStats>>,
+    metrics: Arc<BatchMetrics>,
     max_bytes: Option<u64>,
 }
 
@@ -571,10 +1190,7 @@ impl Journal {
         namespace: Option<&str>,
         limit: usize,
     ) -> Result<Vec<StoredJob>> {
-        let mut cursor = before.map(|(at, id)| match namespace {
-            Some(ns) => (at, crate::runtime::identity::encode_scoped_id(ns, &id)),
-            None => (at, id),
-        });
+        let mut cursor = scoped_scan_cursor(before, namespace);
         let mut out = Vec::with_capacity(limit);
         let batch_size = limit.clamp(1, 251);
         loop {
@@ -697,24 +1313,21 @@ impl Journal {
             .context("open journal read pool")?;
 
         let (tx, rx) = mpsc::channel(config.queue_capacity.max(1));
-        let pending = Arc::new(AtomicUsize::new(0));
-        let stats = Arc::new(Mutex::new(JournalStats::default()));
+        let metrics = Arc::new(BatchMetrics::default());
         tokio::spawn(writer(
             conn,
             rx,
             config.max_batch.max(1),
             config.max_bytes,
             page_size,
-            Arc::clone(&pending),
-            Arc::clone(&stats),
+            Arc::clone(&metrics),
             lock,
         ));
         Ok((
             Journal {
                 tx,
                 read_pool,
-                pending,
-                stats,
+                metrics,
                 max_bytes: config.max_bytes,
             },
             recovery,
@@ -728,11 +1341,11 @@ impl Journal {
         op: JournalOp,
     ) -> Result<oneshot::Receiver<CommitOutcome>, RuntimeError> {
         let (reply, receiver) = oneshot::channel();
-        self.pending.fetch_add(1, Ordering::Relaxed);
+        self.metrics.inc_pending();
         match self.tx.try_send(Request::Op { op, reply }) {
             Ok(()) => Ok(receiver),
             Err(error) => {
-                self.pending.fetch_sub(1, Ordering::Relaxed);
+                self.metrics.dec_pending(1);
                 Err(match error {
                     mpsc::error::TrySendError::Full(_) => {
                         RuntimeError::exhausted("journal commit queue is full")
@@ -768,13 +1381,10 @@ impl Journal {
             .bind(job_id)
             .fetch_one(&mut *tx)
             .await?;
-            let mut permit = Permit::new(result_budget);
-            if !permit.grow(usize::try_from(bytes).context("journal result size")?) {
-                return Err(RuntimeError::exhausted(
-                    "result budget is exhausted; retry the read later",
-                )
-                .into());
-            }
+            let mut permit = reserve_result_permit(
+                result_budget,
+                usize::try_from(bytes).context("journal result size")?,
+            )?;
             let mut rows = sqlx::query(
                 "SELECT uri, content, metadata_json FROM journal_objects
                  WHERE job_id = ? AND role = 'output' ORDER BY idx",
@@ -783,10 +1393,7 @@ impl Journal {
             .fetch(&mut *tx);
             while let Some(row) = rows.try_next().await? {
                 let mut object = object_from_row(&row)?;
-                if let Object::Inline { data, .. } = &mut object {
-                    let reserved = permit.split(data.len());
-                    *data = budgeted_bytes(std::mem::take(data), reserved);
-                }
+                budget_inline_object(&mut object, &mut permit);
                 job.outputs.push(object);
             }
         }
@@ -910,9 +1517,7 @@ impl Journal {
     }
 
     pub(crate) fn stats(&self) -> JournalStats {
-        let mut stats = self.stats.lock().expect("journal stats poisoned").clone();
-        stats.pending_ops = self.pending.load(Ordering::Relaxed);
-        stats
+        self.metrics.snapshot()
     }
 }
 
@@ -1167,18 +1772,7 @@ async fn load_recovery(
         let query = objects.build();
         let mut objects = query.fetch(&mut *conn);
         while let Some(row) = objects.try_next().await? {
-            let id: String = row.try_get("job_id")?;
-            let job = &mut batch[positions[&id]];
-            let object = object_from_row(&row)?;
-            match row.try_get::<&str, _>("role")? {
-                ROLE_INPUT => job.spec.inputs.push(object),
-                ROLE_PARAMS if row.try_get::<i64, _>("idx")? == 0 => {
-                    if let Object::Inline { data, .. } = object {
-                        job.spec.params = data;
-                    }
-                }
-                _ => {}
-            }
+            attach_recovery_object(&mut batch, &positions, &row)?;
         }
         let last = batch.last().expect("nonempty recovery batch");
         cursor = Some((last.created_at_ms, last.job_id.clone()));
@@ -1189,15 +1783,11 @@ async fn load_recovery(
         }
     }
     let mut terminal = Vec::new();
-    if terminal_recovery.limit > 0 && !terminal_recovery.retention.is_zero() {
-        let retention_ms =
-            u64::try_from(terminal_recovery.retention.as_millis()).unwrap_or(u64::MAX);
-        let cutoff_ms = crate::now_ms().saturating_sub(retention_ms);
-        let limit = i64::try_from(terminal_recovery.limit).unwrap_or(i64::MAX);
+    if let Some((cutoff_ms, limit)) = terminal_recovery_bounds(terminal_recovery) {
         let mut query = QueryBuilder::<Sqlite>::new(JOB_COLUMNS);
         query
             .push(" WHERE state IN ('succeeded', 'failed', 'cancelled') AND updated_at_ms >= ")
-            .push_bind(cutoff_ms as i64)
+            .push_bind(cutoff_ms)
             .push(" ORDER BY updated_at_ms DESC, job_id DESC LIMIT ")
             .push_bind(limit);
         let rows = query
@@ -1234,7 +1824,7 @@ pub(crate) fn state_text(state: JobState) -> &'static str {
     }
 }
 
-fn state_from_text(text: &str) -> Result<JobState> {
+pub(crate) fn state_from_text(text: &str) -> Result<JobState> {
     Ok(match text {
         "queued" => JobState::Queued,
         "running" => JobState::Running,
@@ -1515,7 +2105,7 @@ enum Failure {
     Commit(String),
 }
 
-async fn apply_batch(conn: &mut SqliteConnection, ops: &[&JournalOp]) -> Result<(), Failure> {
+async fn apply_batch(conn: &mut SqliteConnection, ops: &[JournalOp]) -> Result<(), Failure> {
     let mut tx = conn
         .begin()
         .await
@@ -1532,7 +2122,7 @@ async fn apply_batch(conn: &mut SqliteConnection, ops: &[&JournalOp]) -> Result<
 
 async fn resolve_commit_failure(
     conn: &mut SqliteConnection,
-    ops: &[&JournalOp],
+    ops: &[JournalOp],
     error: &str,
 ) -> Vec<CommitOutcome> {
     let mut outcomes = Vec::with_capacity(ops.len());
@@ -1550,7 +2140,7 @@ async fn resolve_commit_failure(
 
 async fn commit_batch(
     conn: &mut SqliteConnection,
-    ops: &[&JournalOp],
+    ops: &[JournalOp],
 ) -> Option<Vec<CommitOutcome>> {
     match apply_batch(conn, ops).await {
         Ok(()) => None,
@@ -1562,11 +2152,12 @@ async fn commit_batch(
         Err(Failure::Statement(_)) => {
             let mut outcomes = Vec::with_capacity(ops.len());
             for op in ops {
-                outcomes.push(match apply_batch(conn, &[op]).await {
+                let single = std::slice::from_ref(op);
+                outcomes.push(match apply_batch(conn, single).await {
                     Ok(()) => CommitOutcome::Committed,
                     Err(Failure::Statement(error)) => CommitOutcome::RolledBack(error),
                     Err(Failure::Commit(error)) => {
-                        resolve_commit_failure(conn, &[op], &error).await.remove(0)
+                        resolve_commit_failure(conn, single, &error).await.remove(0)
                     }
                 });
             }
@@ -1694,48 +2285,20 @@ async fn emergency_purge_on_full(conn: &mut SqliteConnection, max_bytes: u64, pa
 
 async fn flush_batch(
     conn: &mut SqliteConnection,
-    batch: &mut Vec<(JournalOp, oneshot::Sender<CommitOutcome>)>,
-    pending: &AtomicUsize,
-    stats: &Mutex<JournalStats>,
+    ops: &mut Vec<JournalOp>,
+    replies: &mut Vec<oneshot::Sender<CommitOutcome>>,
+    metrics: &BatchMetrics,
 ) -> bool {
     let started = Instant::now();
-    let ops: Vec<&JournalOp> = batch.iter().map(|(op, _)| op).collect();
-    let outcomes = commit_batch(conn, &ops).await;
-    drop(ops);
+    let outcomes = commit_batch(conn, ops).await;
+    ops.clear();
     let elapsed = started.elapsed();
-    let batch_len = batch.len();
     let hit_full = outcomes.as_ref().is_some_and(|outcomes| {
         outcomes
             .iter()
             .any(|o| matches!(o, CommitOutcome::RolledBack(reason) if is_sqlite_full(reason)))
     });
-    let committed = match &outcomes {
-        None => batch_len as u64,
-        Some(outcomes) => outcomes
-            .iter()
-            .filter(|outcome| **outcome == CommitOutcome::Committed)
-            .count() as u64,
-    };
-    {
-        let mut stats = stats.lock().expect("journal stats poisoned");
-        stats.committed_batches += 1;
-        stats.committed_ops += committed;
-        stats.last_batch_size = batch_len;
-        stats.last_commit_micros = elapsed.as_micros() as u64;
-    }
-    pending.fetch_sub(batch_len, Ordering::Relaxed);
-    match outcomes {
-        None => {
-            for (_, reply) in batch.drain(..) {
-                let _ = reply.send(CommitOutcome::Committed);
-            }
-        }
-        Some(outcomes) => {
-            for ((_, reply), outcome) in batch.drain(..).zip(outcomes) {
-                let _ = reply.send(outcome);
-            }
-        }
-    }
+    finish_batch(metrics, replies.drain(..), outcomes, elapsed);
     hit_full
 }
 
@@ -1744,19 +2307,37 @@ async fn flush_batch(
 /// untouched while amortizing WAL fsyncs under load.
 const GROUP_COMMIT_COALESCE: Duration = Duration::from_micros(500);
 
-#[allow(clippy::too_many_arguments)]
+fn drain_ready_ops(
+    rx: &mut mpsc::Receiver<Request>,
+    ops: &mut Vec<JournalOp>,
+    replies: &mut Vec<oneshot::Sender<CommitOutcome>>,
+    max_batch: usize,
+) -> Option<Request> {
+    while ops.len() < max_batch {
+        match rx.try_recv() {
+            Ok(Request::Op { op, reply }) => {
+                ops.push(op);
+                replies.push(reply);
+            }
+            Ok(other) => return Some(other),
+            Err(_) => break,
+        }
+    }
+    None
+}
+
 async fn writer(
     mut conn: SqliteConnection,
     mut rx: mpsc::Receiver<Request>,
     max_batch: usize,
     max_bytes: Option<u64>,
     page_size: u64,
-    pending: Arc<AtomicUsize>,
-    stats: Arc<Mutex<JournalStats>>,
+    metrics: Arc<BatchMetrics>,
     _lock: File,
 ) {
     let mut deferred = None;
-    let mut batch = Vec::with_capacity(max_batch.max(1));
+    let mut ops = Vec::with_capacity(max_batch.max(1));
+    let mut replies = Vec::with_capacity(max_batch.max(1));
     let mut prev_batch_size = 0usize;
     loop {
         let request = match deferred.take() {
@@ -1771,14 +2352,15 @@ async fn writer(
                 // Finish everything queued before the close request, batched.
                 while let Ok(request) = rx.try_recv() {
                     if let Request::Op { op, reply } = request {
-                        batch.push((op, reply));
-                        if batch.len() >= max_batch {
-                            let _ = flush_batch(&mut conn, &mut batch, &pending, &stats).await;
+                        ops.push(op);
+                        replies.push(reply);
+                        if ops.len() >= max_batch {
+                            let _ = flush_batch(&mut conn, &mut ops, &mut replies, &metrics).await;
                         }
                     }
                 }
-                if !batch.is_empty() {
-                    let _ = flush_batch(&mut conn, &mut batch, &pending, &stats).await;
+                if !ops.is_empty() {
+                    let _ = flush_batch(&mut conn, &mut ops, &mut replies, &metrics).await;
                 }
                 rx.close();
                 let _ = conn.close().await;
@@ -1796,33 +2378,18 @@ async fn writer(
                 let _ = reply.send(res);
             }
             Request::Op { op, reply } => {
-                batch.push((op, reply));
-                while batch.len() < max_batch {
-                    match rx.try_recv() {
-                        Ok(Request::Op { op, reply }) => batch.push((op, reply)),
-                        Ok(other) => {
-                            deferred = Some(other);
-                            break;
-                        }
-                        Err(_) => break,
-                    }
-                }
-                if prev_batch_size > 1 && deferred.is_none() && batch.len() < max_batch {
+                ops.push(op);
+                replies.push(reply);
+                deferred = drain_ready_ops(&mut rx, &mut ops, &mut replies, max_batch);
+                if prev_batch_size > 1 && deferred.is_none() && ops.len() < max_batch {
                     let deadline = tokio::time::Instant::now() + GROUP_COMMIT_COALESCE;
-                    while batch.len() < max_batch {
+                    while ops.len() < max_batch {
                         match tokio::time::timeout_at(deadline, rx.recv()).await {
                             Ok(Some(Request::Op { op, reply })) => {
-                                batch.push((op, reply));
-                                while batch.len() < max_batch {
-                                    match rx.try_recv() {
-                                        Ok(Request::Op { op, reply }) => batch.push((op, reply)),
-                                        Ok(other) => {
-                                            deferred = Some(other);
-                                            break;
-                                        }
-                                        Err(_) => break,
-                                    }
-                                }
+                                ops.push(op);
+                                replies.push(reply);
+                                deferred =
+                                    drain_ready_ops(&mut rx, &mut ops, &mut replies, max_batch);
                                 if deferred.is_some() {
                                     break;
                                 }
@@ -1835,8 +2402,8 @@ async fn writer(
                         }
                     }
                 }
-                let flushed = batch.len();
-                let hit_full = flush_batch(&mut conn, &mut batch, &pending, &stats).await;
+                let flushed = ops.len();
+                let hit_full = flush_batch(&mut conn, &mut ops, &mut replies, &metrics).await;
                 prev_batch_size = flushed;
                 if hit_full && let Some(cap) = max_bytes {
                     emergency_purge_on_full(&mut conn, cap, page_size).await;
@@ -2668,5 +3235,138 @@ mod tests {
         let (reopened, rec2) = Journal::open(&cfg).await.unwrap();
         assert_eq!(rec2.workers, vec![w1_offline]);
         reopened.close().await;
+    }
+
+    #[tokio::test]
+    async fn active_term_slot_expires_deadline_on_loss_and_relinquishes_late_renewal() {
+        use std::sync::atomic::AtomicBool;
+
+        // 1. RenewOutcome::Lost must immediately expire the local LeaseDeadline and signal loss.
+        let slot = Arc::new(ActiveTermSlot::new());
+        let lease = slot.spawn_lease_renewal(
+            1,
+            Duration::from_millis(200),
+            Instant::now(),
+            |_timeout| Box::pin(async { RenewOutcome::Lost }),
+            || Box::pin(async {}),
+        );
+        let mut lost_rx = lease.lost();
+        tokio::time::timeout(Duration::from_secs(2), lost_rx.changed())
+            .await
+            .expect("Lost outcome must signal lease loss")
+            .unwrap();
+        assert!(*lost_rx.borrow());
+        assert!(lease.deadline().unwrap().is_expired());
+
+        // 2. A Renewed reply arriving after local deadline expiry must trigger best-effort relinquish.
+        let slot2 = Arc::new(ActiveTermSlot::new());
+        let relinquished = Arc::new(AtomicBool::new(false));
+        let rel_flag = Arc::clone(&relinquished);
+        let (renew_started_tx, renew_started_rx) = oneshot::channel::<()>();
+        let started_tx = Arc::new(Mutex::new(Some(renew_started_tx)));
+        let (allow_renew_tx, allow_renew_rx) = oneshot::channel::<()>();
+        let allow_rx = Arc::new(tokio::sync::Mutex::new(Some(allow_renew_rx)));
+        let lease2 = slot2.spawn_lease_renewal(
+            2,
+            Duration::from_millis(200),
+            Instant::now(),
+            move |_timeout| {
+                let started_tx = Arc::clone(&started_tx);
+                let allow_rx = Arc::clone(&allow_rx);
+                Box::pin(async move {
+                    if let Some(tx) = started_tx.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    if let Some(rx) = allow_rx.lock().await.take() {
+                        let _ = rx.await;
+                    }
+                    RenewOutcome::Renewed
+                })
+            },
+            move || {
+                let rel_flag = Arc::clone(&rel_flag);
+                Box::pin(async move {
+                    rel_flag.store(true, Ordering::SeqCst);
+                })
+            },
+        );
+        let mut lost_rx2 = lease2.lost();
+        // Wait until renewal is in flight, expire local deadline, then let renewal return Renewed.
+        tokio::time::timeout(Duration::from_secs(2), renew_started_rx)
+            .await
+            .expect("renewal must start")
+            .unwrap();
+        lease2.deadline().unwrap().expire_now();
+        let _ = allow_renew_tx.send(());
+        tokio::time::timeout(Duration::from_secs(2), lost_rx2.changed())
+            .await
+            .expect("late renewal past local deadline must signal lease loss")
+            .unwrap();
+        assert!(*lost_rx2.borrow());
+        assert!(relinquished.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn journal_queue_splits_duplicate_job_and_worker_keys_across_batches() {
+        let batches: Arc<Mutex<Vec<usize>>> = Arc::new(Mutex::new(Vec::new()));
+        let batches_rec = Arc::clone(&batches);
+        let (first_started_tx, first_started_rx) = oneshot::channel::<()>();
+        let started_tx = Arc::new(Mutex::new(Some(first_started_tx)));
+        let (gate_tx, gate_rx) = oneshot::channel::<()>();
+        let gate = Arc::new(tokio::sync::Mutex::new(Some(gate_rx)));
+        let queue = JournalQueue::spawn("Test", 16, 8, move |_term, ops| {
+            let batches_rec = Arc::clone(&batches_rec);
+            let started_tx = Arc::clone(&started_tx);
+            let gate = Arc::clone(&gate);
+            Box::pin(async move {
+                if let Some(tx) = started_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = gate.lock().await.take() {
+                    let _ = rx.await;
+                }
+                batches_rec.lock().unwrap().push(ops.len());
+                None
+            })
+        });
+
+        let w = WorkerRecord {
+            namespace: "ns".into(),
+            worker_id: "w1".into(),
+            ..Default::default()
+        };
+        // Wait until the writer task has pulled r0 and blocked on gate before queueing r1..r3.
+        let r0 = queue.enqueue(1, JournalOp::Probe).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), first_started_rx)
+            .await
+            .expect("writer must pick up first op")
+            .unwrap();
+        let r1 = queue
+            .enqueue(1, JournalOp::WorkerUpsert(Box::new(w.clone())))
+            .unwrap();
+        let r2 = queue
+            .enqueue(
+                1,
+                JournalOp::WorkerForget {
+                    namespace: "ns".into(),
+                    worker_id: "w1".into(),
+                },
+            )
+            .unwrap();
+        let r3 = queue.enqueue(1, start("job-1", 1)).unwrap();
+        let _ = gate_tx.send(());
+
+        for r in [r0, r1, r2, r3] {
+            assert_eq!(r.await.unwrap(), CommitOutcome::Committed);
+        }
+        queue.close(None, Duration::from_secs(2)).await;
+
+        // Batch 1 is [Probe];
+        // Batch 2 is [WorkerUpsert(ns,w1)] (stopped before duplicate WorkerForget(ns,w1));
+        // Batch 3 is [WorkerForget(ns,w1), AttemptStart(job-1)].
+        let recorded = batches.lock().unwrap().clone();
+        assert_eq!(recorded, vec![1, 1, 2]);
+        assert_eq!(queue.stats().committed_ops, 4);
+        assert_eq!(queue.stats().committed_batches, 3);
     }
 }

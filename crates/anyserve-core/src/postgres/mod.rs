@@ -7,29 +7,29 @@
 //! network waits.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use futures::TryStreamExt;
-use sqlx::postgres::{PgConnectOptions, PgConnection, PgPoolOptions};
-use sqlx::{Connection, PgPool, Postgres as Pg, QueryBuilder, Row};
-use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot, watch};
+use sqlx::postgres::{PgConnectOptions, PgConnection, PgPoolOptions, PgRow};
+use sqlx::{Connection, Executor, PgPool, Postgres as Pg, QueryBuilder, Row};
+use tokio::sync::{Mutex as AsyncMutex, oneshot};
 
 use crate::error::RuntimeError;
 use crate::journal::{
-    BoxFuture, CommitOutcome, JournalBackend, JournalOp, Leadership, LeaseDeadline, LeaseHandle,
-    MAX_RECOVERED_WORKERS, Recovery, StoredJob, StoredJobPreview, StoredSpecRef, TerminalRecovery,
-    decode_worker_records, job_from_row, lease_clock_nanos, lease_safety_margin, metadata_to_json,
-    object_from_row, state_text,
+    ActiveTermSlot, BoxFuture, CommitOutcome, JournalBackend, JournalOp, JournalQueue, Leadership,
+    MAX_RECOVERED_WORKERS, Recovery, RenewOutcome, StoredJob, StoredJobPreview, StoredSpecRef,
+    TerminalRecovery, attach_recovery_object, budget_inline_object, decode_worker_records,
+    isolate_failed_batch, job_from_row, metadata_to_json, object_from_row, reserve_result_permit,
+    scoped_scan_cursor, state_text, terminal_recovery_bounds,
 };
 use crate::runtime::api::{
     INSPECTION_PREVIEW_BYTES, JobState, JournalConfig, JournalStats, Object, ObjectPreview,
     PostgresConfig,
 };
-use crate::runtime::events::{ByteBudget, Permit, budgeted_bytes};
-use crate::runtime::identity::{decode_scoped_id, encode_scoped_id};
+use crate::runtime::events::ByteBudget;
+use crate::runtime::identity::decode_scoped_id;
 
 const SCHEMA_VERSION: i64 = 5;
 const SHARDED_SCHEMA_VERSION: i64 = 6;
@@ -153,48 +153,6 @@ deleted AS (
 SELECT EXISTS (SELECT 1 FROM lease) AS lease_ok
 "#;
 
-const SAVE_CLUSTER_SETTINGS_SHARDED_SQL: &str = r#"
-WITH lease AS (
-    SELECT 1 AS ok
-    FROM scheduler_lease
-    WHERE shard_id = $5
-      AND holder_id = $1
-      AND generation = $2
-      AND expires_at > clock_timestamp()
-    FOR KEY SHARE
-), upserted AS (
-    INSERT INTO cluster_settings (id, settings_json, updated_at_ms, version)
-    SELECT 1, $3, $4, 1
-    WHERE EXISTS (SELECT 1 FROM lease)
-    ON CONFLICT (id) DO UPDATE SET
-        settings_json = EXCLUDED.settings_json,
-        updated_at_ms = EXCLUDED.updated_at_ms,
-        version = cluster_settings.version + 1
-    RETURNING 1
-)
-SELECT EXISTS (SELECT 1 FROM lease) AS lease_ok
-"#;
-
-const CLEAR_CLUSTER_SETTINGS_SHARDED_SQL: &str = r#"
-WITH lease AS (
-    SELECT 1 AS ok
-    FROM scheduler_lease
-    WHERE shard_id = $3
-      AND holder_id = $1
-      AND generation = $2
-      AND expires_at > clock_timestamp()
-    FOR KEY SHARE
-), cleared AS (
-    UPDATE cluster_settings
-    SET settings_json = NULL,
-        updated_at_ms = $4,
-        version = version + 1
-    WHERE id = 1 AND EXISTS (SELECT 1 FROM lease)
-    RETURNING 1
-)
-SELECT EXISTS (SELECT 1 FROM lease) AS lease_ok
-"#;
-
 const SAVE_CLUSTER_SETTINGS_CAS_SQL: &str = r#"
 WITH lease AS (
     SELECT 1 AS ok FROM scheduler_lease
@@ -232,307 +190,228 @@ SELECT EXISTS (SELECT 1 FROM lease) AS lease_ok,
        (SELECT version FROM cleared) AS version
 "#;
 
-const BATCH_WRITE_SQL: &str = r#"
-WITH lease AS (
-    SELECT 1 AS ok
-    FROM scheduler_lease
-    WHERE id = 1
-      AND holder_id = $1
-      AND generation = $2
-      AND expires_at > clock_timestamp()
-    FOR KEY SHARE
-),
-ins_jobs AS (
-    INSERT INTO jobs (
-        job_id, namespace, state, spec_hash, spec_json,
-        attempt_count, max_attempts, created_at_ms, updated_at_ms
-    )
-    SELECT u.job_id, u.namespace, 'queued', u.spec_hash, u.spec_json,
-           0, u.max_attempts, u.created_at_ms, u.created_at_ms
-    FROM UNNEST(
-        $3::text[], $4::text[], $5::text[], $6::text[], $7::bigint[], $8::bigint[]
-    ) AS u(job_id, namespace, spec_hash, spec_json, max_attempts, created_at_ms)
-    WHERE EXISTS (SELECT 1 FROM lease)
-    RETURNING job_id
-),
-upd_starts AS (
-    UPDATE jobs AS j
-    SET attempt_count = j.attempt_count + 1,
-        updated_at_ms = u.at_ms,
-        last_attempt_id = COALESCE(u.attempt_id, j.last_attempt_id),
-        last_worker_id = COALESCE(u.worker_id, j.last_worker_id)
-    FROM UNNEST(
-        $9::text[], $10::bigint[], $11::text[], $12::text[]
-    ) AS u(job_id, at_ms, attempt_id, worker_id)
-    WHERE EXISTS (SELECT 1 FROM lease)
-      AND j.job_id = u.job_id
-      AND j.state = 'queued'
-    RETURNING j.job_id
-),
-upd_terms AS (
-    UPDATE jobs AS j
-    SET state = u.state,
-        updated_at_ms = u.at_ms,
-        error_json = u.error_json,
-        winning_lease_id = u.winning_lease_id,
-        result_digest = u.result_digest,
-        last_attempt_id = u.attempt_id,
-        last_worker_id = u.worker_id
-    FROM UNNEST(
-        $13::text[], $14::text[], $15::bigint[], $16::text[],
-        $17::text[], $18::text[], $19::text[], $20::text[]
-    ) AS u(job_id, state, at_ms, error_json, winning_lease_id, result_digest, attempt_id, worker_id)
-    WHERE EXISTS (SELECT 1 FROM lease)
-      AND j.job_id = u.job_id
-      AND j.state = 'queued'
-    RETURNING j.job_id
-),
-ins_objs AS (
-    INSERT INTO objects (job_id, role, idx, uri, content, metadata_json)
-    SELECT o.job_id, o.role, o.idx, o.uri, o.content, o.metadata_json
-    FROM UNNEST(
-        $21::text[], $22::text[], $23::bigint[], $24::text[], $25::bytea[], $26::text[]
-    ) AS o(job_id, role, idx, uri, content, metadata_json)
-    WHERE EXISTS (SELECT 1 FROM lease)
-      AND (
-          o.role IN ('input', 'params')
-          OR EXISTS (SELECT 1 FROM upd_terms ut WHERE ut.job_id = o.job_id)
-      )
-    RETURNING 1
-),
-ups_workers AS (
-    INSERT INTO workers (namespace, worker_id, record_json, updated_at_ms)
-    SELECT u.namespace, u.worker_id, u.record_json, u.updated_at_ms
-    FROM UNNEST(
-        $27::text[], $28::text[], $29::text[], $30::bigint[]
-    ) AS u(namespace, worker_id, record_json, updated_at_ms)
-    WHERE EXISTS (SELECT 1 FROM lease)
-    ON CONFLICT (namespace, worker_id) DO UPDATE SET
-        record_json = EXCLUDED.record_json,
-        updated_at_ms = EXCLUDED.updated_at_ms
-    RETURNING 1
-),
-del_workers AS (
-    DELETE FROM workers AS w
-    USING UNNEST($31::text[], $32::text[]) AS u(namespace, worker_id)
-    WHERE EXISTS (SELECT 1 FROM lease)
-      AND w.namespace = u.namespace
-      AND w.worker_id = u.worker_id
-    RETURNING 1
-)
-SELECT
-    EXISTS (SELECT 1 FROM lease) AS lease_ok,
-    ARRAY(SELECT job_id FROM ins_jobs) AS accepted_ids,
-    ARRAY(SELECT job_id FROM upd_starts) AS started_ids,
-    ARRAY(SELECT job_id FROM upd_terms) AS terminal_ids
-"#;
-
-const BATCH_WRITE_SHARDED_SQL: &str = r#"
-WITH lease AS (
-    SELECT 1 AS ok
-    FROM scheduler_lease
-    WHERE shard_id = $33
-      AND holder_id = $1
-      AND generation = $2
-      AND expires_at > clock_timestamp()
-    FOR KEY SHARE
-),
-ins_jobs AS (
-    INSERT INTO jobs (
-        job_id, namespace, state, spec_hash, spec_json,
-        attempt_count, max_attempts, created_at_ms, updated_at_ms, shard_id
-    )
-    SELECT u.job_id, u.namespace, 'queued', u.spec_hash, u.spec_json,
-           0, u.max_attempts, u.created_at_ms, u.created_at_ms, $33
-    FROM UNNEST(
-        $3::text[], $4::text[], $5::text[], $6::text[], $7::bigint[], $8::bigint[]
-    ) AS u(job_id, namespace, spec_hash, spec_json, max_attempts, created_at_ms)
-    WHERE EXISTS (SELECT 1 FROM lease)
-    RETURNING job_id
-),
-upd_starts AS (
-    UPDATE jobs AS j
-    SET attempt_count = j.attempt_count + 1,
-        updated_at_ms = u.at_ms,
-        last_attempt_id = COALESCE(u.attempt_id, j.last_attempt_id),
-        last_worker_id = COALESCE(u.worker_id, j.last_worker_id)
-    FROM UNNEST(
-        $9::text[], $10::bigint[], $11::text[], $12::text[]
-    ) AS u(job_id, at_ms, attempt_id, worker_id)
-    WHERE EXISTS (SELECT 1 FROM lease)
-      AND j.shard_id = $33
-      AND j.job_id = u.job_id
-      AND j.state = 'queued'
-    RETURNING j.job_id
-),
-upd_terms AS (
-    UPDATE jobs AS j
-    SET state = u.state,
-        updated_at_ms = u.at_ms,
-        error_json = u.error_json,
-        winning_lease_id = u.winning_lease_id,
-        result_digest = u.result_digest,
-        last_attempt_id = u.attempt_id,
-        last_worker_id = u.worker_id
-    FROM UNNEST(
-        $13::text[], $14::text[], $15::bigint[], $16::text[],
-        $17::text[], $18::text[], $19::text[], $20::text[]
-    ) AS u(job_id, state, at_ms, error_json, winning_lease_id, result_digest, attempt_id, worker_id)
-    WHERE EXISTS (SELECT 1 FROM lease)
-      AND j.shard_id = $33
-      AND j.job_id = u.job_id
-      AND j.state = 'queued'
-    RETURNING j.job_id
-),
-ins_objs AS (
-    INSERT INTO objects (job_id, role, idx, uri, content, metadata_json)
-    SELECT o.job_id, o.role, o.idx, o.uri, o.content, o.metadata_json
-    FROM UNNEST(
-        $21::text[], $22::text[], $23::bigint[], $24::text[], $25::bytea[], $26::text[]
-    ) AS o(job_id, role, idx, uri, content, metadata_json)
-    WHERE EXISTS (SELECT 1 FROM lease)
-      AND (
-          o.role IN ('input', 'params')
-          OR EXISTS (SELECT 1 FROM upd_terms ut WHERE ut.job_id = o.job_id)
-      )
-    RETURNING 1
-),
-ups_workers AS (
-    INSERT INTO workers (namespace, worker_id, record_json, updated_at_ms, shard_id)
-    SELECT u.namespace, u.worker_id, u.record_json, u.updated_at_ms, $33
-    FROM UNNEST(
-        $27::text[], $28::text[], $29::text[], $30::bigint[]
-    ) AS u(namespace, worker_id, record_json, updated_at_ms)
-    WHERE EXISTS (SELECT 1 FROM lease)
-    ON CONFLICT (namespace, worker_id) DO UPDATE SET
-        record_json = EXCLUDED.record_json,
-        updated_at_ms = EXCLUDED.updated_at_ms
-    WHERE workers.shard_id = $33
-    RETURNING 1
-),
-del_workers AS (
-    DELETE FROM workers AS w
-    USING UNNEST($31::text[], $32::text[]) AS u(namespace, worker_id)
-    WHERE EXISTS (SELECT 1 FROM lease)
-      AND w.shard_id = $33
-      AND w.namespace = u.namespace
-      AND w.worker_id = u.worker_id
-    RETURNING 1
-)
-SELECT
-    EXISTS (SELECT 1 FROM lease) AS lease_ok,
-    ARRAY(SELECT job_id FROM ins_jobs) AS accepted_ids,
-    ARRAY(SELECT job_id FROM upd_starts) AS started_ids,
-    ARRAY(SELECT job_id FROM upd_terms) AS terminal_ids
-"#;
-
-const PURGE_BATCH_SQL: &str = r#"
-WITH lease AS (
-    SELECT 1
-    FROM scheduler_lease
-    WHERE id = 1
-      AND holder_id = $1
-      AND generation = $2
-      AND expires_at > clock_timestamp()
-    FOR KEY SHARE
-),
-victim AS (
-    SELECT job_id
-    FROM jobs
-    WHERE EXISTS (SELECT 1 FROM lease)
-      AND state IN ('succeeded', 'failed', 'cancelled')
-      AND updated_at_ms < $3
-    LIMIT $4
-),
-deleted AS (
-    DELETE FROM jobs
-    WHERE job_id IN (SELECT job_id FROM victim)
-    RETURNING 1
-)
-SELECT
-    EXISTS (SELECT 1 FROM lease) AS lease_ok,
-    (SELECT COUNT(*) FROM deleted)::bigint AS removed
-"#;
-
-const PURGE_BATCH_SHARDED_SQL: &str = r#"
-WITH lease AS (
-    SELECT 1
-    FROM scheduler_lease
-    WHERE shard_id = $5
-      AND holder_id = $1
-      AND generation = $2
-      AND expires_at > clock_timestamp()
-    FOR KEY SHARE
-),
-victim AS (
-    SELECT job_id
-    FROM jobs
-    WHERE EXISTS (SELECT 1 FROM lease)
-      AND shard_id = $5
-      AND state IN ('succeeded', 'failed', 'cancelled')
-      AND updated_at_ms < $3
-    LIMIT $4
-),
-deleted AS (
-    DELETE FROM jobs
-    WHERE shard_id = $5
-      AND job_id IN (SELECT job_id FROM victim)
-    RETURNING 1
-)
-SELECT
-    EXISTS (SELECT 1 FROM lease) AS lease_ok,
-    (SELECT COUNT(*) FROM deleted)::bigint AS removed
-"#;
-
-const JOB_COLUMNS: &str = "SELECT job_id, state, spec_hash, spec_json, attempt_count,
-    max_attempts, created_at_ms, updated_at_ms, error_json, winning_lease_id,
-    result_digest, last_attempt_id, last_worker_id FROM jobs";
-const JOB_BY_ID_SQL: &str = "SELECT job_id, state, spec_hash, spec_json, attempt_count,
-    max_attempts, created_at_ms, updated_at_ms, error_json, winning_lease_id,
-    result_digest, last_attempt_id, last_worker_id FROM jobs WHERE job_id = $1";
-const RECOVERY_FIRST_SQL: &str = "SELECT job_id, state, spec_hash, spec_json, attempt_count,
-    max_attempts, created_at_ms, updated_at_ms, error_json, winning_lease_id,
-    result_digest, last_attempt_id, last_worker_id FROM jobs
-    WHERE state = 'queued' ORDER BY created_at_ms, job_id LIMIT $1";
-const RECOVERY_NEXT_SQL: &str = "SELECT job_id, state, spec_hash, spec_json, attempt_count,
-    max_attempts, created_at_ms, updated_at_ms, error_json, winning_lease_id,
-    result_digest, last_attempt_id, last_worker_id FROM jobs
-    WHERE state = 'queued' AND (created_at_ms, job_id) > ($1, $2)
-    ORDER BY created_at_ms, job_id LIMIT $3";
-const RECOVERY_TERMINAL_SQL: &str = "SELECT job_id, state, spec_hash, spec_json, attempt_count,
-    max_attempts, created_at_ms, updated_at_ms, error_json, winning_lease_id,
-    result_digest, last_attempt_id, last_worker_id FROM jobs
-    WHERE state IN ('succeeded', 'failed', 'cancelled') AND updated_at_ms >= $1
-    ORDER BY updated_at_ms DESC, job_id DESC LIMIT $2";
-const RECOVERY_FIRST_SHARDED_SQL: &str =
-    "SELECT job_id, state, spec_hash, spec_json, attempt_count,
-    max_attempts, created_at_ms, updated_at_ms, error_json, winning_lease_id,
-    result_digest, last_attempt_id, last_worker_id FROM jobs
-    WHERE shard_id = $1 AND state = 'queued' ORDER BY created_at_ms, job_id LIMIT $2";
-const RECOVERY_NEXT_SHARDED_SQL: &str = "SELECT job_id, state, spec_hash, spec_json, attempt_count,
-    max_attempts, created_at_ms, updated_at_ms, error_json, winning_lease_id,
-    result_digest, last_attempt_id, last_worker_id FROM jobs
-    WHERE shard_id = $1 AND state = 'queued' AND (created_at_ms, job_id) > ($2, $3)
-    ORDER BY created_at_ms, job_id LIMIT $4";
-const RECOVERY_TERMINAL_SHARDED_SQL: &str =
-    "SELECT job_id, state, spec_hash, spec_json, attempt_count,
-    max_attempts, created_at_ms, updated_at_ms, error_json, winning_lease_id,
-    result_digest, last_attempt_id, last_worker_id FROM jobs
-    WHERE shard_id = $1 AND state IN ('succeeded', 'failed', 'cancelled') AND updated_at_ms >= $2
-    ORDER BY updated_at_ms DESC, job_id DESC LIMIT $3";
-
-enum WriteRequest {
-    Op {
-        term: u64,
-        op: JournalOp,
-        reply: oneshot::Sender<CommitOutcome>,
-    },
-    Close {
-        reply: oneshot::Sender<()>,
-    },
+macro_rules! batch_write_sql {
+    ($lease_key:literal, $shard_col:literal, $shard_val:literal, $j_shard:literal, $w_conflict:literal, $w_shard:literal) => {
+        concat!(
+            "WITH lease AS (
+                SELECT 1 AS ok
+                FROM scheduler_lease
+                WHERE ",
+            $lease_key,
+            "
+                  AND holder_id = $1
+                  AND generation = $2
+                  AND expires_at > clock_timestamp()
+                FOR KEY SHARE
+            ),
+            ins_jobs AS (
+                INSERT INTO jobs (
+                    job_id, namespace, state, spec_hash, spec_json,
+                    attempt_count, max_attempts, created_at_ms, updated_at_ms",
+            $shard_col,
+            "
+                )
+                SELECT u.job_id, u.namespace, 'queued', u.spec_hash, u.spec_json,
+                       0, u.max_attempts, u.created_at_ms, u.created_at_ms",
+            $shard_val,
+            "
+                FROM UNNEST(
+                    $3::text[], $4::text[], $5::text[], $6::text[], $7::bigint[], $8::bigint[]
+                ) AS u(job_id, namespace, spec_hash, spec_json, max_attempts, created_at_ms)
+                WHERE EXISTS (SELECT 1 FROM lease)
+                RETURNING job_id
+            ),
+            upd_starts AS (
+                UPDATE jobs AS j
+                SET attempt_count = j.attempt_count + 1,
+                    updated_at_ms = u.at_ms,
+                    last_attempt_id = COALESCE(u.attempt_id, j.last_attempt_id),
+                    last_worker_id = COALESCE(u.worker_id, j.last_worker_id)
+                FROM UNNEST(
+                    $9::text[], $10::bigint[], $11::text[], $12::text[]
+                ) AS u(job_id, at_ms, attempt_id, worker_id)
+                WHERE EXISTS (SELECT 1 FROM lease)",
+            $j_shard,
+            "
+                  AND j.job_id = u.job_id
+                  AND j.state = 'queued'
+                RETURNING j.job_id
+            ),
+            upd_terms AS (
+                UPDATE jobs AS j
+                SET state = u.state,
+                    updated_at_ms = u.at_ms,
+                    error_json = u.error_json,
+                    winning_lease_id = u.winning_lease_id,
+                    result_digest = u.result_digest,
+                    last_attempt_id = u.attempt_id,
+                    last_worker_id = u.worker_id
+                FROM UNNEST(
+                    $13::text[], $14::text[], $15::bigint[], $16::text[],
+                    $17::text[], $18::text[], $19::text[], $20::text[]
+                ) AS u(job_id, state, at_ms, error_json, winning_lease_id, result_digest, attempt_id, worker_id)
+                WHERE EXISTS (SELECT 1 FROM lease)",
+            $j_shard,
+            "
+                  AND j.job_id = u.job_id
+                  AND j.state = 'queued'
+                RETURNING j.job_id
+            ),
+            ins_objs AS (
+                INSERT INTO objects (job_id, role, idx, uri, content, metadata_json)
+                SELECT o.job_id, o.role, o.idx, o.uri, o.content, o.metadata_json
+                FROM UNNEST(
+                    $21::text[], $22::text[], $23::bigint[], $24::text[], $25::bytea[], $26::text[]
+                ) AS o(job_id, role, idx, uri, content, metadata_json)
+                WHERE EXISTS (SELECT 1 FROM lease)
+                  AND (
+                      o.role IN ('input', 'params')
+                      OR EXISTS (SELECT 1 FROM upd_terms ut WHERE ut.job_id = o.job_id)
+                  )
+                RETURNING 1
+            ),
+            ups_workers AS (
+                INSERT INTO workers (namespace, worker_id, record_json, updated_at_ms",
+            $shard_col,
+            ")
+                SELECT u.namespace, u.worker_id, u.record_json, u.updated_at_ms",
+            $shard_val,
+            "
+                FROM UNNEST(
+                    $27::text[], $28::text[], $29::text[], $30::bigint[]
+                ) AS u(namespace, worker_id, record_json, updated_at_ms)
+                WHERE EXISTS (SELECT 1 FROM lease)
+                ON CONFLICT (namespace, worker_id) DO UPDATE SET
+                    record_json = EXCLUDED.record_json,
+                    updated_at_ms = EXCLUDED.updated_at_ms",
+            $w_conflict,
+            "
+                RETURNING 1
+            ),
+            del_workers AS (
+                DELETE FROM workers AS w
+                USING UNNEST($31::text[], $32::text[]) AS u(namespace, worker_id)
+                WHERE EXISTS (SELECT 1 FROM lease)",
+            $w_shard,
+            "
+                  AND w.namespace = u.namespace
+                  AND w.worker_id = u.worker_id
+                RETURNING 1
+            )
+            SELECT
+                EXISTS (SELECT 1 FROM lease) AS lease_ok,
+                ARRAY(SELECT job_id FROM ins_jobs) AS accepted_ids,
+                ARRAY(SELECT job_id FROM upd_starts) AS started_ids,
+                ARRAY(SELECT job_id FROM upd_terms) AS terminal_ids"
+        )
+    };
 }
 
-type ActiveTermSender = Mutex<Option<(u64, watch::Sender<bool>)>>;
+const BATCH_WRITE_SQL: &str = batch_write_sql!("id = 1", "", "", "", "", "");
+const BATCH_WRITE_SHARDED_SQL: &str = batch_write_sql!(
+    "shard_id = $33",
+    ", shard_id",
+    ", $33",
+    " AND j.shard_id = $33",
+    " WHERE workers.shard_id = $33",
+    " AND w.shard_id = $33"
+);
+
+macro_rules! purge_batch_sql {
+    ($lease_key:literal, $shard_and:literal) => {
+        concat!(
+            "WITH lease AS (
+                SELECT 1
+                FROM scheduler_lease
+                WHERE ",
+            $lease_key,
+            "
+                  AND holder_id = $1
+                  AND generation = $2
+                  AND expires_at > clock_timestamp()
+                FOR KEY SHARE
+            ),
+            victim AS (
+                SELECT job_id
+                FROM jobs
+                WHERE EXISTS (SELECT 1 FROM lease)",
+            $shard_and,
+            "
+                  AND state IN ('succeeded', 'failed', 'cancelled')
+                  AND updated_at_ms < $3
+                LIMIT $4
+            ),
+            deleted AS (
+                DELETE FROM jobs
+                WHERE job_id IN (SELECT job_id FROM victim)",
+            $shard_and,
+            "
+                RETURNING 1
+            )
+            SELECT
+                EXISTS (SELECT 1 FROM lease) AS lease_ok,
+                (SELECT COUNT(*) FROM deleted)::bigint AS removed"
+        )
+    };
+}
+
+const PURGE_BATCH_SQL: &str = purge_batch_sql!("id = 1", "");
+const PURGE_BATCH_SHARDED_SQL: &str = purge_batch_sql!("shard_id = $5", " AND shard_id = $5");
+
+macro_rules! job_select_cols {
+    () => {
+        "job_id, state, spec_hash, spec_json, attempt_count, \
+         max_attempts, created_at_ms, updated_at_ms, error_json, winning_lease_id, \
+         result_digest, last_attempt_id, last_worker_id"
+    };
+}
+
+const JOB_COLUMNS: &str = concat!("SELECT ", job_select_cols!(), " FROM jobs");
+const JOB_WITH_RESULT_BYTES_SQL: &str = concat!(
+    "SELECT ",
+    job_select_cols!(),
+    ", (SELECT COALESCE(SUM(octet_length(content)), 0)::bigint \
+     FROM objects WHERE objects.job_id = jobs.job_id AND role = 'output' AND uri IS NULL) \
+     AS result_bytes FROM jobs"
+);
+
+fn push_shard_filter(qb: &mut QueryBuilder<'_, Pg>, shard_id: Option<u32>) {
+    if let Some(shard_id) = shard_id {
+        qb.push(" AND shard_id = ").push_bind(shard_id as i32);
+    }
+}
+
+fn push_lease_key(qb: &mut QueryBuilder<'_, Pg>, shard_id: Option<u32>) {
+    match shard_id {
+        Some(shard_id) => qb.push("shard_id = ").push_bind(shard_id as i32),
+        None => qb.push("id = 1"),
+    };
+}
+
+async fn fetch_spec_hash(
+    pool: &PgPool,
+    job_id: &str,
+    shard_id: Option<u32>,
+) -> std::result::Result<Option<String>, sqlx::Error> {
+    let mut qb = QueryBuilder::<Pg>::new("SELECT spec_hash FROM jobs WHERE job_id = ");
+    qb.push_bind(job_id);
+    push_shard_filter(&mut qb, shard_id);
+    qb.build_query_scalar().fetch_optional(pool).await
+}
+
+async fn fetch_job_by_id<'e, E>(
+    executor: E,
+    job_id: &str,
+    shard_id: Option<u32>,
+) -> std::result::Result<Option<PgRow>, sqlx::Error>
+where
+    E: Executor<'e, Database = Pg>,
+{
+    let mut qb = QueryBuilder::<Pg>::new(JOB_COLUMNS);
+    qb.push(" WHERE job_id = ").push_bind(job_id);
+    push_shard_filter(&mut qb, shard_id);
+    qb.build().fetch_optional(executor).await
+}
 
 type LeaderEndpointCache = Mutex<Option<(Instant, Option<String>)>>;
 
@@ -556,14 +435,10 @@ pub(crate) struct PgJournal {
     config: PostgresConfig,
     terminal_recovery: TerminalRecovery,
     holder_id: String,
-    tx: mpsc::Sender<WriteRequest>,
-    pending: Arc<AtomicUsize>,
-    stats: Arc<Mutex<JournalStats>>,
-    active_lost_tx: Arc<ActiveTermSender>,
+    queue: JournalQueue,
+    active_term: Arc<ActiveTermSlot>,
     leader_endpoint_cache: Arc<LeaderEndpointCache>,
     shard_id: Option<u32>,
-    #[cfg(test)]
-    pause_renewal: Arc<std::sync::atomic::AtomicBool>,
 }
 
 async fn reject_read_only_standby(conn: &mut PgConnection) -> std::result::Result<(), sqlx::Error> {
@@ -745,53 +620,61 @@ impl PgJournal {
             ensure_schema_v5(&write_pool, &config.schema).await?;
         }
 
-        let (tx, rx) = mpsc::channel(journal.queue_capacity.max(1));
-        let pending = Arc::new(AtomicUsize::new(0));
-        let stats = Arc::new(Mutex::new(JournalStats::default()));
-        let active_lost_tx = Arc::new(Mutex::new(None));
+        let shard_id = uses_v6.then_some(config.shard_id);
+        let active_term = Arc::new(ActiveTermSlot::new());
         let leader_endpoint_cache = Arc::new(Mutex::new(None));
-        #[cfg(test)]
-        let pause_renewal = Arc::new(std::sync::atomic::AtomicBool::new(false));
 
-        tokio::spawn(writer_loop(
-            write_pool.clone(),
-            read_pool.clone(),
-            holder_id.clone(),
-            uses_v6.then_some(config.shard_id),
-            rx,
-            journal.max_batch.max(1),
-            Arc::clone(&pending),
-            Arc::clone(&stats),
-            Arc::clone(&active_lost_tx),
-        ));
+        let queue_write_pool = write_pool.clone();
+        let queue_read_pool = read_pool.clone();
+        let queue_holder_id = holder_id.clone();
+        let queue_active_term = Arc::clone(&active_term);
+        let queue = JournalQueue::spawn(
+            "PostgreSQL",
+            journal.queue_capacity,
+            journal.max_batch,
+            move |term, ops| {
+                let write_pool = queue_write_pool.clone();
+                let read_pool = queue_read_pool.clone();
+                let holder_id = queue_holder_id.clone();
+                let active_term = Arc::clone(&queue_active_term);
+                Box::pin(async move {
+                    commit_batch(
+                        &write_pool,
+                        &read_pool,
+                        &holder_id,
+                        term,
+                        &ops,
+                        &active_term,
+                        shard_id,
+                    )
+                    .await
+                })
+            },
+        );
 
         Ok(Arc::new(Self {
             _pools: shared_pools,
             read_pool,
-            write_pool: write_pool.clone(),
+            write_pool,
             lease_pool,
             config: config.clone(),
             terminal_recovery,
             holder_id,
-            tx,
-            pending,
-            stats,
-            active_lost_tx,
+            queue,
+            active_term,
             leader_endpoint_cache,
-            shard_id: uses_v6.then_some(config.shard_id),
-            #[cfg(test)]
-            pause_renewal,
+            shard_id,
         }))
     }
 
     #[cfg(test)]
     pub(crate) fn set_pause_renewal(&self, paused: bool) {
-        self.pause_renewal.store(paused, Ordering::SeqCst);
+        self.active_term.set_pause_renewal(paused);
     }
 
     #[cfg(test)]
     pub(crate) async fn abort_without_relinquish(&self) {
-        self.pause_renewal.store(true, Ordering::SeqCst);
+        self.active_term.set_pause_renewal(true);
     }
 }
 
@@ -807,27 +690,14 @@ impl JournalBackend for PgJournal {
                 }
             };
             let started = Instant::now();
-            let acquired = match self.shard_id {
-                Some(shard_id) => {
-                    acquire_sharded_lease_row(
-                        &mut conn,
-                        shard_id,
-                        &self.holder_id,
-                        lease_ms,
-                        self.config.advertise_endpoint.as_deref(),
-                    )
-                    .await
-                }
-                None => {
-                    acquire_lease_row(
-                        &mut conn,
-                        &self.holder_id,
-                        lease_ms,
-                        self.config.advertise_endpoint.as_deref(),
-                    )
-                    .await
-                }
-            };
+            let acquired = acquire_lease_row(
+                &mut conn,
+                self.shard_id,
+                &self.holder_id,
+                lease_ms,
+                self.config.advertise_endpoint.as_deref(),
+            )
+            .await;
             let term = match acquired {
                 Ok(Some(term)) => term,
                 Ok(None) => return Ok(None),
@@ -844,47 +714,51 @@ impl JournalBackend for PgJournal {
             // Start renewal BEFORE load_recovery so large queues cannot cause
             // lease expiry livelock during recovery, and wrap the lease handle
             // immediately so any recovery failure relinquishes cleanly.
-            let (lost_tx, lost_rx) = watch::channel(false);
-            *self
-                .active_lost_tx
-                .lock()
-                .expect("active lost sender poisoned") = Some((term, lost_tx.clone()));
-
-            let safety_margin = lease_safety_margin(self.config.lease_duration);
-            let effective_lease = self.config.lease_duration.saturating_sub(safety_margin);
-            let local_valid_until = started + effective_lease;
-            let lease_deadline = Arc::new(LeaseDeadline::new(local_valid_until));
-            let (stop_renew_tx, stop_renew_rx) = watch::channel(false);
-            tokio::spawn(renew_lease_loop(
-                self.lease_pool.clone(),
-                self.holder_id.clone(),
-                term,
-                self.shard_id,
-                self.config.lease_duration,
-                local_valid_until,
-                Arc::clone(&lease_deadline),
-                lost_tx,
-                stop_renew_rx,
-                #[cfg(test)]
-                Arc::clone(&self.pause_renewal),
-            ));
-
-            let lease_pool = self.lease_pool.clone();
-            let holder_id = self.holder_id.clone();
+            let renew_pool = self.lease_pool.clone();
+            let renew_holder_id = self.holder_id.clone();
+            let rel_pool = self.lease_pool.clone();
+            let rel_holder_id = self.holder_id.clone();
             let shard_id = self.shard_id;
-            let stop_on_drop = stop_renew_tx.clone();
-            let lease = LeaseHandle::with_deadline(
-                lost_rx.clone(),
-                Arc::clone(&lease_deadline),
-                stop_on_drop,
-                move || {
+            let lease = self.active_term.spawn_lease_renewal(
+                term,
+                self.config.lease_duration,
+                started,
+                move |_req_timeout| {
+                    let lease_pool = renew_pool.clone();
+                    let holder_id = renew_holder_id.clone();
                     Box::pin(async move {
-                        stop_renew_tx.send_replace(true);
-                        let _ = tokio::time::timeout(
-                            Duration::from_secs(2),
-                            relinquish_lease(&lease_pool, shard_id, &holder_id, term),
-                        )
-                        .await;
+                        let mut conn = match lease_pool.acquire().await {
+                            Ok(conn) => conn,
+                            Err(err) => return RenewOutcome::Retry(err.to_string()),
+                        };
+                        let mut qb = QueryBuilder::<Pg>::new(
+                            "UPDATE scheduler_lease SET expires_at = clock_timestamp() + ",
+                        );
+                        qb.push_bind(lease_ms)
+                            .push(" * interval '1 millisecond' WHERE ");
+                        push_lease_key(&mut qb, shard_id);
+                        qb.push(" AND holder_id = ")
+                            .push_bind(&holder_id)
+                            .push(" AND generation = ")
+                            .push_bind(term as i64)
+                            .push(" AND expires_at > clock_timestamp()");
+                        match qb.build().execute(&mut *conn).await {
+                            Ok(done) if done.rows_affected() == 1 => RenewOutcome::Renewed,
+                            Ok(_) => RenewOutcome::Lost,
+                            Err(err) => {
+                                if is_read_only_pg_error(&err) {
+                                    let _ = conn.close().await;
+                                }
+                                RenewOutcome::Retry(err.to_string())
+                            }
+                        }
+                    })
+                },
+                move || {
+                    let lease_pool = rel_pool.clone();
+                    let holder_id = rel_holder_id.clone();
+                    Box::pin(async move {
+                        let _ = relinquish_lease(&lease_pool, shard_id, &holder_id, term).await;
                     })
                 },
             );
@@ -902,7 +776,7 @@ impl JournalBackend for PgJournal {
 
             // Confirm lease is still held (both locally and in database time)
             // after loading the recovery snapshot.
-            if *lost_rx.borrow() || lease_deadline.is_expired() {
+            if lease.is_lost_or_expired() {
                 lease.relinquish().await;
                 return Ok(None);
             }
@@ -920,7 +794,7 @@ impl JournalBackend for PgJournal {
                     return Err(err.into());
                 }
             };
-            if still_valid.is_none() || *lost_rx.borrow() || lease_deadline.is_expired() {
+            if still_valid.is_none() || lease.is_lost_or_expired() {
                 lease.relinquish().await;
                 return Ok(None);
             }
@@ -942,60 +816,27 @@ impl JournalBackend for PgJournal {
         term: u64,
         op: JournalOp,
     ) -> Result<oneshot::Receiver<CommitOutcome>, RuntimeError> {
-        let (reply, receiver) = oneshot::channel();
-        self.pending.fetch_add(1, Ordering::Relaxed);
-        match self.tx.try_send(WriteRequest::Op { term, op, reply }) {
-            Ok(()) => Ok(receiver),
-            Err(err) => {
-                self.pending.fetch_sub(1, Ordering::Relaxed);
-                Err(match err {
-                    mpsc::error::TrySendError::Full(_) => {
-                        RuntimeError::exhausted("PostgreSQL journal commit queue is full")
-                    }
-                    mpsc::error::TrySendError::Closed(_) => {
-                        RuntimeError::unavailable("PostgreSQL journal is closed")
-                    }
-                })
-            }
-        }
+        self.queue.enqueue(term, op)
     }
 
     fn spec_hash<'a>(&'a self, job_id: &'a str) -> BoxFuture<'a, Result<Option<String>>> {
         Box::pin(async move {
-            match self.shard_id {
-                Some(shard_id) => sqlx::query_scalar(
-                    "SELECT spec_hash FROM jobs WHERE job_id = $1 AND shard_id = $2",
-                )
-                .bind(job_id)
-                .bind(shard_id as i32)
-                .fetch_optional(&self.read_pool)
+            fetch_spec_hash(&self.read_pool, job_id, self.shard_id)
                 .await
-                .context("look up PostgreSQL job spec_hash"),
-                None => sqlx::query_scalar("SELECT spec_hash FROM jobs WHERE job_id = $1")
-                    .bind(job_id)
-                    .fetch_optional(&self.read_pool)
-                    .await
-                    .context("look up PostgreSQL job spec_hash"),
-            }
+                .context("look up PostgreSQL job spec_hash")
         })
     }
 
     fn receipt<'a>(&'a self, lease_id: &'a str) -> BoxFuture<'a, Result<Option<(String, String)>>> {
         Box::pin(async move {
-            let mut query = sqlx::query(
-                "SELECT job_id, result_digest FROM jobs
-                 WHERE winning_lease_id = $1 AND result_digest IS NOT NULL",
-            )
-            .bind(lease_id);
-            if let Some(shard_id) = self.shard_id {
-                query = sqlx::query(
-                    "SELECT job_id, result_digest FROM jobs
-                     WHERE winning_lease_id = $1 AND result_digest IS NOT NULL AND shard_id = $2",
-                )
-                .bind(lease_id)
-                .bind(shard_id as i32);
-            }
-            let row = query
+            let mut qb = QueryBuilder::<Pg>::new(
+                "SELECT job_id, result_digest FROM jobs WHERE winning_lease_id = ",
+            );
+            qb.push_bind(lease_id)
+                .push(" AND result_digest IS NOT NULL");
+            push_shard_filter(&mut qb, self.shard_id);
+            let row = qb
+                .build()
                 .fetch_optional(&self.read_pool)
                 .await
                 .context("look up PostgreSQL completion receipt")?;
@@ -1012,19 +853,7 @@ impl JournalBackend for PgJournal {
     ) -> BoxFuture<'a, Result<Option<StoredJob>>> {
         Box::pin(async move {
             if !include_outputs {
-                let mut query = sqlx::query(JOB_BY_ID_SQL).bind(job_id);
-                if let Some(shard_id) = self.shard_id {
-                    query = sqlx::query(
-                        "SELECT job_id, state, spec_hash, spec_json, attempt_count,
-                         max_attempts, created_at_ms, updated_at_ms, error_json, winning_lease_id,
-                         result_digest, last_attempt_id, last_worker_id FROM jobs
-                         WHERE job_id = $1 AND shard_id = $2",
-                    )
-                    .bind(job_id)
-                    .bind(shard_id as i32);
-                }
-                let row = query
-                    .fetch_optional(&self.read_pool)
+                let row = fetch_job_by_id(&self.read_pool, job_id, self.shard_id)
                     .await
                     .context("load PostgreSQL job metadata")?;
                 return row.as_ref().map(job_from_row).transpose();
@@ -1034,42 +863,19 @@ impl JournalBackend for PgJournal {
                 .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
                 .await
                 .context("begin PostgreSQL job read")?;
-            let mut query = sqlx::query(
-                "SELECT job_id, state, spec_hash, spec_json, attempt_count,
-                        max_attempts, created_at_ms, updated_at_ms, error_json, winning_lease_id,
-                        result_digest, last_attempt_id, last_worker_id,
-                        (SELECT COALESCE(SUM(octet_length(content)), 0)::bigint
-                         FROM objects WHERE objects.job_id = jobs.job_id AND role = 'output' AND uri IS NULL) AS result_bytes
-                 FROM jobs
-                 WHERE job_id = $1",
-            )
-            .bind(job_id);
-            if let Some(shard_id) = self.shard_id {
-                query = sqlx::query(
-                    "SELECT job_id, state, spec_hash, spec_json, attempt_count,
-                            max_attempts, created_at_ms, updated_at_ms, error_json, winning_lease_id,
-                            result_digest, last_attempt_id, last_worker_id,
-                            (SELECT COALESCE(SUM(octet_length(content)), 0)::bigint
-                             FROM objects WHERE objects.job_id = jobs.job_id AND role = 'output' AND uri IS NULL) AS result_bytes
-                     FROM jobs
-                     WHERE job_id = $1 AND shard_id = $2",
-                )
-                .bind(job_id)
-                .bind(shard_id as i32);
-            }
-            let Some(row) = query.fetch_optional(&mut *tx).await? else {
+            let mut qb = QueryBuilder::<Pg>::new(JOB_WITH_RESULT_BYTES_SQL);
+            qb.push(" WHERE job_id = ").push_bind(job_id);
+            push_shard_filter(&mut qb, self.shard_id);
+            let Some(row) = qb.build().fetch_optional(&mut *tx).await? else {
                 return Ok(None);
             };
             let mut job = job_from_row(&row)?;
             if job.state == JobState::Succeeded {
                 let bytes: i64 = row.try_get("result_bytes")?;
-                let mut permit = Permit::new(result_budget);
-                if !permit.grow(usize::try_from(bytes).context("PostgreSQL result size")?) {
-                    return Err(RuntimeError::exhausted(
-                        "result budget is exhausted; retry the read later",
-                    )
-                    .into());
-                }
+                let mut permit = reserve_result_permit(
+                    result_budget,
+                    usize::try_from(bytes).context("PostgreSQL result size")?,
+                )?;
                 let mut rows = sqlx::query(
                     "SELECT uri, content, metadata_json FROM objects
                      WHERE job_id = $1 AND role = 'output' ORDER BY idx",
@@ -1078,10 +884,7 @@ impl JournalBackend for PgJournal {
                 .fetch(&mut *tx);
                 while let Some(obj_row) = rows.try_next().await? {
                     let mut object = object_from_row(&obj_row)?;
-                    if let Object::Inline { data, .. } = &mut object {
-                        let reserved = permit.split(data.len());
-                        *data = budgeted_bytes(std::mem::take(data), reserved);
-                    }
+                    budget_inline_object(&mut object, &mut permit);
                     job.outputs.push(object);
                 }
             }
@@ -1100,18 +903,7 @@ impl JournalBackend for PgJournal {
                 .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
                 .await
                 .context("begin PostgreSQL preview read")?;
-            let mut query = sqlx::query(JOB_BY_ID_SQL).bind(job_id);
-            if let Some(shard_id) = self.shard_id {
-                query = sqlx::query(
-                    "SELECT job_id, state, spec_hash, spec_json, attempt_count,
-                     max_attempts, created_at_ms, updated_at_ms, error_json, winning_lease_id,
-                     result_digest, last_attempt_id, last_worker_id FROM jobs
-                     WHERE job_id = $1 AND shard_id = $2",
-                )
-                .bind(job_id)
-                .bind(shard_id as i32);
-            }
-            let Some(row) = query.fetch_optional(&mut *tx).await? else {
+            let Some(row) = fetch_job_by_id(&mut *tx, job_id, self.shard_id).await? else {
                 return Ok(None);
             };
             let job = job_from_row(&row)?;
@@ -1151,10 +943,7 @@ impl JournalBackend for PgJournal {
         limit: usize,
     ) -> BoxFuture<'a, Result<Vec<StoredJob>>> {
         Box::pin(async move {
-            let before = before.map(|(at, id)| match namespace {
-                Some(ns) => (at, encode_scoped_id(ns, &id)),
-                None => (at, id),
-            });
+            let before = scoped_scan_cursor(before, namespace);
             let mut query = QueryBuilder::<Pg>::new(JOB_COLUMNS);
             query
                 .push(" WHERE state IN ('succeeded', 'failed', 'cancelled') AND created_at_ms >= ")
@@ -1164,9 +953,7 @@ impl JournalBackend for PgJournal {
             if let Some(ns) = namespace {
                 query.push(" AND namespace = ").push_bind(ns);
             }
-            if let Some(shard_id) = self.shard_id {
-                query.push(" AND shard_id = ").push_bind(shard_id as i32);
-            }
+            push_shard_filter(&mut query, self.shard_id);
             if let Some((at, id)) = before {
                 query
                     .push(" AND (created_at_ms, job_id) < (")
@@ -1206,7 +993,7 @@ impl JournalBackend for PgJournal {
                 let row = query.fetch_one(&self.write_pool).await?;
                 let lease_ok: bool = row.try_get("lease_ok")?;
                 if !lease_ok {
-                    signal_term_lost(&self.active_lost_tx, term);
+                    self.active_term.signal_lost(term);
                     bail!("PostgreSQL scheduler lease lost during purge");
                 }
                 let removed = row.try_get::<i64, _>("removed")? as usize;
@@ -1219,13 +1006,7 @@ impl JournalBackend for PgJournal {
     }
 
     fn stats(&self) -> JournalStats {
-        let mut stats = self
-            .stats
-            .lock()
-            .expect("PG journal stats poisoned")
-            .clone();
-        stats.pending_ops = self.pending.load(Ordering::Relaxed);
-        stats
+        self.queue.stats()
     }
 
     fn supports_cluster_settings(&self) -> bool {
@@ -1237,53 +1018,7 @@ impl JournalBackend for PgJournal {
         term: u64,
         settings_json: Option<&'a str>,
     ) -> BoxFuture<'a, Result<CommitOutcome>> {
-        Box::pin(async move {
-            let now = crate::now_ms().min(i64::MAX as u64) as i64;
-            let lease_ok: bool = match settings_json {
-                Some(json) => match self.shard_id {
-                    Some(shard_id) => sqlx::query_scalar(SAVE_CLUSTER_SETTINGS_SHARDED_SQL)
-                        .bind(&self.holder_id)
-                        .bind(term as i64)
-                        .bind(json)
-                        .bind(now)
-                        .bind(shard_id as i32)
-                        .fetch_one(&self.write_pool)
-                        .await
-                        .context("persist PostgreSQL cluster_settings")?,
-                    None => sqlx::query_scalar(SAVE_CLUSTER_SETTINGS_SQL)
-                        .bind(&self.holder_id)
-                        .bind(term as i64)
-                        .bind(json)
-                        .bind(now)
-                        .fetch_one(&self.write_pool)
-                        .await
-                        .context("persist PostgreSQL cluster_settings")?,
-                },
-                None => match self.shard_id {
-                    Some(shard_id) => sqlx::query_scalar(CLEAR_CLUSTER_SETTINGS_SHARDED_SQL)
-                        .bind(&self.holder_id)
-                        .bind(term as i64)
-                        .bind(shard_id as i32)
-                        .bind(now)
-                        .fetch_one(&self.write_pool)
-                        .await
-                        .context("clear PostgreSQL cluster_settings")?,
-                    None => sqlx::query_scalar(DELETE_CLUSTER_SETTINGS_SQL)
-                        .bind(&self.holder_id)
-                        .bind(term as i64)
-                        .fetch_one(&self.write_pool)
-                        .await
-                        .context("delete PostgreSQL cluster_settings")?,
-                },
-            };
-            if !lease_ok {
-                signal_term_lost(&self.active_lost_tx, term);
-                return Ok(CommitOutcome::Fenced(
-                    "PostgreSQL scheduler lease expired or superseded".into(),
-                ));
-            }
-            Ok(CommitOutcome::Committed)
-        })
+        self.save_cluster_settings_if_version(term, settings_json, None)
     }
 
     fn save_cluster_settings_if_version<'a>(
@@ -1292,46 +1027,69 @@ impl JournalBackend for PgJournal {
         settings_json: Option<&'a str>,
         expected_version: Option<u64>,
     ) -> BoxFuture<'a, Result<CommitOutcome>> {
-        if expected_version.is_none() {
-            return self.save_cluster_settings(term, settings_json);
-        }
         Box::pin(async move {
-            let Some(shard_id) = self.shard_id else {
-                return Ok(CommitOutcome::RolledBack(
-                    "settings version CAS requires PostgreSQL schema v6".into(),
-                ));
-            };
             let now = crate::now_ms().min(i64::MAX as u64) as i64;
-            let row = match settings_json {
-                Some(json) => sqlx::query(SAVE_CLUSTER_SETTINGS_CAS_SQL)
-                    .bind(&self.holder_id)
-                    .bind(term as i64)
-                    .bind(json)
-                    .bind(now)
-                    .bind(shard_id as i32)
-                    .bind(expected_version.map(|value| value as i64))
-                    .fetch_one(&self.write_pool)
-                    .await
-                    .context("persist PostgreSQL cluster_settings with version")?,
-                None => sqlx::query(CLEAR_CLUSTER_SETTINGS_CAS_SQL)
-                    .bind(&self.holder_id)
-                    .bind(term as i64)
-                    .bind(shard_id as i32)
-                    .bind(now)
-                    .bind(expected_version.map(|value| value as i64))
-                    .fetch_one(&self.write_pool)
-                    .await
-                    .context("clear PostgreSQL cluster_settings with version")?,
+            let (lease_ok, version) = match self.shard_id {
+                Some(shard_id) => {
+                    let expected = expected_version.map(|value| value as i64);
+                    let row = match settings_json {
+                        Some(json) => sqlx::query(SAVE_CLUSTER_SETTINGS_CAS_SQL)
+                            .bind(&self.holder_id)
+                            .bind(term as i64)
+                            .bind(json)
+                            .bind(now)
+                            .bind(shard_id as i32)
+                            .bind(expected)
+                            .fetch_one(&self.write_pool)
+                            .await
+                            .context("persist PostgreSQL cluster_settings")?,
+                        None => sqlx::query(CLEAR_CLUSTER_SETTINGS_CAS_SQL)
+                            .bind(&self.holder_id)
+                            .bind(term as i64)
+                            .bind(shard_id as i32)
+                            .bind(now)
+                            .bind(expected)
+                            .fetch_one(&self.write_pool)
+                            .await
+                            .context("clear PostgreSQL cluster_settings")?,
+                    };
+                    (
+                        row.try_get::<bool, _>("lease_ok")?,
+                        row.try_get::<Option<i64>, _>("version")?,
+                    )
+                }
+                None => {
+                    if expected_version.is_some() {
+                        return Ok(CommitOutcome::RolledBack(
+                            "settings version CAS requires PostgreSQL schema v6".into(),
+                        ));
+                    }
+                    let lease_ok: bool = match settings_json {
+                        Some(json) => sqlx::query_scalar(SAVE_CLUSTER_SETTINGS_SQL)
+                            .bind(&self.holder_id)
+                            .bind(term as i64)
+                            .bind(json)
+                            .bind(now)
+                            .fetch_one(&self.write_pool)
+                            .await
+                            .context("persist PostgreSQL cluster_settings")?,
+                        None => sqlx::query_scalar(DELETE_CLUSTER_SETTINGS_SQL)
+                            .bind(&self.holder_id)
+                            .bind(term as i64)
+                            .fetch_one(&self.write_pool)
+                            .await
+                            .context("delete PostgreSQL cluster_settings")?,
+                    };
+                    (lease_ok, None)
+                }
             };
-            let lease_ok: bool = row.try_get("lease_ok")?;
-            let version: Option<i64> = row.try_get("version")?;
             if !lease_ok {
-                signal_term_lost(&self.active_lost_tx, term);
+                self.active_term.signal_lost(term);
                 return Ok(CommitOutcome::Fenced(
                     "PostgreSQL scheduler lease expired or superseded".into(),
                 ));
             }
-            if version.is_none() {
+            if expected_version.is_some() && version.is_none() {
                 return Ok(CommitOutcome::RolledBack(
                     "cluster settings version conflict".into(),
                 ));
@@ -1402,21 +1160,14 @@ impl JournalBackend for PgJournal {
                     return endpoint.clone();
                 }
             }
+            let mut qb =
+                QueryBuilder::<Pg>::new("SELECT advertise_endpoint FROM scheduler_lease WHERE ");
+            push_lease_key(&mut qb, self.shard_id);
+            qb.push(" AND expires_at > clock_timestamp()");
             let fetched = tokio::time::timeout(
                 Duration::from_millis(500),
-                match self.shard_id {
-                    Some(shard_id) => sqlx::query_scalar::<_, Option<String>>(
-                        "SELECT advertise_endpoint FROM scheduler_lease
-                         WHERE shard_id = $1 AND expires_at > clock_timestamp()",
-                    )
-                    .bind(shard_id as i32)
+                qb.build_query_scalar::<Option<String>>()
                     .fetch_optional(&self.read_pool),
-                    None => sqlx::query_scalar::<_, Option<String>>(
-                        "SELECT advertise_endpoint FROM scheduler_lease
-                         WHERE id = 1 AND expires_at > clock_timestamp()",
-                    )
-                    .fetch_optional(&self.read_pool),
-                },
             )
             .await
             .ok()
@@ -1433,108 +1184,68 @@ impl JournalBackend for PgJournal {
     }
 
     fn close(&self) -> BoxFuture<'_, ()> {
-        Box::pin(async move {
-            let (reply, receiver) = oneshot::channel();
-            if tokio::time::timeout(
-                Duration::from_secs(1),
-                self.tx.send(WriteRequest::Close { reply }),
-            )
-            .await
-            .is_ok_and(|res| res.is_ok())
-            {
-                let _ = tokio::time::timeout(Duration::from_secs(3), receiver).await;
-            }
-            // Pools are shared by all shard journals in this process. They are
-            // closed when the last shared pool owner is dropped.
-        })
+        // Pools are shared by all shard journals in this process. They are
+        // closed when the last shared pool owner is dropped.
+        Box::pin(
+            self.queue
+                .close(Some(Duration::from_secs(1)), Duration::from_secs(3)),
+        )
     }
 }
 
 async fn acquire_lease_row(
     conn: &mut PgConnection,
+    shard_id: Option<u32>,
     holder_id: &str,
     lease_ms: i64,
     advertise_endpoint: Option<&str>,
 ) -> std::result::Result<Option<u64>, sqlx::Error> {
     let mut tx = conn.begin().await?;
-    if let Some(term_i64) = sqlx::query_scalar::<_, i64>(
-        "INSERT INTO scheduler_lease (id, holder_id, generation, expires_at, advertise_endpoint)
-         VALUES (1, $1, 1, clock_timestamp() + $2 * interval '1 millisecond', $3)
-         ON CONFLICT (id) DO NOTHING
-         RETURNING generation",
-    )
-    .bind(holder_id)
-    .bind(lease_ms)
-    .bind(advertise_endpoint)
-    .fetch_optional(&mut *tx)
-    .await?
-    {
+    let inserted: Option<i64> = {
+        let mut qb = QueryBuilder::<Pg>::new("INSERT INTO scheduler_lease (");
+        if shard_id.is_some() {
+            qb.push(
+                "shard_id, holder_id, generation, expires_at, advertise_endpoint, acquired_at) \
+                 VALUES (",
+            );
+        } else {
+            qb.push("id, holder_id, generation, expires_at, advertise_endpoint) VALUES (");
+        }
+        match shard_id {
+            Some(s) => qb.push_bind(s as i32),
+            None => qb.push("1"),
+        };
+        qb.push(", ")
+            .push_bind(holder_id)
+            .push(", 1, clock_timestamp() + ")
+            .push_bind(lease_ms)
+            .push(" * interval '1 millisecond', ")
+            .push_bind(advertise_endpoint);
+        if shard_id.is_some() {
+            qb.push(", clock_timestamp()) ON CONFLICT (shard_id) DO NOTHING RETURNING generation");
+        } else {
+            qb.push(") ON CONFLICT (id) DO NOTHING RETURNING generation");
+        }
+        qb.build_query_scalar().fetch_optional(&mut *tx).await?
+    };
+    if let Some(term_i64) = inserted {
         tx.commit().await?;
         return Ok(Some(term_i64 as u64));
     }
 
-    let expired: Option<bool> = sqlx::query_scalar(
-        "SELECT (expires_at <= clock_timestamp()) FROM scheduler_lease WHERE id = 1 FOR UPDATE",
-    )
-    .fetch_optional(&mut *tx)
-    .await?;
-    if expired != Some(true) {
-        tx.rollback().await?;
-        return Ok(None);
-    }
-
-    let term_i64: i64 = sqlx::query_scalar(
-        "UPDATE scheduler_lease
-         SET holder_id = $1,
-             generation = generation + 1,
-             expires_at = clock_timestamp() + $2 * interval '1 millisecond',
-             advertise_endpoint = $3
-         WHERE id = 1
-         RETURNING generation",
-    )
-    .bind(holder_id)
-    .bind(lease_ms)
-    .bind(advertise_endpoint)
-    .fetch_one(&mut *tx)
-    .await?;
-    tx.commit().await?;
-    Ok(Some(term_i64 as u64))
-}
-
-async fn acquire_sharded_lease_row(
-    conn: &mut PgConnection,
-    shard_id: u32,
-    holder_id: &str,
-    lease_ms: i64,
-    advertise_endpoint: Option<&str>,
-) -> std::result::Result<Option<u64>, sqlx::Error> {
-    let mut tx = conn.begin().await?;
-    if let Some(term_i64) = sqlx::query_scalar::<_, i64>(
-        "INSERT INTO scheduler_lease (shard_id, holder_id, generation, expires_at, advertise_endpoint, acquired_at)
-         VALUES ($1, $2, 1, clock_timestamp() + $3 * interval '1 millisecond', $4, clock_timestamp())
-         ON CONFLICT (shard_id) DO NOTHING
-         RETURNING generation",
-    )
-    .bind(shard_id as i32)
-    .bind(holder_id)
-    .bind(lease_ms)
-    .bind(advertise_endpoint)
-    .fetch_optional(&mut *tx)
-    .await?
-    {
-        tx.commit().await?;
-        return Ok(Some(term_i64 as u64));
-    }
-
-    let row: Option<(bool, bool, Option<String>)> = sqlx::query_as(
-        "SELECT expires_at <= clock_timestamp(),
-                    (handoff_target IS NOT NULL AND handoff_until > clock_timestamp()),
-                    handoff_target
-             FROM scheduler_lease WHERE shard_id = $1 FOR UPDATE",
-    )
-    .bind(shard_id as i32)
-    .fetch_optional(&mut *tx)
-    .await?;
+    let row: Option<(bool, bool, Option<String>)> = {
+        let mut qb = QueryBuilder::<Pg>::new(if shard_id.is_some() {
+            "SELECT expires_at <= clock_timestamp(), \
+             (handoff_target IS NOT NULL AND handoff_until > clock_timestamp()), \
+             handoff_target FROM scheduler_lease WHERE "
+        } else {
+            "SELECT expires_at <= clock_timestamp(), FALSE, NULL::text \
+             FROM scheduler_lease WHERE "
+        });
+        push_lease_key(&mut qb, shard_id);
+        qb.push(" FOR UPDATE");
+        qb.build_query_as().fetch_optional(&mut *tx).await?
+    };
     let Some((expired, handoff_active, handoff_target)) = row else {
         tx.rollback().await?;
         return Ok(None);
@@ -1550,24 +1261,23 @@ async fn acquire_sharded_lease_row(
         return Ok(None);
     }
 
-    let term_i64: i64 = sqlx::query_scalar(
-        "UPDATE scheduler_lease
-         SET holder_id = $1,
-             generation = generation + 1,
-             expires_at = clock_timestamp() + $2 * interval '1 millisecond',
-             advertise_endpoint = $3,
-             acquired_at = clock_timestamp(),
-             handoff_target = NULL,
-             handoff_until = NULL
-         WHERE shard_id = $4
-         RETURNING generation",
-    )
-    .bind(holder_id)
-    .bind(lease_ms)
-    .bind(advertise_endpoint)
-    .bind(shard_id as i32)
-    .fetch_one(&mut *tx)
-    .await?;
+    let term_i64: i64 = {
+        let mut qb = QueryBuilder::<Pg>::new("UPDATE scheduler_lease SET holder_id = ");
+        qb.push_bind(holder_id)
+            .push(", generation = generation + 1, expires_at = clock_timestamp() + ")
+            .push_bind(lease_ms)
+            .push(" * interval '1 millisecond', advertise_endpoint = ")
+            .push_bind(advertise_endpoint);
+        if shard_id.is_some() {
+            qb.push(
+                ", acquired_at = clock_timestamp(), handoff_target = NULL, handoff_until = NULL",
+            );
+        }
+        qb.push(" WHERE ");
+        push_lease_key(&mut qb, shard_id);
+        qb.push(" RETURNING generation");
+        qb.build_query_scalar().fetch_one(&mut *tx).await?
+    };
     tx.commit().await?;
     Ok(Some(term_i64 as u64))
 }
@@ -1578,206 +1288,31 @@ async fn relinquish_lease(
     holder_id: &str,
     term: u64,
 ) -> std::result::Result<sqlx::postgres::PgQueryResult, sqlx::Error> {
-    match shard_id {
-        Some(shard_id) => {
-            sqlx::query(
-                "UPDATE scheduler_lease
-             SET expires_at = clock_timestamp() - interval '1 millisecond'
-             WHERE shard_id = $1 AND holder_id = $2 AND generation = $3",
-            )
-            .bind(shard_id as i32)
-            .bind(holder_id)
-            .bind(term as i64)
-            .execute(lease_pool)
-            .await
-        }
-        None => {
-            sqlx::query(
-                "UPDATE scheduler_lease
-             SET expires_at = clock_timestamp()
-             WHERE id = 1 AND holder_id = $1 AND generation = $2",
-            )
-            .bind(holder_id)
-            .bind(term as i64)
-            .execute(lease_pool)
-            .await
-        }
-    }
+    let mut qb = QueryBuilder::<Pg>::new(
+        "UPDATE scheduler_lease SET expires_at = clock_timestamp() - interval '1 millisecond' WHERE ",
+    );
+    push_lease_key(&mut qb, shard_id);
+    qb.push(" AND holder_id = ")
+        .push_bind(holder_id)
+        .push(" AND generation = ")
+        .push_bind(term as i64);
+    qb.build().execute(lease_pool).await
 }
 
 async fn lease_is_valid(
-    lease_pool: &PgPool,
+    pool: &PgPool,
     shard_id: Option<u32>,
     holder_id: &str,
     term: u64,
 ) -> std::result::Result<Option<i32>, sqlx::Error> {
-    match shard_id {
-        Some(shard_id) => sqlx::query_scalar(
-            "SELECT 1 FROM scheduler_lease
-             WHERE shard_id = $1 AND holder_id = $2 AND generation = $3 AND expires_at > clock_timestamp()",
-        )
-        .bind(shard_id as i32)
-        .bind(holder_id)
-        .bind(term as i64)
-        .fetch_optional(lease_pool)
-        .await,
-        None => sqlx::query_scalar(
-            "SELECT 1 FROM scheduler_lease
-             WHERE id = 1 AND holder_id = $1 AND generation = $2 AND expires_at > clock_timestamp()",
-        )
-        .bind(holder_id)
-        .bind(term as i64)
-        .fetch_optional(lease_pool)
-        .await,
-    }
-}
-
-fn signal_term_lost(slot: &ActiveTermSender, term: u64) {
-    if let Some((active_term, tx)) = slot.lock().expect("lost slot poisoned").as_ref()
-        && *active_term == term
-    {
-        tx.send_replace(true);
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn renew_lease_loop(
-    lease_pool: PgPool,
-    holder_id: String,
-    term: u64,
-    shard_id: Option<u32>,
-    lease_duration: Duration,
-    mut confirmed_until: Instant,
-    lease_deadline: Arc<LeaseDeadline>,
-    lost_tx: watch::Sender<bool>,
-    mut stop: watch::Receiver<bool>,
-    #[cfg(test)] pause_renewal: Arc<std::sync::atomic::AtomicBool>,
-) {
-    let safety_margin = lease_safety_margin(lease_duration);
-    let effective_lease = lease_duration.saturating_sub(safety_margin);
-    let renew_every = Duration::from_millis((lease_duration.as_millis() as u64 * 3 / 10).max(100));
-    let lease_ms = lease_duration.as_millis() as i64;
-    loop {
-        #[cfg(test)]
-        if pause_renewal.load(Ordering::Acquire) {
-            tokio::select! {
-                res = stop.changed() => {
-                    if res.is_err() || *stop.borrow() {
-                        return;
-                    }
-                }
-                _ = tokio::time::sleep(Duration::from_millis(25)) => {}
-            }
-            continue;
-        }
-        let sleep_until = confirmed_until.min(Instant::now() + renew_every);
-        tokio::select! {
-            res = stop.changed() => {
-                if res.is_err() || *stop.borrow() {
-                    return;
-                }
-            }
-            _ = tokio::time::sleep_until(sleep_until.into()) => {}
-        }
-        if *stop.borrow() {
-            return;
-        }
-        if lease_deadline.is_expired() || Instant::now() >= confirmed_until {
-            lease_deadline.expire_now();
-            lost_tx.send_replace(true);
-            return;
-        }
-        loop {
-            if *stop.borrow() {
-                return;
-            }
-            if lease_deadline.is_expired() || Instant::now() >= confirmed_until {
-                lease_deadline.expire_now();
-                lost_tx.send_replace(true);
-                return;
-            }
-            let started = Instant::now();
-            let deadline =
-                confirmed_until.min(started + renew_every.max(Duration::from_millis(250)));
-            let started_ns = lease_clock_nanos();
-            let res = tokio::time::timeout_at(deadline.into(), async {
-                let mut conn = lease_pool.acquire().await?;
-                let query = match shard_id {
-                    Some(shard_id) => sqlx::query(
-                        "UPDATE scheduler_lease
-                         SET expires_at = clock_timestamp() + $3 * interval '1 millisecond'
-                         WHERE shard_id = $1
-                           AND holder_id = $2
-                           AND generation = $4
-                           AND expires_at > clock_timestamp()",
-                    )
-                    .bind(shard_id as i32)
-                    .bind(&holder_id)
-                    .bind(lease_ms)
-                    .bind(term as i64),
-                    None => sqlx::query(
-                        "UPDATE scheduler_lease
-                         SET expires_at = clock_timestamp() + $3 * interval '1 millisecond'
-                         WHERE id = 1
-                           AND holder_id = $1
-                           AND generation = $2
-                           AND expires_at > clock_timestamp()",
-                    )
-                    .bind(&holder_id)
-                    .bind(term as i64)
-                    .bind(lease_ms),
-                };
-                let exec = query.execute(&mut *conn).await;
-                if let Err(ref err) = exec
-                    && is_read_only_pg_error(err)
-                {
-                    let _ = conn.close().await;
-                }
-                exec
-            })
-            .await;
-
-            match res {
-                Ok(Ok(done))
-                    if done.rows_affected() == 1
-                        && !lease_deadline.is_expired()
-                        && lease_clock_nanos()
-                            < started_ns.saturating_add(
-                                u64::try_from(effective_lease.as_nanos()).unwrap_or(u64::MAX),
-                            )
-                        && Instant::now() < confirmed_until =>
-                {
-                    confirmed_until = started + effective_lease;
-                    lease_deadline.extend_from_nanos(started_ns, effective_lease);
-                    break;
-                }
-                Ok(Ok(done)) => {
-                    lease_deadline.expire_now();
-                    if done.rows_affected() == 1 {
-                        // Reply arrived past our local deadline even though PG extended the lease;
-                        // best-effort relinquish so standbys do not wait out a leaked lease.
-                        let _ = tokio::time::timeout(
-                            Duration::from_millis(500),
-                            relinquish_lease(&lease_pool, shard_id, &holder_id, term),
-                        )
-                        .await;
-                    }
-                    // Definitely lost or superseded in database time (or past local safety deadline).
-                    lost_tx.send_replace(true);
-                    return;
-                }
-                _ => {
-                    if lease_deadline.is_expired() || Instant::now() >= confirmed_until {
-                        lease_deadline.expire_now();
-                        lost_tx.send_replace(true);
-                        return;
-                    }
-                    let retry_at = confirmed_until.min(Instant::now() + Duration::from_millis(80));
-                    tokio::time::sleep_until(retry_at.into()).await;
-                }
-            }
-        }
-    }
+    let mut qb = QueryBuilder::<Pg>::new("SELECT 1 FROM scheduler_lease WHERE ");
+    push_lease_key(&mut qb, shard_id);
+    qb.push(" AND holder_id = ")
+        .push_bind(holder_id)
+        .push(" AND generation = ")
+        .push_bind(term as i64)
+        .push(" AND expires_at > clock_timestamp()");
+    qb.build_query_scalar().fetch_optional(pool).await
 }
 
 async fn ensure_schema_v5(pool: &PgPool, schema: &str) -> Result<()> {
@@ -1953,43 +1488,28 @@ async fn migrate_v5_to_v6(pool: &PgPool, schema: &str, shard_count: u32) -> Resu
         .await
         .context("migrate PostgreSQL schema from v5 to v6")?;
     if shard_count > 1 {
-        let namespaces: Vec<String> =
-            sqlx::query_scalar("SELECT DISTINCT namespace FROM jobs ORDER BY namespace")
-                .fetch_all(&mut *tx)
-                .await?;
-        let mut jobs_by_shard = vec![Vec::<String>::new(); shard_count as usize];
-        for namespace in namespaces {
-            let shard_id = crate::sharding::shard_of(&namespace, shard_count) as usize;
-            jobs_by_shard[shard_id].push(namespace);
-        }
-        for (shard_id, namespaces) in jobs_by_shard.into_iter().enumerate() {
-            if namespaces.is_empty() {
-                continue;
+        for table in ["jobs", "workers"] {
+            let namespaces: Vec<String> = sqlx::query_scalar(&format!(
+                "SELECT DISTINCT namespace FROM {table} ORDER BY namespace"
+            ))
+            .fetch_all(&mut *tx)
+            .await?;
+            let mut by_shard = vec![Vec::<String>::new(); shard_count as usize];
+            for namespace in namespaces {
+                let shard_id = crate::sharding::shard_of(&namespace, shard_count) as usize;
+                by_shard[shard_id].push(namespace);
             }
-            sqlx::query("UPDATE jobs SET shard_id = $1 WHERE namespace = ANY($2)")
-                .bind(shard_id as i32)
-                .bind(&namespaces)
-                .execute(&mut *tx)
-                .await?;
-        }
-        let worker_namespaces: Vec<String> =
-            sqlx::query_scalar("SELECT DISTINCT namespace FROM workers ORDER BY namespace")
-                .fetch_all(&mut *tx)
-                .await?;
-        let mut workers_by_shard = vec![Vec::<String>::new(); shard_count as usize];
-        for namespace in worker_namespaces {
-            let shard_id = crate::sharding::shard_of(&namespace, shard_count) as usize;
-            workers_by_shard[shard_id].push(namespace);
-        }
-        for (shard_id, namespaces) in workers_by_shard.into_iter().enumerate() {
-            if namespaces.is_empty() {
-                continue;
+            let update_sql = format!("UPDATE {table} SET shard_id = $1 WHERE namespace = ANY($2)");
+            for (shard_id, namespaces) in by_shard.into_iter().enumerate() {
+                if namespaces.is_empty() {
+                    continue;
+                }
+                sqlx::query(&update_sql)
+                    .bind(shard_id as i32)
+                    .bind(&namespaces)
+                    .execute(&mut *tx)
+                    .await?;
             }
-            sqlx::query("UPDATE workers SET shard_id = $1 WHERE namespace = ANY($2)")
-                .bind(shard_id as i32)
-                .bind(&namespaces)
-                .execute(&mut *tx)
-                .await?;
         }
     }
     sqlx::query(
@@ -2048,47 +1568,24 @@ async fn load_recovery(
     let mut active = Vec::new();
     let mut cursor: Option<(i64, String)> = None;
     loop {
-        let rows = match &cursor {
-            None => match shard_id {
-                Some(shard_id) => {
-                    sqlx::query(RECOVERY_FIRST_SHARDED_SQL)
-                        .bind(shard_id as i32)
-                        .bind(RECOVERY_BATCH)
-                        .fetch_all(&mut *tx)
-                        .await?
-                }
-                None => {
-                    sqlx::query(RECOVERY_FIRST_SQL)
-                        .bind(RECOVERY_BATCH)
-                        .fetch_all(&mut *tx)
-                        .await?
-                }
-            },
-            Some((created, id)) => match shard_id {
-                Some(shard_id) => {
-                    sqlx::query(RECOVERY_NEXT_SHARDED_SQL)
-                        .bind(shard_id as i32)
-                        .bind(*created)
-                        .bind(id)
-                        .bind(RECOVERY_BATCH)
-                        .fetch_all(&mut *tx)
-                        .await?
-                }
-                None => {
-                    sqlx::query(RECOVERY_NEXT_SQL)
-                        .bind(*created)
-                        .bind(id)
-                        .bind(RECOVERY_BATCH)
-                        .fetch_all(&mut *tx)
-                        .await?
-                }
-            },
-        };
+        let mut qb = QueryBuilder::<Pg>::new(JOB_COLUMNS);
+        qb.push(" WHERE state = 'queued'");
+        push_shard_filter(&mut qb, shard_id);
+        if let Some((created, id)) = &cursor {
+            qb.push(" AND (created_at_ms, job_id) > (")
+                .push_bind(*created)
+                .push(", ")
+                .push_bind(id)
+                .push(")");
+        }
+        qb.push(" ORDER BY created_at_ms, job_id LIMIT ")
+            .push_bind(RECOVERY_BATCH);
+        let rows = qb.build().fetch_all(&mut *tx).await?;
         if rows.is_empty() {
             break;
         }
         let mut batch: Vec<StoredJob> = rows.iter().map(job_from_row).collect::<Result<_>>()?;
-        let positions: std::collections::HashMap<String, usize> = batch
+        let positions: HashMap<String, usize> = batch
             .iter()
             .enumerate()
             .map(|(i, j)| (j.job_id.clone(), i))
@@ -2103,18 +1600,7 @@ async fn load_recovery(
         .bind(&ids)
         .fetch(&mut *tx);
         while let Some(r) = obj_rows.try_next().await? {
-            let id: &str = r.try_get("job_id")?;
-            let job = &mut batch[positions[id]];
-            let object = object_from_row(&r)?;
-            match r.try_get::<&str, _>("role")? {
-                "input" => job.spec.inputs.push(object),
-                "params" if r.try_get::<i64, _>("idx")? == 0 => {
-                    if let Object::Inline { data, .. } = object {
-                        job.spec.params = data;
-                    }
-                }
-                _ => {}
-            }
+            attach_recovery_object(&mut batch, &positions, &r)?;
         }
         drop(obj_rows);
         let last = batch.last().expect("non-empty batch");
@@ -2126,51 +1612,27 @@ async fn load_recovery(
         }
     }
     let mut terminal = Vec::new();
-    if terminal_recovery.limit > 0 && !terminal_recovery.retention.is_zero() {
-        let retention_ms =
-            u64::try_from(terminal_recovery.retention.as_millis()).unwrap_or(u64::MAX);
-        let cutoff_ms = crate::now_ms().saturating_sub(retention_ms);
-        let limit = i64::try_from(terminal_recovery.limit).unwrap_or(i64::MAX);
-        let rows = match shard_id {
-            Some(shard_id) => {
-                sqlx::query(RECOVERY_TERMINAL_SHARDED_SQL)
-                    .bind(shard_id as i32)
-                    .bind(cutoff_ms as i64)
-                    .bind(limit)
-                    .fetch_all(&mut *tx)
-                    .await?
-            }
-            None => {
-                sqlx::query(RECOVERY_TERMINAL_SQL)
-                    .bind(cutoff_ms as i64)
-                    .bind(limit)
-                    .fetch_all(&mut *tx)
-                    .await?
-            }
-        };
+    if let Some((cutoff_ms, limit)) = terminal_recovery_bounds(terminal_recovery) {
+        let mut qb = QueryBuilder::<Pg>::new(JOB_COLUMNS);
+        qb.push(" WHERE state IN ('succeeded', 'failed', 'cancelled') AND updated_at_ms >= ")
+            .push_bind(cutoff_ms);
+        push_shard_filter(&mut qb, shard_id);
+        qb.push(" ORDER BY updated_at_ms DESC, job_id DESC LIMIT ")
+            .push_bind(limit);
+        let rows = qb.build().fetch_all(&mut *tx).await?;
         terminal = rows.iter().map(job_from_row).collect::<Result<_>>()?;
         terminal.reverse();
     }
-    let worker_rows: Vec<String> = match shard_id {
-        Some(shard_id) => {
-            sqlx::query_scalar(
-                "SELECT record_json FROM workers
-             WHERE shard_id = $1 ORDER BY updated_at_ms DESC LIMIT $2",
-            )
-            .bind(shard_id as i32)
-            .bind(MAX_RECOVERED_WORKERS)
-            .fetch_all(&mut *tx)
-            .await?
-        }
-        None => {
-            sqlx::query_scalar(
-                "SELECT record_json FROM workers ORDER BY updated_at_ms DESC LIMIT $1",
-            )
-            .bind(MAX_RECOVERED_WORKERS)
-            .fetch_all(&mut *tx)
-            .await?
-        }
-    };
+    let mut worker_qb = QueryBuilder::<Pg>::new("SELECT record_json FROM workers");
+    if let Some(shard_id) = shard_id {
+        worker_qb
+            .push(" WHERE shard_id = ")
+            .push_bind(shard_id as i32);
+    }
+    worker_qb
+        .push(" ORDER BY updated_at_ms DESC LIMIT ")
+        .push_bind(MAX_RECOVERED_WORKERS);
+    let worker_rows: Vec<String> = worker_qb.build_query_scalar().fetch_all(&mut *tx).await?;
     let live_settings_json: Option<String> = sqlx::query_scalar::<_, Option<String>>(
         "SELECT settings_json FROM cluster_settings WHERE id = 1",
     )
@@ -2185,180 +1647,6 @@ async fn load_recovery(
         workers: decode_worker_records(worker_rows),
         live_settings_json,
     })
-}
-
-fn op_batch_key(op: &JournalOp) -> Option<String> {
-    match op {
-        JournalOp::Accept(r) => Some(format!("j:{}", r.job_id)),
-        JournalOp::AttemptStart(r) => Some(format!("j:{}", r.job_id)),
-        JournalOp::Terminal(r) => Some(format!("j:{}", r.job_id)),
-        JournalOp::WorkerUpsert(r) => Some(format!("w:{}\0{}", r.namespace, r.worker_id)),
-        JournalOp::WorkerForget {
-            namespace,
-            worker_id,
-        } => Some(format!("w:{namespace}\0{worker_id}")),
-        JournalOp::Probe => None,
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn writer_loop(
-    write_pool: PgPool,
-    read_pool: PgPool,
-    holder_id: String,
-    shard_id: Option<u32>,
-    mut rx: mpsc::Receiver<WriteRequest>,
-    max_batch: usize,
-    pending: Arc<AtomicUsize>,
-    stats: Arc<Mutex<JournalStats>>,
-    active_lost_tx: Arc<ActiveTermSender>,
-) {
-    let mut deferred: Option<WriteRequest> = None;
-    loop {
-        let first = match deferred.take() {
-            Some(req) => req,
-            None => match rx.recv().await {
-                Some(req) => req,
-                None => break,
-            },
-        };
-        match first {
-            WriteRequest::Close { reply } => {
-                rx.close();
-                let mut queued = std::collections::VecDeque::new();
-                while let Ok(req) = rx.try_recv() {
-                    if let WriteRequest::Op { term, op, reply } = req {
-                        queued.push_back((term, op, reply));
-                    }
-                }
-                while let Some((term, first_op, first_reply)) = queued.pop_front() {
-                    let mut batch_ops_replies = vec![(first_op, first_reply)];
-                    let mut seen_ids = HashSet::new();
-                    if let Some(k) = op_batch_key(&batch_ops_replies[0].0) {
-                        seen_ids.insert(k);
-                    }
-                    while batch_ops_replies.len() < max_batch {
-                        let Some((next_term, next_op, _)) = queued.front() else {
-                            break;
-                        };
-                        if *next_term != term {
-                            break;
-                        }
-                        let next_key = op_batch_key(next_op);
-                        if next_key.as_ref().is_some_and(|k| seen_ids.contains(k)) {
-                            break;
-                        }
-                        if let Some(k) = next_key {
-                            seen_ids.insert(k);
-                        }
-                        let (_, op, reply) = queued.pop_front().expect("checked front");
-                        batch_ops_replies.push((op, reply));
-                    }
-                    let ops: Vec<&JournalOp> = batch_ops_replies.iter().map(|(op, _)| op).collect();
-                    let outcomes = commit_batch(
-                        &write_pool,
-                        &read_pool,
-                        &holder_id,
-                        term,
-                        &ops,
-                        &active_lost_tx,
-                        shard_id,
-                    )
-                    .await;
-                    pending.fetch_sub(batch_ops_replies.len(), Ordering::Relaxed);
-                    match outcomes {
-                        None => {
-                            for (_, reply) in batch_ops_replies {
-                                let _ = reply.send(CommitOutcome::Committed);
-                            }
-                        }
-                        Some(outcomes) => {
-                            for ((_, reply), outcome) in batch_ops_replies.into_iter().zip(outcomes)
-                            {
-                                let _ = reply.send(outcome);
-                            }
-                        }
-                    }
-                }
-                let _ = reply.send(());
-                return;
-            }
-            WriteRequest::Op { term, op, reply } => {
-                let mut batch = vec![(op, reply)];
-                let mut seen_ids: Option<HashSet<String>> = None;
-                while batch.len() < max_batch {
-                    match rx.try_recv() {
-                        Ok(WriteRequest::Op {
-                            term: next_term,
-                            op: next_op,
-                            reply: next_reply,
-                        }) => {
-                            let seen = seen_ids.get_or_insert_with(|| {
-                                op_batch_key(&batch[0].0).into_iter().collect()
-                            });
-                            let next_key = op_batch_key(&next_op);
-                            let duplicate = next_key.as_ref().is_some_and(|k| seen.contains(k));
-                            if next_term != term || duplicate {
-                                deferred = Some(WriteRequest::Op {
-                                    term: next_term,
-                                    op: next_op,
-                                    reply: next_reply,
-                                });
-                                break;
-                            }
-                            if let Some(key) = next_key {
-                                seen.insert(key);
-                            }
-                            batch.push((next_op, next_reply));
-                        }
-                        Ok(other) => {
-                            deferred = Some(other);
-                            break;
-                        }
-                        Err(_) => break,
-                    }
-                }
-                let started = Instant::now();
-                let ops: Vec<&JournalOp> = batch.iter().map(|(op, _)| op).collect();
-                let outcomes = commit_batch(
-                    &write_pool,
-                    &read_pool,
-                    &holder_id,
-                    term,
-                    &ops,
-                    &active_lost_tx,
-                    shard_id,
-                )
-                .await;
-                let elapsed = started.elapsed();
-                let batch_len = batch.len();
-                let committed = match &outcomes {
-                    None => batch_len as u64,
-                    Some(v) => v.iter().filter(|o| **o == CommitOutcome::Committed).count() as u64,
-                };
-                {
-                    let mut st = stats.lock().expect("PG stats poisoned");
-                    st.committed_batches += 1;
-                    st.committed_ops += committed;
-                    st.last_batch_size = batch_len;
-                    st.last_commit_micros = elapsed.as_micros() as u64;
-                }
-                pending.fetch_sub(batch_len, Ordering::Relaxed);
-                match outcomes {
-                    None => {
-                        for (_, reply) in batch {
-                            let _ = reply.send(CommitOutcome::Committed);
-                        }
-                    }
-                    Some(outcomes) => {
-                        for ((_, reply), outcome) in batch.into_iter().zip(outcomes) {
-                            let _ = reply.send(outcome);
-                        }
-                    }
-                }
-            }
-        }
-    }
 }
 
 enum SingleStmtError {
@@ -2402,7 +1690,7 @@ async fn execute_single_statement(
     write_pool: &PgPool,
     holder_id: &str,
     term: u64,
-    ops: &[&JournalOp],
+    ops: &[JournalOp],
     shard_id: Option<u32>,
 ) -> std::result::Result<(bool, HashSet<String>, HashSet<String>, HashSet<String>), SingleStmtError>
 {
@@ -2602,65 +1890,25 @@ async fn verify_op(
     op: &JournalOp,
     shard_id: Option<u32>,
 ) -> Result<VerifyOutcome> {
-    let still_leader: Option<i32> = match shard_id {
-        Some(shard_id) => {
-            sqlx::query_scalar(
-                "SELECT 1 FROM scheduler_lease
-             WHERE shard_id = $1 AND holder_id = $2 AND generation = $3
-               AND expires_at > clock_timestamp()",
-            )
-            .bind(shard_id as i32)
-            .bind(holder_id)
-            .bind(term as i64)
-            .fetch_optional(pool)
-            .await?
-        }
-        None => {
-            sqlx::query_scalar(
-                "SELECT 1 FROM scheduler_lease
-             WHERE id = 1 AND holder_id = $1 AND generation = $2
-               AND expires_at > clock_timestamp()",
-            )
-            .bind(holder_id)
-            .bind(term as i64)
-            .fetch_optional(pool)
-            .await?
-        }
-    };
-    if still_leader.is_none() {
+    if lease_is_valid(pool, shard_id, holder_id, term)
+        .await?
+        .is_none()
+    {
         return Ok(VerifyOutcome::Fenced);
     }
 
     let matched = match op {
-        JournalOp::Accept(r) => {
-            let mut query =
-                sqlx::query_scalar::<_, String>("SELECT spec_hash FROM jobs WHERE job_id = $1")
-                    .bind(&r.job_id);
-            if let Some(shard_id) = shard_id {
-                query = sqlx::query_scalar(
-                    "SELECT spec_hash FROM jobs WHERE job_id = $1 AND shard_id = $2",
-                )
-                .bind(&r.job_id)
-                .bind(shard_id as i32);
-            }
-            query
-                .fetch_optional(pool)
-                .await?
-                .is_some_and(|h| h == r.spec_hash)
-        }
+        JournalOp::Accept(r) => fetch_spec_hash(pool, &r.job_id, shard_id)
+            .await?
+            .is_some_and(|h| h == r.spec_hash),
         JournalOp::AttemptStart(r) => {
-            let mut query =
-                sqlx::query_as("SELECT attempt_count, last_attempt_id FROM jobs WHERE job_id = $1")
-                    .bind(&r.job_id);
-            if let Some(shard_id) = shard_id {
-                query = sqlx::query_as(
-                    "SELECT attempt_count, last_attempt_id FROM jobs
-                     WHERE job_id = $1 AND shard_id = $2",
-                )
-                .bind(&r.job_id)
-                .bind(shard_id as i32);
-            }
-            let row: Option<(i64, Option<String>)> = query.fetch_optional(pool).await?;
+            let mut qb = QueryBuilder::<Pg>::new(
+                "SELECT attempt_count, last_attempt_id FROM jobs WHERE job_id = ",
+            );
+            qb.push_bind(&r.job_id);
+            push_shard_filter(&mut qb, shard_id);
+            let row: Option<(i64, Option<String>)> =
+                qb.build_query_as().fetch_optional(pool).await?;
             row.is_some_and(|(c, last_attempt)| {
                 c >= i64::from(r.attempt_number)
                     && match &r.attempt_id {
@@ -2670,20 +1918,13 @@ async fn verify_op(
             })
         }
         JournalOp::Terminal(r) => {
-            let mut query = sqlx::query_as(
-                "SELECT state, winning_lease_id, result_digest FROM jobs WHERE job_id = $1",
-            )
-            .bind(&r.job_id);
-            if let Some(shard_id) = shard_id {
-                query = sqlx::query_as(
-                    "SELECT state, winning_lease_id, result_digest FROM jobs
-                     WHERE job_id = $1 AND shard_id = $2",
-                )
-                .bind(&r.job_id)
-                .bind(shard_id as i32);
-            }
+            let mut qb = QueryBuilder::<Pg>::new(
+                "SELECT state, winning_lease_id, result_digest FROM jobs WHERE job_id = ",
+            );
+            qb.push_bind(&r.job_id);
+            push_shard_filter(&mut qb, shard_id);
             let row: Option<(String, Option<String>, Option<String>)> =
-                query.fetch_optional(pool).await?;
+                qb.build_query_as().fetch_optional(pool).await?;
             row.is_some_and(|(s, lease, digest)| {
                 s == state_text(r.state)
                     && lease == r.winning_lease_id
@@ -2693,21 +1934,13 @@ async fn verify_op(
         JournalOp::Probe => true,
         JournalOp::WorkerUpsert(r) => {
             let expected = serde_json::to_string(r.as_ref())?;
-            let mut query = sqlx::query_scalar::<_, String>(
-                "SELECT record_json FROM workers WHERE namespace = $1 AND worker_id = $2",
-            )
-            .bind(&r.namespace)
-            .bind(&r.worker_id);
-            if let Some(shard_id) = shard_id {
-                query = sqlx::query_scalar(
-                    "SELECT record_json FROM workers
-                     WHERE namespace = $1 AND worker_id = $2 AND shard_id = $3",
-                )
-                .bind(&r.namespace)
-                .bind(&r.worker_id)
-                .bind(shard_id as i32);
-            }
-            query
+            let mut qb =
+                QueryBuilder::<Pg>::new("SELECT record_json FROM workers WHERE namespace = ");
+            qb.push_bind(&r.namespace)
+                .push(" AND worker_id = ")
+                .push_bind(&r.worker_id);
+            push_shard_filter(&mut qb, shard_id);
+            qb.build_query_scalar::<String>()
                 .fetch_optional(pool)
                 .await?
                 .is_some_and(|stored| stored == expected)
@@ -2716,21 +1949,12 @@ async fn verify_op(
             namespace,
             worker_id,
         } => {
-            let mut query = sqlx::query_scalar::<_, i64>(
-                "SELECT COUNT(*) FROM workers WHERE namespace = $1 AND worker_id = $2",
-            )
-            .bind(namespace)
-            .bind(worker_id);
-            if let Some(shard_id) = shard_id {
-                query = sqlx::query_scalar(
-                    "SELECT COUNT(*) FROM workers
-                     WHERE namespace = $1 AND worker_id = $2 AND shard_id = $3",
-                )
-                .bind(namespace)
-                .bind(worker_id)
-                .bind(shard_id as i32);
-            }
-            query.fetch_one(pool).await? == 0
+            let mut qb = QueryBuilder::<Pg>::new("SELECT COUNT(*) FROM workers WHERE namespace = ");
+            qb.push_bind(namespace)
+                .push(" AND worker_id = ")
+                .push_bind(worker_id);
+            push_shard_filter(&mut qb, shard_id);
+            qb.build_query_scalar::<i64>().fetch_one(pool).await? == 0
         }
     };
     Ok(if matched {
@@ -2832,8 +2056,8 @@ async fn commit_batch(
     read_pool: &PgPool,
     holder_id: &str,
     term: u64,
-    ops: &[&JournalOp],
-    active_lost_tx: &ActiveTermSender,
+    ops: &[JournalOp],
+    active_term: &ActiveTermSlot,
     shard_id: Option<u32>,
 ) -> Option<Vec<CommitOutcome>> {
     commit_batch_inner(
@@ -2842,7 +2066,7 @@ async fn commit_batch(
         holder_id,
         term,
         ops,
-        active_lost_tx,
+        active_term,
         shard_id,
         true,
     )
@@ -2855,14 +2079,14 @@ async fn commit_batch_inner(
     read_pool: &PgPool,
     holder_id: &str,
     term: u64,
-    ops: &[&JournalOp],
-    active_lost_tx: &ActiveTermSender,
+    ops: &[JournalOp],
+    active_term: &ActiveTermSlot,
     shard_id: Option<u32>,
     allow_split: bool,
 ) -> Option<Vec<CommitOutcome>> {
     match execute_single_statement(write_pool, holder_id, term, ops, shard_id).await {
         Ok((false, _, _, _)) => {
-            signal_term_lost(active_lost_tx, term);
+            active_term.signal_lost(term);
             Some(vec![
                 CommitOutcome::Fenced(
                     "PostgreSQL scheduler lease expired or superseded".into()
@@ -2909,33 +2133,25 @@ async fn commit_batch_inner(
                 ));
             }
             if fenced {
-                signal_term_lost(active_lost_tx, term);
+                active_term.signal_lost(term);
             }
             Some(out)
         }
-        Err(SingleStmtError::Sql(err)) if !allow_split || ops.len() == 1 => {
-            Some(vec![CommitOutcome::RolledBack(err); ops.len()])
-        }
-        Err(SingleStmtError::Sql(_)) => {
-            let mut out = Vec::with_capacity(ops.len());
-            for op in ops {
-                let outcome = Box::pin(commit_batch_inner(
+        Err(SingleStmtError::Sql(err)) => Some(
+            isolate_failed_batch(ops, allow_split, err, |op| {
+                Box::pin(commit_batch_inner(
                     write_pool,
                     read_pool,
                     holder_id,
                     term,
-                    &[op],
-                    active_lost_tx,
+                    std::slice::from_ref(op),
+                    active_term,
                     shard_id,
                     false,
                 ))
-                .await
-                .and_then(|mut v| v.pop())
-                .unwrap_or(CommitOutcome::Committed);
-                out.push(outcome);
-            }
-            Some(out)
-        }
+            })
+            .await,
+        ),
         Err(SingleStmtError::Transient(err)) => {
             let mut out = Vec::with_capacity(ops.len());
             let mut must_fence = false;
@@ -2961,10 +2177,46 @@ async fn commit_batch_inner(
             }
             if must_fence {
                 // Lease lost or database connectivity unrecoverable; exit so standby takes over cleanly.
-                signal_term_lost(active_lost_tx, term);
+                active_term.signal_lost(term);
             }
             Some(out)
         }
+    }
+}
+
+#[cfg(test)]
+mod sql_tests {
+    use super::*;
+
+    #[test]
+    fn v5_and_v6_sql_constants_preserve_locks_bindings_and_shard_predicates() {
+        for sql in [
+            BATCH_WRITE_SQL,
+            BATCH_WRITE_SHARDED_SQL,
+            PURGE_BATCH_SQL,
+            PURGE_BATCH_SHARDED_SQL,
+            SAVE_CLUSTER_SETTINGS_SQL,
+            DELETE_CLUSTER_SETTINGS_SQL,
+            SAVE_CLUSTER_SETTINGS_CAS_SQL,
+            CLEAR_CLUSTER_SETTINGS_CAS_SQL,
+        ] {
+            assert!(
+                sql.contains("FOR KEY SHARE"),
+                "missing FOR KEY SHARE: {sql}"
+            );
+        }
+        assert!(BATCH_WRITE_SQL.contains("WHERE id = 1"));
+        assert!(!BATCH_WRITE_SQL.contains("$33"));
+        assert!(BATCH_WRITE_SHARDED_SQL.contains("WHERE shard_id = $33"));
+        assert_eq!(BATCH_WRITE_SHARDED_SQL.matches("$33").count(), 7);
+
+        assert!(PURGE_BATCH_SQL.contains("WHERE id = 1"));
+        assert!(!PURGE_BATCH_SQL.contains("$5"));
+        assert!(PURGE_BATCH_SHARDED_SQL.contains("WHERE shard_id = $5"));
+        assert_eq!(PURGE_BATCH_SHARDED_SQL.matches("$5").count(), 3);
+
+        assert!(JOB_COLUMNS.starts_with("SELECT job_id, state, spec_hash"));
+        assert!(JOB_WITH_RESULT_BYTES_SQL.contains("AS result_bytes FROM jobs"));
     }
 }
 
