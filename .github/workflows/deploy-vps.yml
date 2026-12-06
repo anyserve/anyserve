@@ -80,6 +80,18 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
+      - name: Build and push anyserve-demo-fleet image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: deploy/vps/Dockerfile.demo-fleet
+          push: true
+          tags: |
+            ${{ steps.meta.outputs.image_repo }}-demo-fleet:main
+            ${{ steps.meta.outputs.image_repo }}-demo-fleet:${{ steps.meta.outputs.sha_tag }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
   deploy:
     name: Deploy to VPS
     needs: [build-images]
@@ -102,6 +114,8 @@ jobs:
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           IMAGE_REPO: ${{ needs.build-images.outputs.image_repo }}
           SHA_TAG: ${{ needs.build-images.outputs.sha_tag }}
+          DEMO_GUEST_ENABLED: ${{ vars.ANYSERVE_AUTH_GUEST_ENABLED || '' }}
+          DEMO_FLEET_ENABLED: ${{ vars.ANYSERVE_DEMO_FLEET_ENABLED || '' }}
         run: |
           set -euo pipefail
           if [[ -z "${VPS_HOST}" || -z "${VPS_SSH_KEY}" ]]; then
@@ -138,24 +152,37 @@ jobs:
 
           read -r ANYSERVE_IMAGE
           read -r ANYSERVE_AUTH_GITHUB_IMAGE
+          read -r ANYSERVE_DEMO_FLEET_IMAGE
+          read -r DEMO_GUEST_ENABLED
+          read -r DEMO_FLEET_ENABLED
           read -r GHCR_USER
           read -r GHCR_TOKEN
           printf '%s\n' "${GHCR_TOKEN}" | docker login ghcr.io -u "${GHCR_USER}" --password-stdin
           trap 'docker logout ghcr.io >/dev/null 2>&1 || true; rm -f /opt/anyserve/.rollout.sh' EXIT
 
-          export ANYSERVE_IMAGE ANYSERVE_AUTH_GITHUB_IMAGE
+          export ANYSERVE_IMAGE ANYSERVE_AUTH_GITHUB_IMAGE ANYSERVE_DEMO_FLEET_IMAGE
           set -a
           # shellcheck disable=SC1091
           source .env
           set +a
 
+          if [[ -n "${DEMO_GUEST_ENABLED}" ]]; then
+            export ANYSERVE_AUTH_GUEST_ENABLED="${DEMO_GUEST_ENABLED}"
+          fi
+
           profile_args=()
           pull_services=(anyserve caddy)
           check_auth_github=false
+          check_demo_fleet=false
           if [[ -n "${GITHUB_CLIENT_ID:-}" && -n "${GITHUB_CLIENT_SECRET:-}" ]]; then
-            profile_args=(--profile auth-github)
-            pull_services=(anyserve auth-github caddy)
+            profile_args+=(--profile auth-github)
+            pull_services+=(auth-github)
             check_auth_github=true
+          fi
+          if [[ "${DEMO_FLEET_ENABLED}" == "true" && -n "${ANYSERVE_TOKEN_SIGNING_KEY:-}" ]]; then
+            profile_args+=(--profile demo-fleet)
+            pull_services+=(demo-fleet)
+            check_demo_fleet=true
           fi
 
           docker compose "${profile_args[@]}" pull "${pull_services[@]}"
@@ -164,6 +191,7 @@ jobs:
           for i in $(seq 1 30); do
             anyserve_ok=false
             auth_ok=true
+            fleet_ok=true
             if docker compose "${profile_args[@]}" exec -T anyserve anyserve doctor --endpoint http://127.0.0.1:3001 >/dev/null 2>&1; then
               anyserve_ok=true
             fi
@@ -173,7 +201,13 @@ jobs:
                 auth_ok=true
               fi
             fi
-            if [[ "${anyserve_ok}" == "true" && "${auth_ok}" == "true" ]]; then
+            if [[ "${check_demo_fleet}" == "true" ]]; then
+              fleet_ok=false
+              if docker compose "${profile_args[@]}" exec -T demo-fleet test -f /tmp/demo-fleet-healthy; then
+                fleet_ok=true
+              fi
+            fi
+            if [[ "${anyserve_ok}" == "true" && "${auth_ok}" == "true" && "${fleet_ok}" == "true" ]]; then
               echo "VPS containers healthy."
               break
             fi
@@ -188,9 +222,12 @@ jobs:
           docker image prune -f --filter "until=168h" >/dev/null || true
           REMOTE
 
-          printf '%s\n%s\n%s\n%s\n' \
+          printf '%s\n%s\n%s\n%s\n%s\n%s\n%s\n' \
             "${IMAGE_REPO}:${SHA_TAG}" \
             "${IMAGE_REPO}-auth-github:${SHA_TAG}" \
+            "${IMAGE_REPO}-demo-fleet:${SHA_TAG}" \
+            "${DEMO_GUEST_ENABLED}" \
+            "${DEMO_FLEET_ENABLED}" \
             "${GHCR_USER}" \
             "${GHCR_TOKEN}" \
             | ssh "${ssh_opts[@]}" "${vps_user}@${VPS_HOST}" '/opt/anyserve/.rollout.sh'

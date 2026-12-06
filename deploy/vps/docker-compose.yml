@@ -80,6 +80,42 @@ services:
     volumes:
       - anyserve_auth_data:/data
 
+  # Optional always-on simulated multi-GPU demo fleet & continuous E2E stability canary:
+  #   docker compose --profile auth-github --profile demo-fleet up -d
+  demo-fleet:
+    profiles: ["demo-fleet"]
+    image: ${ANYSERVE_DEMO_FLEET_IMAGE:-ghcr.io/anyserve/anyserve-demo-fleet:main}
+    build:
+      context: ../..
+      dockerfile: deploy/vps/Dockerfile.demo-fleet
+    restart: unless-stopped
+    depends_on:
+      anyserve:
+        condition: service_healthy
+    mem_limit: 128m
+    command:
+      - "fleet"
+      - "--endpoint"
+      - "http://anyserve:50052"
+      - "--namespace"
+      - "${ANYSERVE_DEMO_FLEET_NAMESPACE:-demo-live}"
+      - "--signing-key-env"
+      - "ANYSERVE_TOKEN_SIGNING_KEY"
+      - "--interval"
+      - "${ANYSERVE_DEMO_FLEET_INTERVAL:-15s}"
+      - "--failover-every"
+      - "${ANYSERVE_DEMO_FLEET_FAILOVER_EVERY:-40}"
+      - "--health-file"
+      - "/tmp/demo-fleet-healthy"
+    environment:
+      - ANYSERVE_TOKEN_SIGNING_KEY
+    healthcheck:
+      test: ["CMD-SHELL", "test -f /tmp/demo-fleet-healthy && test $(( $(date +%s) - $(stat -c %Y /tmp/demo-fleet-healthy) )) -lt 120"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+
 volumes:
   anyserve_data:
   anyserve_auth_data:

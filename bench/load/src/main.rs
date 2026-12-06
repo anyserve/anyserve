@@ -5,6 +5,7 @@ use std::time::Duration;
 use clap::{Args, Parser, Subcommand};
 
 mod client;
+mod fleet;
 mod payload;
 mod profile;
 mod submit;
@@ -47,6 +48,8 @@ enum Command {
         #[arg(long)]
         profile: PathBuf,
     },
+    /// Run a simulated multi-pool outbound fleet and continuous E2E stability canary.
+    Fleet(fleet::FleetArgs),
 }
 
 #[derive(Args)]
@@ -135,6 +138,7 @@ async fn main() -> Result {
             journal,
             profile,
         } => profile::serve(listen, journal, profile).await,
+        Command::Fleet(args) => fleet::run(args).await,
     }
 }
 

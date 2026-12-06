@@ -79,3 +79,13 @@ reconnect_grace_ms = 1000
 [[runtime.interfaces."browser.llm.v1".pool_tiers]]
 pool = ""
 spillover_after_ms = 0
+
+# Demo fleet spillover tiers (`--profile demo-fleet`): prefer local-gpu workers
+# with fast 1 s reconnect grace, spilling over to cloud-spot if local-gpu saturates.
+[[runtime.interfaces."llm.vllm.chat.v1".pool_tiers]]
+pool = "local-gpu"
+reconnect_grace_ms = 1000
+
+[[runtime.interfaces."llm.vllm.chat.v1".pool_tiers]]
+pool = "cloud-spot"
+spillover_after_ms = 250

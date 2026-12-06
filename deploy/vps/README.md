@@ -46,6 +46,9 @@ docker compose --profile auth-github up -d --build
 
 Users visit `https://relay.example.com/tokens` to sign in with GitHub, mint/revoke `client` and `worker` tokens scoped strictly to their isolated `gh-<id>` namespace, and open the Console directly via **Open in Console**. Operator tokens in `ANYSERVE_CLIENT_TOKENS` retain full cluster access and `/metrics`.
 
+- **Zero-login Guest Sandbox**: Set `ANYSERVE_AUTH_GUEST_ENABLED=true` to expose a 1-click ephemeral `guest-*` sandbox button on the Console login screen (bounded by the `guest-` prefix quotas in `server.toml`).
+- **Simulated Demo Fleet and E2E Canary (`--profile demo-fleet`)**: Add `--profile demo-fleet` alongside `ANYSERVE_TOKEN_SIGNING_KEY` to run four lightweight simulated outbound workers (`local-gpu`, `edge-robotics`, `cloud-spot`) plus a low-rate durable, streaming, and failover stability canary inside the isolated `demo-live` namespace.
+
 A live reference deployment of this stack (with automated `main`-branch GHCR builds and SSH rollouts via [deploy-vps.yml](../../.github/workflows/deploy-vps.yml)) is running at [https://anyserve.arcosx.org](https://anyserve.arcosx.org) ([GitHub Login token portal](https://anyserve.arcosx.org/tokens)).
 
 ## Upgrading from older root-owned `/data` volumes
