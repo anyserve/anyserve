@@ -7,6 +7,12 @@
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
+use anyserve_proto::wire::{
+    GRPC_CODE_HEADER, NAMESPACE_HEADER, OCTET_STREAM_CONTENT_TYPE, PROTOBUF_CONTENT_TYPE,
+    RPC_CLIENT_EXECUTE_PATH, WS_CLIENT_INVOKE_PATH, WS_CLIENT_WATCH_PATH, WS_ERR_TAG,
+    WS_MAX_FRAME_SIZE, WS_MSG_TAG, WS_WORKER_ATTEMPT_PATH, WS_WORKER_SESSION_PATH,
+    http_status_to_grpc_code,
+};
 use futures::{SinkExt, StreamExt};
 use prost::Message as ProstMessage;
 use tokio::net::TcpStream;
@@ -20,16 +26,9 @@ use tonic::{Code, Status};
 use crate::BearerAuth;
 use crate::execution::{ExecutionEvents, Invocation, RpcStream, v2};
 
-const MAX_FRAME_SIZE: usize = 32 * 1024 * 1024;
 const STREAM_CHANNEL_CAPACITY: usize = 64;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const CLOSE_TIMEOUT: Duration = Duration::from_millis(250);
-
-const TAG_MESSAGE: u8 = 0x00;
-const TAG_ERROR: u8 = 0x01;
-
-const NAMESPACE_HEADER: &str = "x-anyserve-namespace";
-const GRPC_CODE_HEADER: &str = "x-anyserve-grpc-code";
 
 type WsStream = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
@@ -71,7 +70,7 @@ impl HttpWsClient {
         let mut builder = self
             .http
             .post(url)
-            .header(reqwest::header::CONTENT_TYPE, "application/x-protobuf")
+            .header(reqwest::header::CONTENT_TYPE, PROTOBUF_CONTENT_TYPE)
             .body(req.encode_to_vec());
         if let Some(auth) = self.auth.authorization_header() {
             builder = builder.header(reqwest::header::AUTHORIZATION, auth);
@@ -105,7 +104,7 @@ impl HttpWsClient {
     pub(crate) async fn invoke(&self, start: v2::InvokeRequest) -> Result<ExecutionEvents, Status> {
         let rx = open_ws_stream::<v2::InvokeRequest, v2::InvokeRequest, v2::ExecutionEvent>(
             &self.ws_base,
-            "/ws/v2/client/invoke",
+            WS_CLIENT_INVOKE_PATH,
             &self.auth,
             &start,
             None,
@@ -120,7 +119,7 @@ impl HttpWsClient {
         start: &v2::InvokeStart,
     ) -> Result<v2::ExecutionEvent, ExecuteError> {
         let (status, headers, body) = self
-            .post_proto("/rpc/v2/client/execute", start)
+            .post_proto(RPC_CLIENT_EXECUTE_PATH, start)
             .await
             .map_err(|err| {
                 let is_connect = err.is_connect();
@@ -169,7 +168,7 @@ impl HttpWsClient {
         let (input_tx, input_rx) = mpsc::channel(send_queue);
         let rx = open_ws_stream::<v2::InvokeRequest, v2::InvokeRequest, v2::ExecutionEvent>(
             &self.ws_base,
-            "/ws/v2/client/invoke",
+            WS_CLIENT_INVOKE_PATH,
             &self.auth,
             &start,
             Some(input_rx),
@@ -185,7 +184,7 @@ impl HttpWsClient {
     pub(crate) async fn watch(&self, req: v2::WatchRequest) -> Result<ExecutionEvents, Status> {
         let rx = open_ws_stream::<v2::WatchRequest, v2::WatchRequest, v2::ExecutionEvent>(
             &self.ws_base,
-            "/ws/v2/client/watch",
+            WS_CLIENT_WATCH_PATH,
             &self.auth,
             &req,
             None,
@@ -263,7 +262,7 @@ pub(crate) async fn open_worker_session(
     };
     let messages_rx = open_ws_stream::<v2::WorkerMessage, v2::WorkerMessage, v2::ServerMessage>(
         ws_base,
-        "/ws/v2/worker/session",
+        WS_WORKER_SESSION_PATH,
         auth,
         &initial,
         Some(control_rx),
@@ -292,7 +291,7 @@ pub(crate) async fn open_worker_attempt(
     };
     let events_rx = open_ws_stream::<v2::AttemptUp, v2::AttemptUp, v2::AttemptDown>(
         ws_base,
-        "/ws/v2/worker/attempt",
+        WS_WORKER_ATTEMPT_PATH,
         auth,
         &initial,
         Some(send_rx),
@@ -319,7 +318,7 @@ fn ws_to_http_base(ws_base: &str) -> Result<String> {
 
 fn ws_config() -> WebSocketConfig {
     WebSocketConfig {
-        max_frame_size: Some(MAX_FRAME_SIZE),
+        max_frame_size: Some(WS_MAX_FRAME_SIZE),
         max_message_size: Some(anyserve_proto::MAX_MESSAGE_SIZE),
         ..WebSocketConfig::default()
     }
@@ -479,9 +478,9 @@ fn decode_envelope<T: ProstMessage + Default>(data: &[u8]) -> Result<T, Status> 
         return Err(Status::internal("empty websocket binary frame"));
     };
     match tag {
-        TAG_MESSAGE => T::decode(payload)
+        WS_MSG_TAG => T::decode(payload)
             .map_err(|err| Status::internal(format!("decode websocket protobuf frame: {err}"))),
-        TAG_ERROR => {
+        WS_ERR_TAG => {
             let Some((&code_byte, msg_bytes)) = payload.split_first() else {
                 return Err(Status::internal("truncated websocket error frame"));
             };
@@ -514,8 +513,8 @@ fn is_protobuf_content_type(headers: &http::HeaderMap) -> bool {
         .and_then(|value| value.to_str().ok())
         .map(|raw| raw.split(';').next().unwrap_or("").trim())
         .is_some_and(|ct| {
-            ct.eq_ignore_ascii_case("application/x-protobuf")
-                || ct.eq_ignore_ascii_case("application/octet-stream")
+            ct.eq_ignore_ascii_case(PROTOBUF_CONTENT_TYPE)
+                || ct.eq_ignore_ascii_case(OCTET_STREAM_CONTENT_TYPE)
         })
 }
 
@@ -524,7 +523,8 @@ pub(crate) fn status_from_http_parts(
     headers: &http::HeaderMap,
     body: &[u8],
 ) -> Status {
-    let code = explicit_grpc_code(headers).unwrap_or_else(|| fallback_code_from_http(status));
+    let code = explicit_grpc_code(headers)
+        .unwrap_or_else(|| Code::from_i32(http_status_to_grpc_code(status.as_u16())));
     let message = if body.is_empty() {
         status
             .canonical_reason()
@@ -534,22 +534,6 @@ pub(crate) fn status_from_http_parts(
         String::from_utf8_lossy(body).into_owned()
     };
     Status::new(code, message)
-}
-
-fn fallback_code_from_http(status: http::StatusCode) -> Code {
-    match status.as_u16() {
-        400 => Code::InvalidArgument,
-        401 => Code::Unauthenticated,
-        403 => Code::PermissionDenied,
-        404 => Code::NotFound,
-        409 => Code::AlreadyExists,
-        412 => Code::FailedPrecondition,
-        413 | 429 => Code::ResourceExhausted,
-        501 => Code::Unimplemented,
-        502 | 503 => Code::Unavailable,
-        504 => Code::DeadlineExceeded,
-        _ => Code::Internal,
-    }
 }
 
 fn map_reqwest_error(err: reqwest::Error) -> Status {
@@ -719,14 +703,14 @@ mod tests {
 
     fn envelope_ok<M: ProstMessage>(msg: &M) -> AxumMsg {
         let mut buf = Vec::with_capacity(1 + msg.encoded_len());
-        buf.push(TAG_MESSAGE);
+        buf.push(WS_MSG_TAG);
         msg.encode(&mut buf).unwrap();
         AxumMsg::Binary(buf)
     }
 
     fn envelope_err(code: u8, message: &str) -> AxumMsg {
         let mut buf = Vec::with_capacity(2 + message.len());
-        buf.push(TAG_ERROR);
+        buf.push(WS_ERR_TAG);
         buf.push(code);
         buf.extend_from_slice(message.as_bytes());
         AxumMsg::Binary(buf)

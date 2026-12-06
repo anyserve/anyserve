@@ -13,12 +13,12 @@ use anyserve_proto::v2::{
     self as pb, client_client::ClientClient, client_server::Client, worker_client::WorkerClient,
     worker_server::Worker,
 };
-use futures::{Stream, StreamExt};
-use tokio::sync::{broadcast, mpsc};
-use tokio_stream::wrappers::ReceiverStream;
-use tonic::transport::{Channel, Endpoint};
-use tonic::{Request, Response, Status, Streaming};
+use futures::Stream;
+use tokio::sync::broadcast;
+use tonic::transport::Channel;
+use tonic::{Code, Request, Response, Status, Streaming};
 
+use crate::grpc_forward::{self, ChannelPool};
 use crate::relay::RedisRelay;
 
 type EventStream = Pin<Box<dyn Stream<Item = Result<pb::ExecutionEvent, Status>> + Send>>;
@@ -29,6 +29,7 @@ type AttemptStream = Pin<Box<dyn Stream<Item = Result<pb::AttemptDown, Status>> 
 pub struct GatewayService {
     endpoints: Arc<Vec<String>>,
     next_endpoint: Arc<AtomicUsize>,
+    channels: ChannelPool,
     watch_hub: Arc<WatchFanoutHub>,
     relay: Option<Arc<RedisRelay>>,
 }
@@ -59,6 +60,7 @@ impl GatewayService {
         Ok(Self {
             endpoints: Arc::new(endpoints),
             next_endpoint: Arc::new(AtomicUsize::new(0)),
+            channels: ChannelPool::default(),
             watch_hub: Arc::new(WatchFanoutHub {
                 streams: Mutex::new(HashMap::new()),
             }),
@@ -66,24 +68,75 @@ impl GatewayService {
         })
     }
 
-    async fn client_at(&self, index: usize) -> Result<ClientClient<Channel>, Status> {
-        let endpoint = self.endpoints[index].clone();
-        let channel = Endpoint::from_shared(endpoint)
-            .map_err(|error| {
-                Status::unavailable(format!("invalid gateway peer endpoint: {error}"))
-            })?
-            .connect()
-            .await
-            .map_err(|error| Status::unavailable(format!("connect gateway peer: {error}")))?;
-        Ok(ClientClient::new(channel))
+    fn next_peer_endpoint(&self) -> String {
+        let idx = self.next_endpoint.fetch_add(1, Ordering::Relaxed) % self.endpoints.len();
+        self.endpoints[idx].clone()
     }
 
-    fn next_index(&self, offset: usize) -> usize {
-        (self.next_endpoint.fetch_add(1, Ordering::Relaxed) + offset) % self.endpoints.len()
+    async fn next_client(&self) -> Result<(String, ClientClient<Channel>), Status> {
+        let endpoint = self.next_peer_endpoint();
+        let channel = self
+            .channels
+            .get_or_connect(&endpoint, "gateway peer")
+            .await?;
+        Ok((endpoint, grpc_forward::client(channel)))
     }
 
-    fn peer_count(&self) -> usize {
-        self.endpoints.len()
+    async fn next_worker(&self) -> Result<(String, WorkerClient<Channel>), Status> {
+        let endpoint = self.next_peer_endpoint();
+        let channel = self
+            .channels
+            .get_or_connect(&endpoint, "gateway peer")
+            .await?;
+        Ok((endpoint, grpc_forward::worker_client(channel)))
+    }
+
+    async fn call_unary<Req, Resp, F, Fut>(
+        &self,
+        request: Request<Req>,
+        mut rpc: F,
+    ) -> Result<Response<Resp>, Status>
+    where
+        Req: Clone,
+        F: FnMut(ClientClient<Channel>, Request<Req>) -> Fut,
+        Fut: std::future::Future<Output = Result<Response<Resp>, Status>>,
+    {
+        let count = self.endpoints.len();
+        let start = self.next_endpoint.fetch_add(1, Ordering::Relaxed);
+        let mut last = None;
+        let mut request = Some(request);
+        for offset in 0..count {
+            let endpoint = &self.endpoints[(start + offset) % count];
+            let channel = match self.channels.get_or_connect(endpoint, "gateway peer").await {
+                Ok(channel) => channel,
+                Err(status) => {
+                    last = Some(status);
+                    continue;
+                }
+            };
+            let req = if offset + 1 == count {
+                grpc_forward::strip_extensions(
+                    request.take().expect("last attempt consumes request"),
+                )
+            } else {
+                grpc_forward::clone_request(request.as_ref().expect("request present"))
+            };
+            match self
+                .channels
+                .finish(endpoint, rpc(grpc_forward::client(channel), req).await)
+            {
+                Ok(response) => return Ok(response),
+                Err(status) if grpc_forward::is_transport_error(&status) => {
+                    last = Some(if status.code() == Code::Unavailable {
+                        status
+                    } else {
+                        Status::unavailable(status.message())
+                    });
+                }
+                Err(status) => return Err(status),
+            }
+        }
+        Err(last.unwrap_or_else(|| Status::unavailable("all gateway peers failed")))
     }
 
     async fn open_watch_fanout(
@@ -143,8 +196,11 @@ impl GatewayService {
                             }
                             return Ok::<(), Status>(());
                         }
-                        let mut client = gateway.client_at(gateway.next_index(0)).await?;
-                        let response = client.watch(request).await?;
+                        let (endpoint, mut client) = gateway.next_client().await?;
+                        let response = gateway.channels.finish(
+                            &endpoint,
+                            client.watch(grpc_forward::strip_extensions(request)).await,
+                        )?;
                         let mut events = response.into_inner();
                         while let Some(event) = events.message().await? {
                             if let Some(relay) = &relay {
@@ -171,38 +227,6 @@ impl GatewayService {
         let _ = sender;
         receiver
     }
-
-    async fn worker(&self) -> Result<WorkerClient<Channel>, Status> {
-        let index = self.next_endpoint.fetch_add(1, Ordering::Relaxed) % self.endpoints.len();
-        let endpoint = self.endpoints[index].clone();
-        let channel = Endpoint::from_shared(endpoint)
-            .map_err(|error| {
-                Status::unavailable(format!("invalid gateway peer endpoint: {error}"))
-            })?
-            .connect()
-            .await
-            .map_err(|error| Status::unavailable(format!("connect gateway peer: {error}")))?;
-        Ok(WorkerClient::new(channel))
-    }
-}
-
-fn cloned_request<T: Clone>(request: &Request<T>) -> Request<T> {
-    let mut cloned = Request::new(request.get_ref().clone());
-    *cloned.metadata_mut() = request.metadata().clone();
-    cloned
-}
-
-fn forward_stream<T: Send + 'static>(request: Request<Streaming<T>>) -> Request<ReceiverStream<T>> {
-    let (metadata, extensions, mut inbound) = request.into_parts();
-    let (tx, rx) = mpsc::channel(64);
-    tokio::spawn(async move {
-        while let Ok(Some(item)) = inbound.message().await {
-            if tx.send(item).await.is_err() {
-                break;
-            }
-        }
-    });
-    Request::from_parts(metadata, extensions, ReceiverStream::new(rx))
 }
 
 #[tonic::async_trait]
@@ -214,33 +238,24 @@ impl Client for GatewayService {
         &self,
         request: Request<pb::SubmitRequest>,
     ) -> Result<Response<pb::SubmitResponse>, Status> {
-        let mut last = None;
-        for offset in 0..self.peer_count() {
-            let mut client = match self.client_at(self.next_index(offset)).await {
-                Ok(client) => client,
-                Err(status) => {
-                    last = Some(status);
-                    continue;
-                }
-            };
-            match client.submit(cloned_request(&request)).await {
-                Ok(response) => return Ok(response),
-                Err(status) if status.code() == tonic::Code::Unavailable => last = Some(status),
-                Err(status) => return Err(status),
-            }
-        }
-        Err(last.unwrap_or_else(|| Status::unavailable("all gateway peers failed")))
+        self.call_unary(request, |mut client, req| async move {
+            client.submit(req).await
+        })
+        .await
     }
 
     async fn invoke(
         &self,
         request: Request<Streaming<pb::InvokeRequest>>,
     ) -> Result<Response<Self::InvokeStream>, Status> {
-        let mut client = self.client_at(self.next_index(0)).await?;
-        let response = client.invoke(forward_stream(request)).await?;
-        Ok(Response::new(Box::pin(
-            response.into_inner().map(|item| item),
-        )))
+        let (endpoint, mut client) = self.next_client().await?;
+        let response = self.channels.finish(
+            &endpoint,
+            client
+                .invoke(grpc_forward::forward_stream(request, false))
+                .await,
+        )?;
+        Ok(Response::new(Box::pin(response.into_inner())))
     }
 
     async fn watch(
@@ -264,77 +279,42 @@ impl Client for GatewayService {
             };
             return Ok(Response::new(Box::pin(stream)));
         }
-        let mut client = self.client_at(self.next_index(0)).await?;
-        let response = client.watch(request).await?;
-        Ok(Response::new(Box::pin(
-            response.into_inner().map(|item| item),
-        )))
+        let (endpoint, mut client) = self.next_client().await?;
+        let response = self.channels.finish(
+            &endpoint,
+            client.watch(grpc_forward::strip_extensions(request)).await,
+        )?;
+        Ok(Response::new(Box::pin(response.into_inner())))
     }
 
     async fn get_job(
         &self,
         request: Request<pb::GetJobRequest>,
     ) -> Result<Response<pb::Job>, Status> {
-        let mut last = None;
-        for offset in 0..self.peer_count() {
-            let mut client = match self.client_at(self.next_index(offset)).await {
-                Ok(client) => client,
-                Err(status) => {
-                    last = Some(status);
-                    continue;
-                }
-            };
-            match client.get_job(cloned_request(&request)).await {
-                Ok(response) => return Ok(response),
-                Err(status) if status.code() == tonic::Code::Unavailable => last = Some(status),
-                Err(status) => return Err(status),
-            }
-        }
-        Err(last.unwrap_or_else(|| Status::unavailable("all gateway peers failed")))
+        self.call_unary(request, |mut client, req| async move {
+            client.get_job(req).await
+        })
+        .await
     }
 
     async fn cancel(
         &self,
         request: Request<pb::CancelRequest>,
     ) -> Result<Response<pb::Job>, Status> {
-        let mut last = None;
-        for offset in 0..self.peer_count() {
-            let mut client = match self.client_at(self.next_index(offset)).await {
-                Ok(client) => client,
-                Err(status) => {
-                    last = Some(status);
-                    continue;
-                }
-            };
-            match client.cancel(cloned_request(&request)).await {
-                Ok(response) => return Ok(response),
-                Err(status) if status.code() == tonic::Code::Unavailable => last = Some(status),
-                Err(status) => return Err(status),
-            }
-        }
-        Err(last.unwrap_or_else(|| Status::unavailable("all gateway peers failed")))
+        self.call_unary(request, |mut client, req| async move {
+            client.cancel(req).await
+        })
+        .await
     }
 
     async fn list_jobs(
         &self,
         request: Request<pb::ListJobsRequest>,
     ) -> Result<Response<pb::ListJobsResponse>, Status> {
-        let mut last = None;
-        for offset in 0..self.peer_count() {
-            let mut client = match self.client_at(self.next_index(offset)).await {
-                Ok(client) => client,
-                Err(status) => {
-                    last = Some(status);
-                    continue;
-                }
-            };
-            match client.list_jobs(cloned_request(&request)).await {
-                Ok(response) => return Ok(response),
-                Err(status) if status.code() == tonic::Code::Unavailable => last = Some(status),
-                Err(status) => return Err(status),
-            }
-        }
-        Err(last.unwrap_or_else(|| Status::unavailable("all gateway peers failed")))
+        self.call_unary(request, |mut client, req| async move {
+            client.list_jobs(req).await
+        })
+        .await
     }
 }
 
@@ -347,29 +327,40 @@ impl Worker for GatewayService {
         &self,
         request: Request<Streaming<pb::WorkerMessage>>,
     ) -> Result<Response<Self::SessionStream>, Status> {
-        let mut client = self.worker().await?;
-        let response = client.session(forward_stream(request)).await?;
-        Ok(Response::new(Box::pin(
-            response.into_inner().map(|item| item),
-        )))
+        let (endpoint, mut client) = self.next_worker().await?;
+        let response = self.channels.finish(
+            &endpoint,
+            client
+                .session(grpc_forward::forward_stream(request, false))
+                .await,
+        )?;
+        Ok(Response::new(Box::pin(response.into_inner())))
     }
 
     async fn attempt(
         &self,
         request: Request<Streaming<pb::AttemptUp>>,
     ) -> Result<Response<Self::AttemptStream>, Status> {
-        let mut client = self.worker().await?;
-        let response = client.attempt(forward_stream(request)).await?;
-        Ok(Response::new(Box::pin(
-            response.into_inner().map(|item| item),
-        )))
+        let (endpoint, mut client) = self.next_worker().await?;
+        let response = self.channels.finish(
+            &endpoint,
+            client
+                .attempt(grpc_forward::forward_stream(request, false))
+                .await,
+        )?;
+        Ok(Response::new(Box::pin(response.into_inner())))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tonic::Code;
+    use crate::client_service::ClientGrpcService;
+    use crate::runtime::{Runtime, api::RuntimeConfig};
+    use anyserve_proto::v2::client_server::ClientServer;
+    use tokio::net::TcpListener;
+    use tokio_stream::wrappers::TcpListenerStream;
+    use tonic::transport::Server;
 
     #[tokio::test]
     async fn unary_gateway_retries_all_unavailable_peers() {
@@ -386,5 +377,90 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(error.code(), Code::Unavailable);
+    }
+
+    #[tokio::test]
+    async fn gateway_fails_over_to_live_peer_and_reuses_channel_for_unary_and_streaming() {
+        let runtime = Runtime::start(RuntimeConfig::default()).await.unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let control_task = tokio::spawn(async move {
+            let _ = Server::builder()
+                .add_service(ClientServer::new(ClientGrpcService::new(runtime)))
+                .serve_with_incoming(TcpListenerStream::new(listener))
+                .await;
+        });
+
+        let gateway =
+            GatewayService::new(vec!["http://127.0.0.1:1".into(), endpoint.clone()]).unwrap();
+        let spec = pb::JobSpec {
+            demand: Some(pb::Demand {
+                interface: "gw.test.v1".into(),
+                ..Default::default()
+            }),
+            policy: Some(pb::ExecutionPolicy {
+                durability: pb::Durability::Ephemeral as i32,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        let submitted = gateway
+            .submit(Request::new(pb::SubmitRequest {
+                job_id: "gw-job-1".into(),
+                spec: Some(spec.clone()),
+                ..Default::default()
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(submitted.created);
+
+        let fetched = gateway
+            .get_job(Request::new(pb::GetJobRequest {
+                job_id: "gw-job-1".into(),
+                include_outputs: false,
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(fetched.job_id, "gw-job-1");
+
+        // Verify direct `InboundForwardStream` over a real tonic gRPC gateway server.
+        let single_gw = GatewayService::new(vec![endpoint]).unwrap();
+        let gw_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gw_endpoint = format!("http://{}", gw_listener.local_addr().unwrap());
+        let gw_task = tokio::spawn(async move {
+            let _ = Server::builder()
+                .add_service(ClientServer::new(single_gw))
+                .serve_with_incoming(TcpListenerStream::new(gw_listener))
+                .await;
+        });
+
+        let channel = tonic::transport::Endpoint::from_shared(gw_endpoint)
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+        let mut client = ClientClient::new(channel);
+        let invoke_req = pb::InvokeRequest {
+            msg: Some(pb::invoke_request::Msg::Start(pb::InvokeStart {
+                spec: Some(spec),
+                streaming_input: false,
+            })),
+        };
+        let mut stream = client
+            .invoke(tokio_stream::iter([invoke_req]))
+            .await
+            .unwrap()
+            .into_inner();
+        let first = stream.message().await.unwrap().unwrap();
+        assert!(matches!(
+            first.event,
+            Some(pb::execution_event::Event::Accepted(_))
+        ));
+
+        gw_task.abort();
+        control_task.abort();
     }
 }

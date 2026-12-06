@@ -25,7 +25,7 @@ use tonic::body::BoxBody;
 use tower::{Layer, Service};
 
 pub const DEFAULT_NAMESPACE: &str = "default";
-pub const NAMESPACE_HEADER: &str = "x-anyserve-namespace";
+pub use anyserve_proto::wire::NAMESPACE_HEADER;
 pub const SIGNED_TOKEN_PREFIX: &str = "asv1.";
 /// Comma-separated token signing keys, newest (signing) key first.
 pub const SIGNING_KEYS_ENV: &str = "ANYSERVE_TOKEN_SIGNING_KEY";

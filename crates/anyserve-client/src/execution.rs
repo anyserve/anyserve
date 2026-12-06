@@ -241,7 +241,10 @@ impl ExecutionClient {
         self.call_with(req, |slot, r| async move {
             match slot {
                 SlotClient::Grpc(mut c) => Ok(c.submit(r).await?.into_inner()),
-                SlotClient::HttpWs(ws) => ws.unary("/rpc/v2/client/submit", &r).await,
+                SlotClient::HttpWs(ws) => {
+                    ws.unary(anyserve_proto::wire::RPC_CLIENT_SUBMIT_PATH, &r)
+                        .await
+                }
             }
         })
         .await
@@ -388,7 +391,10 @@ impl ExecutionClient {
         self.call_with(req, |slot, r| async move {
             match slot {
                 SlotClient::Grpc(mut c) => Ok(c.get_job(r).await?.into_inner()),
-                SlotClient::HttpWs(ws) => ws.unary("/rpc/v2/client/get_job", &r).await,
+                SlotClient::HttpWs(ws) => {
+                    ws.unary(anyserve_proto::wire::RPC_CLIENT_GET_JOB_PATH, &r)
+                        .await
+                }
             }
         })
         .await
@@ -406,7 +412,10 @@ impl ExecutionClient {
         self.call_with(req, |slot, r| async move {
             match slot {
                 SlotClient::Grpc(mut c) => Ok(c.cancel(r).await?.into_inner()),
-                SlotClient::HttpWs(ws) => ws.unary("/rpc/v2/client/cancel", &r).await,
+                SlotClient::HttpWs(ws) => {
+                    ws.unary(anyserve_proto::wire::RPC_CLIENT_CANCEL_PATH, &r)
+                        .await
+                }
             }
         })
         .await
@@ -568,7 +577,10 @@ impl ExecutionClient {
         self.call_with(request, |slot, r| async move {
             match slot {
                 SlotClient::Grpc(mut c) => Ok(c.list_jobs(r).await?.into_inner()),
-                SlotClient::HttpWs(ws) => ws.unary("/rpc/v2/client/list_jobs", &r).await,
+                SlotClient::HttpWs(ws) => {
+                    ws.unary(anyserve_proto::wire::RPC_CLIENT_LIST_JOBS_PATH, &r)
+                        .await
+                }
             }
         })
         .await

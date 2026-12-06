@@ -144,7 +144,7 @@ impl Interceptor for BearerAuth {
         if let Some(ns) = self.namespace.as_ref() {
             request
                 .metadata_mut()
-                .insert("x-anyserve-namespace", ns.clone());
+                .insert(anyserve_proto::wire::NAMESPACE_HEADER, ns.clone());
         }
         Ok(request)
     }

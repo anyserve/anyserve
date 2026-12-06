@@ -13,13 +13,14 @@ use bytes::{Bytes, BytesMut};
 use futures::{Stream, StreamExt};
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
-use tonic::transport::{Channel, Endpoint};
+use tonic::transport::Channel;
 use tonic::{Request, Response, Status, Streaming};
 
 use crate::auth::{
     AuthPolicy, DEFAULT_NAMESPACE, NAMESPACE_HEADER, Principal, Role, validate_namespace,
 };
 use crate::error::ErrorKind;
+use crate::grpc_forward::{self, ChannelPool, InboundForwardStream};
 use crate::router::RuntimeRouter;
 use crate::runtime::Runtime;
 use crate::runtime::api::{ErrorInfo, Limits, Metadata, Object, codes, metadata_bytes};
@@ -30,41 +31,55 @@ use crate::runtime::worker::{AttemptLink, AttemptOutcome, InputPlan, WorkerOpenE
 
 type ResponseStream<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send>>;
 
-fn has_forward_hop<T>(request: &Request<T>) -> bool {
-    request.metadata().get("x-anyserve-hop").is_some()
-}
-
-async fn peer_worker_client(runtime: &Runtime) -> Result<WorkerClient<Channel>, Status> {
-    let endpoint = runtime
-        .leader_endpoint()
-        .await
-        .ok_or_else(|| Status::unavailable("shard leader endpoint is unavailable"))?;
-    let channel = Endpoint::from_shared(endpoint)
-        .map_err(|error| Status::unavailable(format!("invalid shard leader endpoint: {error}")))?
-        .connect()
-        .await
-        .map_err(|error| Status::unavailable(format!("connect shard leader: {error}")))?;
-    Ok(WorkerClient::new(channel))
-}
-
 pub struct WorkerGrpcService {
     router: RuntimeRouter,
     default_auth: AuthPolicy,
+    channels: ChannelPool,
 }
 
 impl WorkerGrpcService {
     pub fn new(runtime: Runtime) -> Self {
-        Self {
-            router: RuntimeRouter::single(runtime),
-            default_auth: AuthPolicy::default(),
-        }
+        Self::from_router(RuntimeRouter::single(runtime))
     }
 
     pub fn from_router(router: RuntimeRouter) -> Self {
         Self {
             router,
             default_auth: AuthPolicy::default(),
+            channels: ChannelPool::default(),
         }
+    }
+
+    async fn forward_if_standby<Req, Resp, F, Fut>(
+        &self,
+        runtime: &Runtime,
+        request: Request<Streaming<Req>>,
+        missing_msg: &'static str,
+        rpc: F,
+    ) -> Result<Result<Response<ResponseStream<Resp>>, Request<Streaming<Req>>>, Status>
+    where
+        Req: Send + 'static,
+        Resp: Send + 'static,
+        F: FnOnce(WorkerClient<Channel>, Request<InboundForwardStream<Req>>) -> Fut,
+        Fut: std::future::Future<Output = Result<Response<Streaming<Resp>>, Status>>,
+    {
+        let has_hop = grpc_forward::has_forward_hop(request.metadata());
+        let Some((endpoint, channel)) =
+            grpc_forward::standby_leader_channel(&self.channels, runtime, has_hop).await?
+        else {
+            return Ok(Err(request));
+        };
+        let forwarded = grpc_forward::forward_stream_with_first(
+            request,
+            runtime.config().heartbeat_timeout,
+            missing_msg,
+        )
+        .await?;
+        let response = self.channels.finish(
+            &endpoint,
+            rpc(grpc_forward::worker_client(channel), forwarded).await,
+        )?;
+        Ok(Ok(Response::new(Box::pin(response.into_inner()))))
     }
 
     /// The tonic server with message limits matching the runtime's budgets.
@@ -144,40 +159,18 @@ impl Worker for WorkerGrpcService {
     ) -> Result<Response<Self::SessionStream>, Status> {
         let principal = worker_principal(&request)?;
         let runtime = self.router.runtime_for_namespace(&principal.namespace);
-        if runtime.ensure_active_leader().is_err() {
-            if has_forward_hop(&request) {
-                return Err(Status::unavailable("shard peer is not the active leader"));
-            }
-            let timeout = runtime.config().heartbeat_timeout;
-            let (metadata, extensions, mut inbound) = request.into_parts();
-            let hello = match tokio::time::timeout(timeout, inbound.message()).await {
-                Ok(Ok(Some(message))) => message,
-                Ok(Ok(None)) => return Err(Status::invalid_argument("no Hello received")),
-                Ok(Err(status)) => return Err(status),
-                Err(_) => return Err(Status::deadline_exceeded("no Hello received")),
-            };
-            let (tx, rx) = mpsc::channel(64);
-            tx.send(hello)
-                .await
-                .map_err(|_| Status::unavailable("peer worker stream closed"))?;
-            tokio::spawn(async move {
-                while let Ok(Some(message)) = inbound.message().await {
-                    if tx.send(message).await.is_err() {
-                        break;
-                    }
-                }
-            });
-            let mut forwarded = Request::from_parts(metadata, extensions, ReceiverStream::new(rx));
-            forwarded.metadata_mut().insert(
-                "x-anyserve-hop",
-                tonic::metadata::MetadataValue::from_static("1"),
-            );
-            let mut client = peer_worker_client(&runtime).await?;
-            let response = client.session(forwarded).await?;
-            return Ok(Response::new(Box::pin(
-                response.into_inner().map(|item| item),
-            )));
-        }
+        let request = match self
+            .forward_if_standby(
+                &runtime,
+                request,
+                "no Hello received",
+                |mut client, req| async move { client.session(req).await },
+            )
+            .await?
+        {
+            Ok(response) => return Ok(response),
+            Err(request) => request,
+        };
         let auth = request.extensions().get::<Arc<AuthPolicy>>().cloned();
         let mut inbound = request.into_inner();
         let timeout = runtime.config().heartbeat_timeout;
@@ -260,40 +253,18 @@ impl Worker for WorkerGrpcService {
     ) -> Result<Response<Self::AttemptStream>, Status> {
         let principal = worker_principal(&request)?;
         let runtime = self.router.runtime_for_namespace(&principal.namespace);
-        if runtime.ensure_active_leader().is_err() {
-            if has_forward_hop(&request) {
-                return Err(Status::unavailable("shard peer is not the active leader"));
-            }
-            let timeout = runtime.config().heartbeat_timeout;
-            let (metadata, extensions, mut inbound) = request.into_parts();
-            let open = match tokio::time::timeout(timeout, inbound.message()).await {
-                Ok(Ok(Some(message))) => message,
-                Ok(Ok(None)) => return Err(Status::invalid_argument("no Open received")),
-                Ok(Err(status)) => return Err(status),
-                Err(_) => return Err(Status::deadline_exceeded("no Open received")),
-            };
-            let (tx, rx) = mpsc::channel(64);
-            tx.send(open)
-                .await
-                .map_err(|_| Status::unavailable("peer worker stream closed"))?;
-            tokio::spawn(async move {
-                while let Ok(Some(message)) = inbound.message().await {
-                    if tx.send(message).await.is_err() {
-                        break;
-                    }
-                }
-            });
-            let mut forwarded = Request::from_parts(metadata, extensions, ReceiverStream::new(rx));
-            forwarded.metadata_mut().insert(
-                "x-anyserve-hop",
-                tonic::metadata::MetadataValue::from_static("1"),
-            );
-            let mut client = peer_worker_client(&runtime).await?;
-            let response = client.attempt(forwarded).await?;
-            return Ok(Response::new(Box::pin(
-                response.into_inner().map(|item| item),
-            )));
-        }
+        let request = match self
+            .forward_if_standby(
+                &runtime,
+                request,
+                "no Open received",
+                |mut client, req| async move { client.attempt(req).await },
+            )
+            .await?
+        {
+            Ok(response) => return Ok(response),
+            Err(request) => request,
+        };
         let auth = request.extensions().get::<Arc<AuthPolicy>>().cloned();
         let mut inbound = request.into_inner();
         let timeout = runtime.config().heartbeat_timeout;

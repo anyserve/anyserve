@@ -9,7 +9,7 @@ use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::fmt;
 
-use xxhash_rust::xxh3::xxh3_64;
+use xxhash_rust::xxh3::{Xxh3, xxh3_64};
 
 pub const MAX_SHARD_COUNT: u32 = 1024;
 const LEASE_PREFIX_LEN: usize = 5;
@@ -102,14 +102,14 @@ impl fmt::Display for RebalanceError {
 impl std::error::Error for RebalanceError {}
 
 fn hash_parts(parts: &[&[u8]]) -> u64 {
-    let mut bytes = Vec::new();
+    let mut hasher = Xxh3::new();
     for (index, part) in parts.iter().enumerate() {
         if index > 0 {
-            bytes.push(0);
+            hasher.update(&[0]);
         }
-        bytes.extend_from_slice(part);
+        hasher.update(part);
     }
-    xxh3_64(&bytes)
+    hasher.digest()
 }
 
 fn node_capacities(
@@ -314,6 +314,28 @@ mod tests {
             .expect("an overfull node must move a shard");
         assert_eq!(move_.source, "a");
         assert!(matches!(move_.destination.as_str(), "b" | "c"));
+    }
+
+    #[test]
+    fn streaming_hash_parts_matches_oneshot_xxh3_64() {
+        let large = vec![b'x'; 2048];
+        let cases: &[&[&[u8]]] = &[
+            &[],
+            &[b""],
+            &[b"cap_tiebreak", b"node-a"],
+            &[b"shard", &7u32.to_le_bytes(), b"node-west-1"],
+            &[b"a", b"", b"b", &large],
+        ];
+        for parts in cases {
+            let mut expected = Vec::new();
+            for (index, part) in parts.iter().enumerate() {
+                if index > 0 {
+                    expected.push(0);
+                }
+                expected.extend_from_slice(part);
+            }
+            assert_eq!(hash_parts(parts), xxh3_64(&expected));
+        }
     }
 
     #[test]

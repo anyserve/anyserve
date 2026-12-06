@@ -3,6 +3,7 @@ pub mod client_service;
 pub mod cloudflare_journal;
 pub mod error;
 pub mod gateway_service;
+pub(crate) mod grpc_forward;
 pub mod http_ws_service;
 pub mod journal;
 mod postgres;

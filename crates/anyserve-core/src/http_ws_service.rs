@@ -14,6 +14,14 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use anyserve_proto::v2 as pb;
+pub use anyserve_proto::wire::GRPC_CODE_HEADER;
+use anyserve_proto::wire::{
+    ERROR_HEADER, LEADER_HEADER, PROTOBUF_CONTENT_TYPE, RPC_CLIENT_CANCEL_PATH,
+    RPC_CLIENT_EXECUTE_PATH, RPC_CLIENT_GET_JOB_PATH, RPC_CLIENT_LIST_JOBS_PATH,
+    RPC_CLIENT_SUBMIT_PATH, WS_CLIENT_INVOKE_PATH, WS_CLIENT_WATCH_PATH, WS_ERR_TAG,
+    WS_MAX_FRAME_SIZE, WS_MSG_TAG, WS_WORKER_ATTEMPT_PATH, WS_WORKER_SESSION_PATH,
+    grpc_code_to_http_status,
+};
 use axum::Router;
 use axum::body::Bytes;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
@@ -42,9 +50,6 @@ use crate::runtime::worker::WorkerOpenError;
 use crate::runtime::{Runtime, api};
 use crate::worker_service::{down, finished, receive_uploads, send_inputs};
 
-pub const GRPC_CODE_HEADER: &str = "x-anyserve-grpc-code";
-const PROTOBUF_CONTENT_TYPE: &str = "application/x-protobuf";
-const WS_MAX_FRAME_SIZE: usize = 32 * 1024 * 1024;
 const WS_WATCH_MAX_BYTES: usize = 16 * 1024;
 const WS_ATTEMPT_INBOUND_SLOTS: usize = 16;
 const WS_PING_INTERVAL: Duration = Duration::from_secs(30);
@@ -80,40 +85,25 @@ fn router_with_ping_interval(
         ping_interval,
     };
     let unary = Router::new()
-        .route("/rpc/v2/client/submit", post(rpc_submit))
-        .route("/rpc/v2/client/execute", post(rpc_execute))
-        .route("/rpc/v2/client/get_job", post(rpc_get_job))
-        .route("/rpc/v2/client/cancel", post(rpc_cancel))
-        .route("/rpc/v2/client/list_jobs", post(rpc_list_jobs))
+        .route(RPC_CLIENT_SUBMIT_PATH, post(rpc_submit))
+        .route(RPC_CLIENT_EXECUTE_PATH, post(rpc_execute))
+        .route(RPC_CLIENT_GET_JOB_PATH, post(rpc_get_job))
+        .route(RPC_CLIENT_CANCEL_PATH, post(rpc_cancel))
+        .route(RPC_CLIENT_LIST_JOBS_PATH, post(rpc_list_jobs))
         .layer(DefaultBodyLimit::max(anyserve_proto::MAX_MESSAGE_SIZE));
 
     let ws = Router::new()
-        .route("/ws/v2/worker/session", get(ws_worker_session))
-        .route("/ws/v2/worker/attempt", get(ws_worker_attempt))
-        .route("/ws/v2/client/invoke", get(ws_client_invoke))
-        .route("/ws/v2/client/watch", get(ws_client_watch));
+        .route(WS_WORKER_SESSION_PATH, get(ws_worker_session))
+        .route(WS_WORKER_ATTEMPT_PATH, get(ws_worker_attempt))
+        .route(WS_CLIENT_INVOKE_PATH, get(ws_client_invoke))
+        .route(WS_CLIENT_WATCH_PATH, get(ws_client_watch));
 
     unary.merge(ws).with_state(state)
 }
 
-fn http_status_for_grpc_code(code: tonic::Code) -> StatusCode {
-    match code {
-        tonic::Code::InvalidArgument | tonic::Code::OutOfRange => StatusCode::BAD_REQUEST,
-        tonic::Code::Unauthenticated => StatusCode::UNAUTHORIZED,
-        tonic::Code::PermissionDenied => StatusCode::FORBIDDEN,
-        tonic::Code::NotFound => StatusCode::NOT_FOUND,
-        tonic::Code::AlreadyExists | tonic::Code::Aborted => StatusCode::CONFLICT,
-        tonic::Code::FailedPrecondition => StatusCode::PRECONDITION_FAILED,
-        tonic::Code::ResourceExhausted => StatusCode::TOO_MANY_REQUESTS,
-        tonic::Code::Unimplemented => StatusCode::NOT_IMPLEMENTED,
-        tonic::Code::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
-        tonic::Code::DeadlineExceeded => StatusCode::GATEWAY_TIMEOUT,
-        _ => StatusCode::INTERNAL_SERVER_ERROR,
-    }
-}
-
 fn status_response(status: Status) -> Response {
-    let http_status = http_status_for_grpc_code(status.code());
+    let http_status = StatusCode::from_u16(grpc_code_to_http_status(status.code() as i32))
+        .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     let grpc_code = (status.code() as i32).to_string();
     let mut response = (http_status, status.message().to_owned()).into_response();
     let headers = response.headers_mut();
@@ -124,7 +114,7 @@ fn status_response(status: Status) -> Response {
     if let Ok(value) = HeaderValue::from_str(&grpc_code) {
         headers.insert(HeaderName::from_static(GRPC_CODE_HEADER), value);
     }
-    for name in ["x-anyserve-error", "x-anyserve-leader"] {
+    for name in [ERROR_HEADER, LEADER_HEADER] {
         if let Some(value) = status.metadata().get(name)
             && let Ok(value) = HeaderValue::from_bytes(value.as_bytes())
             && let Ok(header_name) = HeaderName::try_from(name)
@@ -159,16 +149,6 @@ fn authorize_ws(
     }
     .map_err(status_response)?;
     Ok(result)
-}
-
-fn apply_ws_subprotocol(
-    ws: WebSocketUpgrade,
-    selected_protocol: Option<&'static str>,
-) -> WebSocketUpgrade {
-    match selected_protocol {
-        Some(proto) => ws.protocols([proto]),
-        None => ws,
-    }
 }
 
 async fn handle_unary_client<Req, Resp, F, Fut>(
@@ -280,9 +260,7 @@ async fn rpc_execute(
                     biased;
                     _ = &mut invalidated => {
                         auth.record_rejection();
-                        return Err(Status::unauthenticated(
-                            "bearer token has been revoked or expired",
-                        ));
+                        return Err(Status::unauthenticated(INVALIDATED_TOKEN_MESSAGE));
                     }
                     next = execution.next() => {
                         let Some(event) = next else {
@@ -346,12 +324,19 @@ async fn rpc_list_jobs(
     .await
 }
 
-async fn ws_worker_session(
-    State(state): State<HttpWsState>,
-    headers: HeaderMap,
+fn upgrade_ws<F, Fut>(
+    state: HttpWsState,
+    headers: &HeaderMap,
     ws: WebSocketUpgrade,
-) -> Response {
-    let auth_res = match authorize_ws(&state, &headers, Role::Worker) {
+    role: Role,
+    limits: impl FnOnce(&Runtime) -> (usize, usize),
+    handler: F,
+) -> Response
+where
+    F: FnOnce(Runtime, Arc<AuthPolicy>, Principal, WebSocket, Duration) -> Fut + Send + 'static,
+    Fut: Future<Output = ()> + Send + 'static,
+{
+    let auth_res = match authorize_ws(&state, headers, role) {
         Ok(res) => res,
         Err(response) => return response,
     };
@@ -361,12 +346,15 @@ async fn ws_worker_session(
     if let Err(error) = runtime.ensure_active_leader() {
         return status_response(Status::from(error));
     }
-    let max_ctrl = runtime.config().limits.max_control_message_bytes as usize;
-    apply_ws_subprotocol(ws, auth_res.selected_protocol)
-        .max_frame_size(max_ctrl)
-        .max_message_size(max_ctrl)
+    let (max_frame, max_message) = limits(&runtime);
+    let ws = match auth_res.selected_protocol {
+        Some(proto) => ws.protocols([proto]),
+        None => ws,
+    };
+    ws.max_frame_size(max_frame)
+        .max_message_size(max_message)
         .on_upgrade(move |socket| {
-            handle_worker_session(
+            handler(
                 runtime,
                 state.auth,
                 auth_res.principal,
@@ -374,6 +362,24 @@ async fn ws_worker_session(
                 state.ping_interval,
             )
         })
+}
+
+async fn ws_worker_session(
+    State(state): State<HttpWsState>,
+    headers: HeaderMap,
+    ws: WebSocketUpgrade,
+) -> Response {
+    upgrade_ws(
+        state,
+        &headers,
+        ws,
+        Role::Worker,
+        |rt| {
+            let max_ctrl = rt.config().limits.max_control_message_bytes as usize;
+            (max_ctrl, max_ctrl)
+        },
+        handle_worker_session,
+    )
 }
 
 async fn ws_worker_attempt(
@@ -381,28 +387,14 @@ async fn ws_worker_attempt(
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Response {
-    let auth_res = match authorize_ws(&state, &headers, Role::Worker) {
-        Ok(res) => res,
-        Err(response) => return response,
-    };
-    let runtime = state
-        .router
-        .runtime_for_namespace(&auth_res.principal.namespace);
-    if let Err(error) = runtime.ensure_active_leader() {
-        return status_response(Status::from(error));
-    }
-    apply_ws_subprotocol(ws, auth_res.selected_protocol)
-        .max_frame_size(WS_MAX_FRAME_SIZE)
-        .max_message_size(anyserve_proto::MAX_MESSAGE_SIZE)
-        .on_upgrade(move |socket| {
-            handle_worker_attempt(
-                runtime,
-                state.auth,
-                auth_res.principal,
-                socket,
-                state.ping_interval,
-            )
-        })
+    upgrade_ws(
+        state,
+        &headers,
+        ws,
+        Role::Worker,
+        |_| (WS_MAX_FRAME_SIZE, anyserve_proto::MAX_MESSAGE_SIZE),
+        handle_worker_attempt,
+    )
 }
 
 async fn ws_client_invoke(
@@ -410,30 +402,24 @@ async fn ws_client_invoke(
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Response {
-    let auth_res = match authorize_ws(&state, &headers, Role::Client) {
-        Ok(res) => res,
-        Err(response) => return response,
-    };
-    let runtime = state
-        .router
-        .runtime_for_namespace(&auth_res.principal.namespace);
-    if let Err(error) = runtime.ensure_active_leader() {
-        return status_response(Status::from(error));
-    }
     let trace_headers = extract_http_trace_headers(&headers);
-    apply_ws_subprotocol(ws, auth_res.selected_protocol)
-        .max_frame_size(WS_MAX_FRAME_SIZE)
-        .max_message_size(anyserve_proto::MAX_MESSAGE_SIZE)
-        .on_upgrade(move |socket| {
+    upgrade_ws(
+        state,
+        &headers,
+        ws,
+        Role::Client,
+        |_| (WS_MAX_FRAME_SIZE, anyserve_proto::MAX_MESSAGE_SIZE),
+        move |runtime, auth, principal, socket, ping_interval| {
             handle_client_invoke(
                 runtime,
-                state.auth,
-                auth_res.principal,
+                auth,
+                principal,
                 socket,
-                state.ping_interval,
+                ping_interval,
                 trace_headers,
             )
-        })
+        },
+    )
 }
 
 async fn ws_client_watch(
@@ -441,28 +427,14 @@ async fn ws_client_watch(
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Response {
-    let auth_res = match authorize_ws(&state, &headers, Role::Client) {
-        Ok(res) => res,
-        Err(response) => return response,
-    };
-    let runtime = state
-        .router
-        .runtime_for_namespace(&auth_res.principal.namespace);
-    if let Err(error) = runtime.ensure_active_leader() {
-        return status_response(Status::from(error));
-    }
-    apply_ws_subprotocol(ws, auth_res.selected_protocol)
-        .max_frame_size(WS_WATCH_MAX_BYTES)
-        .max_message_size(WS_WATCH_MAX_BYTES)
-        .on_upgrade(move |socket| {
-            handle_client_watch(
-                runtime,
-                state.auth,
-                auth_res.principal,
-                socket,
-                state.ping_interval,
-            )
-        })
+    upgrade_ws(
+        state,
+        &headers,
+        ws,
+        Role::Client,
+        |_| (WS_WATCH_MAX_BYTES, WS_WATCH_MAX_BYTES),
+        handle_client_watch,
+    )
 }
 
 fn new_ping_interval(period: Duration) -> tokio::time::Interval {
@@ -472,9 +444,15 @@ fn new_ping_interval(period: Duration) -> tokio::time::Interval {
     interval
 }
 
+async fn send_ping(ws_tx: &mut WsTx) -> bool {
+    ws_tx.send(Message::Ping(Vec::new())).await.is_ok()
+}
+
 async fn send_ok<M: ProstMessage>(ws_tx: &mut WsTx, msg: &M) -> bool {
+    // Axum 0.7's `Message::Binary(Vec<u8>)` takes an owned buffer by value, so an
+    // exact-capacity allocation avoids both reallocations and an extra copy.
     let mut buf = Vec::with_capacity(1 + msg.encoded_len());
-    buf.push(0x00);
+    buf.push(WS_MSG_TAG);
     if msg.encode(&mut buf).is_err() {
         return false;
     }
@@ -484,7 +462,7 @@ async fn send_ok<M: ProstMessage>(ws_tx: &mut WsTx, msg: &M) -> bool {
 async fn send_error_and_close(ws_tx: &mut WsTx, status: &Status) {
     let message = status.message().as_bytes();
     let mut buf = Vec::with_capacity(2 + message.len());
-    buf.push(0x01);
+    buf.push(WS_ERR_TAG);
     buf.push((status.code() as i32) as u8);
     buf.extend_from_slice(message);
     let _ = ws_tx.send(Message::Binary(buf)).await;
@@ -496,55 +474,60 @@ async fn send_close(ws_tx: &mut WsTx) {
     let _ = ws_tx.close().await;
 }
 
+enum DecodedFrame<M> {
+    Message(M, usize),
+    Ignore,
+    Closed,
+    Error(Status),
+}
+
+fn decode_ws_frame<M: ProstMessage + Default>(
+    frame: Option<Result<Message, axum::Error>>,
+    label: &str,
+) -> DecodedFrame<M> {
+    match frame {
+        Some(Ok(Message::Binary(bytes))) => match M::decode(bytes.as_slice()) {
+            Ok(msg) => DecodedFrame::Message(msg, bytes.len()),
+            Err(err) => DecodedFrame::Error(Status::invalid_argument(format!(
+                "invalid protobuf {label}: {err}"
+            ))),
+        },
+        Some(Ok(Message::Ping(_) | Message::Pong(_))) => DecodedFrame::Ignore,
+        Some(Ok(Message::Text(_))) => {
+            DecodedFrame::Error(Status::invalid_argument("expected binary protobuf frame"))
+        }
+        Some(Ok(Message::Close(_))) | Some(Err(_)) | None => DecodedFrame::Closed,
+    }
+}
+
 async fn recv_initial_proto<M: ProstMessage + Default>(
     ws_rx: &mut WsRx,
     ws_tx: &mut WsTx,
     ping_interval: &mut tokio::time::Interval,
-    timeout: Option<(Duration, &'static str)>,
-) -> Result<M, Option<Status>> {
-    let deadline = timeout.map(|(dur, msg)| (tokio::time::Instant::now() + dur, msg));
+    timeout: Duration,
+    timeout_msg: &'static str,
+) -> Option<M> {
+    let deadline = tokio::time::Instant::now() + timeout;
     loop {
-        enum Next {
-            Frame(Option<Result<Message, axum::Error>>),
-            Ping,
-            TimedOut(&'static str),
-        }
-        let next = match deadline {
-            Some((at, msg)) => {
-                tokio::select! {
-                    frame = ws_rx.next() => Next::Frame(frame),
-                    _ = ping_interval.tick() => Next::Ping,
-                    _ = tokio::time::sleep_until(at) => Next::TimedOut(msg),
+        tokio::select! {
+            frame = ws_rx.next() => match decode_ws_frame::<M>(frame, "frame") {
+                DecodedFrame::Message(msg, _) => return Some(msg),
+                DecodedFrame::Ignore => {}
+                DecodedFrame::Closed => return None,
+                DecodedFrame::Error(status) => {
+                    send_error_and_close(ws_tx, &status).await;
+                    return None;
+                }
+            },
+            _ = ping_interval.tick() => {
+                if !send_ping(ws_tx).await {
+                    return None;
                 }
             }
-            None => {
-                tokio::select! {
-                    frame = ws_rx.next() => Next::Frame(frame),
-                    _ = ping_interval.tick() => Next::Ping,
-                }
+            _ = tokio::time::sleep_until(deadline) => {
+                send_error_and_close(ws_tx, &Status::deadline_exceeded(timeout_msg)).await;
+                return None;
             }
-        };
-        match next {
-            Next::Ping => {
-                if ws_tx.send(Message::Ping(Vec::new())).await.is_err() {
-                    return Err(None);
-                }
-            }
-            Next::TimedOut(msg) => return Err(Some(Status::deadline_exceeded(msg))),
-            Next::Frame(Some(Ok(Message::Ping(_) | Message::Pong(_)))) => {}
-            Next::Frame(Some(Ok(Message::Binary(bytes)))) => {
-                return M::decode(bytes.as_slice()).map_err(|err| {
-                    Some(Status::invalid_argument(format!(
-                        "invalid protobuf frame: {err}"
-                    )))
-                });
-            }
-            Next::Frame(Some(Ok(Message::Text(_)))) => {
-                return Err(Some(Status::invalid_argument(
-                    "expected binary protobuf frame",
-                )));
-            }
-            Next::Frame(Some(Ok(Message::Close(_))) | Some(Err(_)) | None) => return Err(None),
         }
     }
 }
@@ -595,20 +578,16 @@ async fn handle_worker_session(
     let mut ping_interval = new_ping_interval(ping_period);
     let timeout = runtime.config().heartbeat_timeout;
 
-    let first = match recv_initial_proto::<pb::WorkerMessage>(
+    let Some(first) = recv_initial_proto::<pb::WorkerMessage>(
         &mut ws_rx,
         &mut ws_tx,
         &mut ping_interval,
-        Some((timeout, "no Hello received")),
+        timeout,
+        "no Hello received",
     )
     .await
-    {
-        Ok(msg) => msg,
-        Err(Some(status)) => {
-            send_error_and_close(&mut ws_tx, &status).await;
-            return;
-        }
-        Err(None) => return,
+    else {
+        return;
     };
     let hello = match first.msg {
         Some(pb::worker_message::Msg::Hello(hello)) => hello,
@@ -645,7 +624,7 @@ async fn handle_worker_session(
                 break;
             }
             _ = ping_interval.tick() => {
-                if ws_tx.send(Message::Ping(Vec::new())).await.is_err() {
+                if !send_ping(&mut ws_tx).await {
                     break;
                 }
             }
@@ -663,40 +642,23 @@ async fn handle_worker_session(
                 }
             }
             inbound = ws_rx.next() => {
-                match inbound {
-                    Some(Ok(Message::Binary(bytes))) => {
-                        match pb::WorkerMessage::decode(bytes.as_slice()) {
-                            Ok(pb::WorkerMessage { msg: Some(msg) }) => {
-                                hb_sleep.as_mut().reset(tokio::time::Instant::now() + timeout);
-                                if let Err(error) = runtime.session_message(&handle.session_id, handle.connection, msg) {
-                                    if error.kind == ErrorKind::StaleLease {
-                                        tracing::debug!(session_id = %handle.session_id, error = %error, "ignored worker message");
-                                    } else {
-                                        tracing::warn!(session_id = %handle.session_id, error = %error, "invalid worker message");
-                                    }
-                                }
-                            }
-                            Ok(pb::WorkerMessage { msg: None }) => {}
-                            Err(err) => {
-                                send_error_and_close(
-                                    &mut ws_tx,
-                                    &Status::invalid_argument(format!("invalid protobuf WorkerMessage: {err}")),
-                                )
-                                .await;
-                                break;
+                match decode_ws_frame::<pb::WorkerMessage>(inbound, "WorkerMessage") {
+                    DecodedFrame::Message(pb::WorkerMessage { msg: Some(msg) }, _) => {
+                        hb_sleep.as_mut().reset(tokio::time::Instant::now() + timeout);
+                        if let Err(error) = runtime.session_message(&handle.session_id, handle.connection, msg) {
+                            if error.kind == ErrorKind::StaleLease {
+                                tracing::debug!(session_id = %handle.session_id, error = %error, "ignored worker message");
+                            } else {
+                                tracing::warn!(session_id = %handle.session_id, error = %error, "invalid worker message");
                             }
                         }
                     }
-                    Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
-                    Some(Ok(Message::Text(_))) => {
-                        send_error_and_close(
-                            &mut ws_tx,
-                            &Status::invalid_argument("expected binary protobuf frame"),
-                        )
-                        .await;
+                    DecodedFrame::Message(pb::WorkerMessage { msg: None }, _) | DecodedFrame::Ignore => {}
+                    DecodedFrame::Error(status) => {
+                        send_error_and_close(&mut ws_tx, &status).await;
                         break;
                     }
-                    Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
+                    DecodedFrame::Closed => break,
                 }
             }
         }
@@ -714,20 +676,16 @@ async fn handle_worker_attempt(
     let mut ping_interval = new_ping_interval(ping_period);
     let timeout = runtime.config().heartbeat_timeout;
 
-    let first = match recv_initial_proto::<pb::AttemptUp>(
+    let Some(first) = recv_initial_proto::<pb::AttemptUp>(
         &mut ws_rx,
         &mut ws_tx,
         &mut ping_interval,
-        Some((timeout, "no Open received")),
+        timeout,
+        "no Open received",
     )
     .await
-    {
-        Ok(msg) => msg,
-        Err(Some(status)) => {
-            send_error_and_close(&mut ws_tx, &status).await;
-            return;
-        }
-        Err(None) => return,
+    else {
+        return;
     };
     let open = match first.msg {
         Some(pb::attempt_up::Msg::Open(open)) => open,
@@ -846,53 +804,37 @@ async fn handle_worker_attempt(
                 }
             }
             _ = ping_interval.tick() => {
-                ws_tx.send(Message::Ping(Vec::new())).await.is_err()
+                !send_ping(&mut ws_tx).await
             }
             _ = &mut window_wait, if pending_up.is_none() && !can_read && inbound_tx.is_some() => {
                 false
             }
             frame = ws_rx.next(), if can_read => {
-                match frame {
-                    Some(Ok(Message::Binary(bytes))) => {
-                        let frame_bytes = bytes.len().max(1);
-                        match pb::AttemptUp::decode(bytes.as_slice()) {
-                            Ok(up) => {
-                                if let Some(tx_in) = inbound_tx.as_ref() {
-                                    queued_bytes.fetch_add(frame_bytes, Ordering::AcqRel);
-                                    match tx_in.try_send((Ok(up), frame_bytes)) {
-                                        Ok(()) => {}
-                                        Err(mpsc::error::TrySendError::Full(item)) => {
-                                            queued_bytes.fetch_sub(frame_bytes, Ordering::AcqRel);
-                                            pending_up = Some(item);
-                                        }
-                                        Err(mpsc::error::TrySendError::Closed(_)) => {
-                                            queued_bytes.fetch_sub(frame_bytes, Ordering::AcqRel);
-                                            close_inbound = true;
-                                        }
-                                    }
+                match decode_ws_frame::<pb::AttemptUp>(frame, "AttemptUp") {
+                    DecodedFrame::Message(up, len) => {
+                        let frame_bytes = len.max(1);
+                        if let Some(tx_in) = inbound_tx.as_ref() {
+                            queued_bytes.fetch_add(frame_bytes, Ordering::AcqRel);
+                            match tx_in.try_send((Ok(up), frame_bytes)) {
+                                Ok(()) => {}
+                                Err(mpsc::error::TrySendError::Full(item)) => {
+                                    queued_bytes.fetch_sub(frame_bytes, Ordering::AcqRel);
+                                    pending_up = Some(item);
                                 }
-                                false
-                            }
-                            Err(err) => {
-                                send_error_and_close(
-                                    &mut ws_tx,
-                                    &Status::invalid_argument(format!("invalid protobuf AttemptUp: {err}")),
-                                )
-                                .await;
-                                true
+                                Err(mpsc::error::TrySendError::Closed(_)) => {
+                                    queued_bytes.fetch_sub(frame_bytes, Ordering::AcqRel);
+                                    close_inbound = true;
+                                }
                             }
                         }
+                        false
                     }
-                    Some(Ok(Message::Ping(_) | Message::Pong(_))) => false,
-                    Some(Ok(Message::Text(_))) => {
-                        send_error_and_close(
-                            &mut ws_tx,
-                            &Status::invalid_argument("expected binary protobuf frame"),
-                        )
-                        .await;
+                    DecodedFrame::Ignore => false,
+                    DecodedFrame::Error(status) => {
+                        send_error_and_close(&mut ws_tx, &status).await;
                         true
                     }
-                    Some(Ok(Message::Close(_))) | Some(Err(_)) | None => true,
+                    DecodedFrame::Closed => true,
                 }
             }
             permit = async {
@@ -934,6 +876,111 @@ async fn handle_worker_attempt(
     }
 }
 
+enum ClientInboundMode {
+    Invoke {
+        input: Option<api::InputSink>,
+        input_done: bool,
+    },
+    Watch,
+}
+
+async fn pump_client_events<S>(
+    mut events: S,
+    auth: &AuthPolicy,
+    principal: &Principal,
+    ws_tx: &mut WsTx,
+    ws_rx: &mut WsRx,
+    ping_interval: &mut tokio::time::Interval,
+    mut mode: ClientInboundMode,
+) where
+    S: Stream<Item = Result<api::ExecutionEvent, crate::error::RuntimeError>> + Unpin,
+{
+    let invalidated = wait_credential_invalidated(auth, principal);
+    tokio::pin!(invalidated);
+
+    loop {
+        tokio::select! {
+            biased;
+            _ = &mut invalidated => {
+                auth.record_rejection();
+                send_error_and_close(
+                    ws_tx,
+                    &Status::unauthenticated(INVALIDATED_TOKEN_MESSAGE),
+                )
+                .await;
+                break;
+            }
+            _ = ping_interval.tick() => {
+                if !send_ping(ws_tx).await {
+                    break;
+                }
+            }
+            next_event = events.next() => match next_event {
+                None => {
+                    match mode {
+                        ClientInboundMode::Invoke { .. } => {
+                            send_error_and_close(
+                                ws_tx,
+                                &Status::unavailable("execution ended without a terminal event"),
+                            )
+                            .await;
+                        }
+                        ClientInboundMode::Watch => send_close(ws_tx).await,
+                    }
+                    break;
+                }
+                Some(Err(err)) => {
+                    send_error_and_close(ws_tx, &Status::from(err)).await;
+                    break;
+                }
+                Some(Ok(event)) => {
+                    let terminal = matches!(event.kind, api::EventKind::Finished { .. });
+                    let proto = event_to_proto(event);
+                    if !send_ok(ws_tx, &proto).await {
+                        break;
+                    }
+                    if terminal {
+                        send_close(ws_tx).await;
+                        break;
+                    }
+                }
+            },
+            frame = ws_rx.next() => match &mut mode {
+                ClientInboundMode::Invoke { input, input_done } => {
+                    match decode_ws_frame::<pb::InvokeRequest>(frame, "InvokeRequest") {
+                        DecodedFrame::Message(msg, _) => {
+                            if let Err(status) =
+                                handle_invoke_message(msg, input, input_done).await
+                            {
+                                send_error_and_close(ws_tx, &status).await;
+                                break;
+                            }
+                        }
+                        DecodedFrame::Ignore => {}
+                        DecodedFrame::Error(status) => {
+                            send_error_and_close(ws_tx, &status).await;
+                            break;
+                        }
+                        DecodedFrame::Closed => break,
+                    }
+                }
+                ClientInboundMode::Watch => match frame {
+                    Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
+                    Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
+                    Some(Ok(_)) => {
+                        send_error_and_close(
+                            ws_tx,
+                            &Status::invalid_argument("unexpected watch message"),
+                        )
+                        .await;
+                        break;
+                    }
+                },
+            },
+        }
+    }
+}
+
 async fn handle_client_invoke(
     runtime: Runtime,
     auth: Arc<AuthPolicy>,
@@ -946,20 +993,16 @@ async fn handle_client_invoke(
     let mut ping_interval = new_ping_interval(ping_period);
     let initial_timeout = runtime.config().heartbeat_timeout;
 
-    let first = match recv_initial_proto::<pb::InvokeRequest>(
+    let Some(first) = recv_initial_proto::<pb::InvokeRequest>(
         &mut ws_rx,
         &mut ws_tx,
         &mut ping_interval,
-        Some((initial_timeout, "no Start received")),
+        initial_timeout,
+        "no Start received",
     )
     .await
-    {
-        Ok(msg) => msg,
-        Err(Some(status)) => {
-            send_error_and_close(&mut ws_tx, &status).await;
-            return;
-        }
-        Err(None) => return,
+    else {
+        return;
     };
     let mut start = match first.msg {
         Some(pb::invoke_request::Msg::Start(start)) => start,
@@ -985,87 +1028,17 @@ async fn handle_client_invoke(
         }
     };
     let input = execution.take_input();
-    let mut input_done = input.is_none();
-    let invalidated = wait_credential_invalidated(&auth, &principal);
-    tokio::pin!(invalidated);
-
-    loop {
-        tokio::select! {
-            biased;
-            _ = &mut invalidated => {
-                auth.record_rejection();
-                send_error_and_close(
-                    &mut ws_tx,
-                    &Status::unauthenticated(INVALIDATED_TOKEN_MESSAGE),
-                )
-                .await;
-                break;
-            }
-            _ = ping_interval.tick() => {
-                if ws_tx.send(Message::Ping(Vec::new())).await.is_err() {
-                    break;
-                }
-            }
-            next_event = execution.next() => {
-                match next_event {
-                    None => {
-                        send_error_and_close(
-                            &mut ws_tx,
-                            &Status::unavailable("execution ended without a terminal event"),
-                        )
-                        .await;
-                        break;
-                    }
-                    Some(Err(err)) => {
-                        send_error_and_close(&mut ws_tx, &Status::from(err)).await;
-                        break;
-                    }
-                    Some(Ok(event)) => {
-                        let terminal = matches!(event.kind, api::EventKind::Finished { .. });
-                        let proto = event_to_proto(event);
-                        if !send_ok(&mut ws_tx, &proto).await {
-                            break;
-                        }
-                        if terminal {
-                            send_close(&mut ws_tx).await;
-                            break;
-                        }
-                    }
-                }
-            }
-            frame = ws_rx.next() => {
-                match frame {
-                    Some(Ok(Message::Binary(bytes))) => {
-                        let msg = match pb::InvokeRequest::decode(bytes.as_slice()) {
-                            Ok(msg) => msg,
-                            Err(err) => {
-                                send_error_and_close(
-                                    &mut ws_tx,
-                                    &Status::invalid_argument(format!("invalid protobuf InvokeRequest: {err}")),
-                                )
-                                .await;
-                                break;
-                            }
-                        };
-                        if let Err(status) = handle_invoke_message(msg, &input, &mut input_done).await {
-                            send_error_and_close(&mut ws_tx, &status).await;
-                            break;
-                        }
-                    }
-                    Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
-                    Some(Ok(Message::Text(_))) => {
-                        send_error_and_close(
-                            &mut ws_tx,
-                            &Status::invalid_argument("expected binary protobuf frame"),
-                        )
-                        .await;
-                        break;
-                    }
-                    Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
-                }
-            }
-        }
-    }
+    let input_done = input.is_none();
+    pump_client_events(
+        execution,
+        &auth,
+        &principal,
+        &mut ws_tx,
+        &mut ws_rx,
+        &mut ping_interval,
+        ClientInboundMode::Invoke { input, input_done },
+    )
+    .await;
 }
 
 async fn handle_client_watch(
@@ -1079,91 +1052,38 @@ async fn handle_client_watch(
     let mut ping_interval = new_ping_interval(ping_period);
     let initial_timeout = runtime.config().heartbeat_timeout;
 
-    let req = match recv_initial_proto::<pb::WatchRequest>(
+    let Some(req) = recv_initial_proto::<pb::WatchRequest>(
         &mut ws_rx,
         &mut ws_tx,
         &mut ping_interval,
-        Some((initial_timeout, "no WatchRequest received")),
+        initial_timeout,
+        "no WatchRequest received",
     )
     .await
-    {
-        Ok(req) => req,
-        Err(Some(status)) => {
-            send_error_and_close(&mut ws_tx, &status).await;
-            return;
-        }
-        Err(None) => return,
+    else {
+        return;
     };
     if let Err(status) = auth.check_principal(&principal) {
         send_error_and_close(&mut ws_tx, &status).await;
         return;
     }
-    let mut events = match runtime.watch_in(&principal.namespace, &req.job_id, req.after_sequence) {
+    let events = match runtime.watch_in(&principal.namespace, &req.job_id, req.after_sequence) {
         Ok(events) => events,
         Err(err) => {
             send_error_and_close(&mut ws_tx, &Status::from(err)).await;
             return;
         }
     };
-    let invalidated = wait_credential_invalidated(&auth, &principal);
-    tokio::pin!(invalidated);
-
-    loop {
-        tokio::select! {
-            biased;
-            _ = &mut invalidated => {
-                auth.record_rejection();
-                send_error_and_close(
-                    &mut ws_tx,
-                    &Status::unauthenticated(INVALIDATED_TOKEN_MESSAGE),
-                )
-                .await;
-                break;
-            }
-            _ = ping_interval.tick() => {
-                if ws_tx.send(Message::Ping(Vec::new())).await.is_err() {
-                    break;
-                }
-            }
-            next_event = events.next() => {
-                match next_event {
-                    None => {
-                        send_close(&mut ws_tx).await;
-                        break;
-                    }
-                    Some(Err(err)) => {
-                        send_error_and_close(&mut ws_tx, &Status::from(err)).await;
-                        break;
-                    }
-                    Some(Ok(event)) => {
-                        let terminal = matches!(event.kind, api::EventKind::Finished { .. });
-                        let proto = event_to_proto(event);
-                        if !send_ok(&mut ws_tx, &proto).await {
-                            break;
-                        }
-                        if terminal {
-                            send_close(&mut ws_tx).await;
-                            break;
-                        }
-                    }
-                }
-            }
-            frame = ws_rx.next() => {
-                match frame {
-                    Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
-                    Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
-                    Some(Ok(_)) => {
-                        send_error_and_close(
-                            &mut ws_tx,
-                            &Status::invalid_argument("unexpected watch message"),
-                        )
-                        .await;
-                        break;
-                    }
-                }
-            }
-        }
-    }
+    pump_client_events(
+        events,
+        &auth,
+        &principal,
+        &mut ws_tx,
+        &mut ws_rx,
+        &mut ping_interval,
+        ClientInboundMode::Watch,
+    )
+    .await;
 }
 
 #[cfg(test)]
