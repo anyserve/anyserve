@@ -5,18 +5,18 @@ Call the GPU under your desk from anywhere. AnyServe is a self-hosted outbound e
 **[Documentation](https://anyserve.github.io/anyserve/)** | **[Live Demo](https://anyserve.arcosx.org)** | **[Architecture](https://anyserve.github.io/anyserve/guides/architecture/)** | **[Benchmarks](BENCHMARKS.md)** | **[Changelog](CHANGELOG.md)** | **[Releases](https://github.com/anyserve/anyserve/releases)**
 
 <p align="center">
-  <img src="docs/assets/demo-live.gif" alt="Live AnyServe v0.8.0 Web Console showing 5 outbound GPU and edge workers across 4 pools, live worker disconnect failover, W3C trace waterfall inspection, and in-browser DuckDB-WASM SQL analytics" width="100%" />
+  <img src="https://github.com/anyserve/anyserve/releases/download/media-v0.8/demo-live.webp" alt="AnyServe v0.8.0 3D topology and live Web Console walkthrough showing outbound NAT traversal, live RTX 4090 disconnect spillover, W3C trace waterfall, DuckDB-WASM SQL, and PostgreSQL v6 sharded HA" width="100%" />
 </p>
 
-*Recorded from a live `v0.8.0` binary (`--features embed-console`) running five outbound Python SDK workers (`home-rtx4090-01`, `mac-studio-m4`, `jetson-orin-arm-02`, `cloud-a100-spot-01`, `factory-edge-cam-07`) across four pools: live queue and lease telemetry, live worker disconnect failover with zero errors, durable trace waterfall inspection, and DuckDB-WASM SQL queries in the browser.*
+*18fps 24-bit animated highlight of AnyServe `v0.8.0`: outbound-only NAT traversal, live RTX 4090 disconnect failover to Cloud Spot A100, real 2x Retina Web Console (`--features embed-console`) with W3C Trace Waterfall and DuckDB-WASM SQL, and PostgreSQL v6 multi-shard HA. Explore the **interactive 3D topology** and watch the **1080p 60fps video** on the [documentation site](https://anyserve.github.io/anyserve/).*
 
 ## Architecture
 
 <p align="center">
-  <img src="docs/assets/architecture-overview.svg" alt="AnyServe outbound-only architecture diagram connecting clients and NAT-behind workers to a single Rust control plane and pluggable durable journal" width="100%" />
+  <img src="https://github.com/anyserve/anyserve/releases/download/media-v0.8/architecture-3d.webp" alt="AnyServe 3D outbound-only architecture connecting clients and NAT-behind GPU, Mac, and robot workers to a single Rust control plane and pluggable durable journal" width="100%" />
 </p>
 
-Workers dial out only, so home GPUs, office Macs, edge robots, and cloud spot instances share one control plane without port forwarding or VPN meshes. Read the [Architecture guide](https://anyserve.github.io/anyserve/guides/architecture/) for ephemeral `Invoke` vs durable `Submit` execution flows and PostgreSQL v6 multi-shard HA diagrams.
+Workers dial out only, so home GPUs, office Macs, edge robots, and cloud spot instances share one control plane without port forwarding or VPN meshes. Try the interactive 3D architecture scenes (live worker disconnect failover, `Invoke` vs `Submit`, and PostgreSQL v6 sharded HA) in the [Architecture guide](https://anyserve.github.io/anyserve/guides/architecture/).
 
 ## How AnyServe compares
 
@@ -85,7 +85,7 @@ Release binaries and the official container image embed the React Console with z
 
 | Live Fleet & Journal Overview | Durable Trace Waterfall & Payloads | In-Browser DuckDB-WASM SQL Explore |
 |---|---|---|
-| ![Console Overview](docs/assets/console-overview.png) | ![Console Trace Waterfall](docs/assets/console-waterfall.png) | ![Console DuckDB-WASM Explore](docs/assets/console-explore.png) |
+| ![Console Overview](https://github.com/anyserve/anyserve/releases/download/media-v0.8/console-overview.png) | ![Console Trace Waterfall](https://github.com/anyserve/anyserve/releases/download/media-v0.8/console-waterfall.png) | ![Console DuckDB-WASM Explore](https://github.com/anyserve/anyserve/releases/download/media-v0.8/console-explore.png) |
 
 ## Wrap any local HTTP model in 9 lines
 

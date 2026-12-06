@@ -3,6 +3,8 @@ title: Deployment
 description: Run AnyServe via Quick Tunnel, VPS Compose and Caddy, Fly.io, Cloudflare, Docker, or Kubernetes with PostgreSQL v6 sharded HA.
 ---
 
+import ShardedHA3D from '../../../components/three/ShardedHA3D.astro';
+
 AnyServe runs an in-memory scheduler backed by SQLite (single node), PostgreSQL v6 (single-leader or multi-shard HA), or Cloudflare Durable Object SQLite plus R2. No external message broker is required.
 
 | Mode | Best for | Transport | Journal |
@@ -82,10 +84,7 @@ helm install anyserve-pg deploy/helm/anyserve \
   --set auth.existingSecret=anyserve-tokens
 ```
 
-<figure class="media-frame">
-  <img src="/anyserve/assets/ha-sharding-architecture.svg" alt="AnyServe multi-shard HA topology with stateless gateway, shard leaders, optional watch relay, and PostgreSQL v6 lease fencing" />
-  <figcaption class="media-caption">Scale horizontally by partitioning namespaces across virtual shards behind stateless anyserve gateway nodes, while PostgreSQL v6 enforces single-writer lease fencing per shard.</figcaption>
-</figure>
+<ShardedHA3D height={480} initialMode="steady" />
 
 With PostgreSQL (schema v6), each virtual shard (`shard_id = xxhash3_64(namespace) % S`) has at most one active leader holding `scheduler_lease(shard_id)`. Writes lock the lease row with `FOR KEY SHARE` (never starving the leader's `FOR NO KEY UPDATE` heartbeat renewal) while standby promotion locks with `FOR UPDATE`. Standbys return `503` on `/readyz` and `/leaderz` (with `X-Anyserve-Role: standby` and `X-Anyserve-Leader`) and promote automatically on graceful shutdown (100 to 300 ms) or lease expiry (~5 s).
 

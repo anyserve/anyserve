@@ -27,6 +27,8 @@ function parseDoc(filePath) {
   const frontmatter = match ? match[1] : '';
   const body = (match ? match[2] : raw)
     .replace(/^import\s+.*$/gm, '')
+    .replace(/<OutboundTopology3D[^>]*\/>/g, '_Interactive 3D topology: Outbound-only NAT traversal, live worker disconnect spillover, and Invoke vs Submit execution._\n')
+    .replace(/<ShardedHA3D[^>]*\/>/g, '_Interactive 3D topology: Stateless anyserve gateway, virtual-shard multi-leader routing, and PostgreSQL v6 lease fencing._\n')
     .replace(/<figure[^>]*>[\s\S]*?<figcaption[^>]*>([\s\S]*?)<\/figcaption>[\s\S]*?<\/figure>/g, (_, cap) => `_${cap.replace(/<[^>]+>/g, '').trim()}_\n`)
     .replace(/<div[^>]*>|<\/div>/g, '')
     .replace(/<CardGrid[^>]*>|<\/CardGrid>/g, '')

@@ -3,14 +3,16 @@ title: Architecture
 description: Understand outbound-only NAT traversal, ephemeral Invoke vs durable Submit, and PostgreSQL v6 sharded HA.
 ---
 
+import OutboundTopology3D from '../../../components/three/OutboundTopology3D.astro';
+import ShardedHA3D from '../../../components/three/ShardedHA3D.astro';
+
 AnyServe separates control-plane routing from worker compute. Clients and workers both open outbound connections to the control plane over HTTP/2 gRPC or WebSocket (`wss://`), so GPUs, workstations, and robots behind home or corporate NAT never expose an inbound port.
 
 ## Outbound-only control plane
 
-<figure class="media-frame">
-  <img src="/anyserve/assets/architecture-overview.svg" alt="AnyServe outbound-only architecture connecting clients and NAT-behind workers through a single Rust control plane and pluggable journal" />
-  <figcaption class="media-caption">Clients and outbound workers both dial into a single Rust binary. Model weights and inference engines stay on worker machines.</figcaption>
-</figure>
+Use the interactive 3D topology below to inspect outbound NAT traversal, simulate a local RTX 4090 disconnecting with spillover to cloud spot capacity, or compare ephemeral `Invoke` against durable 2-fsync `Submit`.
+
+<OutboundTopology3D height={520} initialMode="outbound" />
 
 The control plane runs four subsystems inside one binary:
 
@@ -37,12 +39,9 @@ At-least-once retries apply only before output bytes reach the caller. Once a st
 
 ## High availability and multi-shard scale-out
 
-Single-node deployments use local SQLite WAL with zero external dependencies. Multi-replica deployments switch the journal backend to PostgreSQL v6 and scale either as one active-standby leader pair or across `S` virtual shards behind stateless `anyserve gateway` nodes.
+Single-node deployments use local SQLite WAL with zero external dependencies. Multi-replica deployments switch the journal backend to PostgreSQL v6 and scale either as one active-standby leader pair or across `S` virtual shards behind stateless `anyserve gateway` nodes. Click **Simulate Shard-0 Crash** below to observe local self-fencing and standby promotion without affecting other shards.
 
-<figure class="media-frame">
-  <img src="/anyserve/assets/ha-sharding-architecture.svg" alt="Multi-shard HA architecture with stateless anyserve gateway, active and standby shard leaders, optional Redis or NATS watch relay, and PostgreSQL v6 lease fencing" />
-  <figcaption class="media-caption">Each namespace hashes deterministically to one virtual shard. PostgreSQL row-lock fencing guarantees at most one active writer per shard.</figcaption>
-</figure>
+<ShardedHA3D height={500} initialMode="steady" />
 
 ### Five safety invariants
 

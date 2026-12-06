@@ -113,3 +113,229 @@
 .screenshot-grid .media-frame {
   margin: 0;
 }
+
+/* Interactive Cyber-Gold Three.js 3D Topology Stages */
+.cyber3d-shell {
+  margin: 1.5rem 0 2rem;
+  border-radius: 14px;
+  overflow: hidden;
+  border: 1px solid rgba(255, 184, 0, 0.28);
+  background: #04060e;
+  box-shadow:
+    0 20px 52px rgba(0, 0, 0, 0.55),
+    0 0 0 1px rgba(0, 240, 255, 0.08) inset;
+  color: #f8fafc;
+}
+
+.cyber3d-topbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  padding: 0.7rem 1rem;
+  background: linear-gradient(90deg, rgba(10, 16, 30, 0.96), rgba(16, 18, 28, 0.96));
+  border-bottom: 1px solid rgba(255, 184, 0, 0.2);
+}
+
+.cyber3d-title-cluster {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.55rem;
+}
+
+.cyber3d-live-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  background: #00ff9d;
+  box-shadow: 0 0 10px #00ff9d;
+}
+
+.cyber3d-topbar-name {
+  font-family: var(--sl-font-mono);
+  font-size: 0.74rem;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  color: #ffb800;
+}
+
+.cyber3d-hud-pill {
+  font-family: var(--sl-font-mono);
+  font-size: 0.7rem;
+  padding: 0.18rem 0.55rem;
+  border-radius: 999px;
+  background: rgba(0, 240, 255, 0.09);
+  border: 1px solid rgba(0, 240, 255, 0.32);
+  color: #7dd3fc;
+}
+
+.cyber3d-controls {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+}
+
+.cyber3d-btn {
+  appearance: none;
+  cursor: pointer;
+  font-family: var(--sl-font-mono);
+  font-size: 0.72rem;
+  font-weight: 600;
+  padding: 0.34rem 0.72rem;
+  border-radius: 8px;
+  border: 1px solid rgba(148, 163, 184, 0.28);
+  background: rgba(15, 23, 42, 0.85);
+  color: #cbd5e1;
+  transition: all 0.18s ease;
+}
+
+.cyber3d-btn:hover {
+  border-color: rgba(255, 184, 0, 0.65);
+  color: #fff;
+}
+
+.cyber3d-btn.is-active {
+  background: linear-gradient(135deg, rgba(255, 184, 0, 0.22), rgba(0, 240, 255, 0.18));
+  border-color: #ffb800;
+  color: #fef3c7;
+  box-shadow: 0 0 14px rgba(255, 184, 0, 0.28);
+}
+
+.cyber3d-viewport {
+  position: relative;
+  width: 100%;
+  height: var(--stage-h, 540px);
+  background: radial-gradient(circle at 50% 42%, #0a1428 0%, #04060e 72%);
+  overflow: hidden;
+  cursor: grab;
+}
+
+.cyber3d-viewport:active {
+  cursor: grabbing;
+}
+
+.cyber3d-canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.cyber3d-fallback {
+  display: none;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.cyber3d-shell.is-fallback .cyber3d-canvas,
+.cyber3d-shell.is-fallback .cyber3d-labels {
+  display: none;
+}
+
+.cyber3d-shell.is-fallback .cyber3d-fallback {
+  display: block;
+}
+
+.cyber3d-labels {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  overflow: hidden;
+}
+
+.cyber3d-label {
+  position: absolute;
+  top: 0;
+  left: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 5px 9px;
+  border-radius: 8px;
+  background: rgba(5, 9, 20, 0.84);
+  border: 1px solid color-mix(in srgb, var(--accent, #00f0ff) 60%, transparent);
+  box-shadow:
+    0 6px 18px rgba(0, 0, 0, 0.55),
+    0 0 12px color-mix(in srgb, var(--accent, #00f0ff) 22%, transparent);
+  backdrop-filter: blur(8px);
+  white-space: nowrap;
+  will-change: transform;
+}
+
+.cyber3d-label-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.cyber3d-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--accent, #00f0ff);
+  box-shadow: 0 0 8px var(--accent, #00f0ff);
+  flex-shrink: 0;
+}
+
+.cyber3d-title {
+  font-size: 11.5px;
+  font-weight: 700;
+  letter-spacing: 0.01em;
+  color: #f8fafc;
+  line-height: 1.15;
+}
+
+.cyber3d-badge {
+  font-family: var(--sl-font-mono);
+  font-size: 9px;
+  font-weight: 700;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--accent, #00f0ff) 20%, transparent);
+  border: 1px solid color-mix(in srgb, var(--accent, #00f0ff) 65%, transparent);
+  color: var(--accent, #00f0ff);
+  line-height: 1.25;
+}
+
+.cyber3d-sub {
+  font-family: var(--sl-font-mono);
+  font-size: 9.5px;
+  color: #94a3b8;
+  line-height: 1.2;
+}
+
+.cyber3d-footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding: 0.55rem 1rem;
+  font-size: 0.75rem;
+  color: #94a3b8;
+  background: rgba(7, 11, 22, 0.96);
+  border-top: 1px solid rgba(148, 163, 184, 0.14);
+}
+
+.cyber3d-metrics {
+  font-family: var(--sl-font-mono);
+  font-size: 0.72rem;
+  color: #fde68a;
+}
+
+@media (max-width: 720px) {
+  .cyber3d-viewport {
+    height: 400px;
+  }
+  .cyber3d-label {
+    padding: 3px 6px;
+  }
+  .cyber3d-title {
+    font-size: 10px;
+  }
+  .cyber3d-sub {
+    display: none;
+  }
+}

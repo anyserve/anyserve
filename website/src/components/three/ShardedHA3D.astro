@@ -1,0 +1,128 @@
+---
+interface Props {
+  height?: number;
+  initialMode?: 'steady' | 'failover';
+}
+const { height = 520, initialMode = 'steady' } = Astro.props;
+---
+
+<div class="cyber3d-shell" data-scene="sharding" data-initial-mode={initialMode} style={`--stage-h: ${height}px`}>
+  <div class="cyber3d-topbar">
+    <div class="cyber3d-title-cluster">
+      <span class="cyber3d-live-dot"></span>
+      <span class="cyber3d-topbar-name">POSTGRESQL v6 SHARDED HA</span>
+      <span class="cyber3d-hud-pill" data-hud>3 VIRTUAL SHARDS · FOR KEY SHARE FENCING</span>
+    </div>
+    <div class="cyber3d-controls" role="tablist" aria-label="HA topology scenario">
+      <button type="button" class="cyber3d-btn is-active" data-mode="steady">Steady Multi-Shard</button>
+      <button type="button" class="cyber3d-btn" data-mode="failover">Simulate Shard-0 Crash</button>
+    </div>
+  </div>
+  <div class="cyber3d-viewport">
+    <canvas class="cyber3d-canvas" aria-label="Interactive 3D AnyServe PostgreSQL v6 sharded HA architecture"></canvas>
+    <div class="cyber3d-labels" aria-hidden="true"></div>
+    <img class="cyber3d-fallback" src="https://github.com/anyserve/anyserve/releases/download/media-v0.8/ha-sharding-3d.webp" alt="AnyServe 3D multi-shard HA architecture" loading="lazy" />
+  </div>
+  <div class="cyber3d-footer">
+    <span>Deterministic namespace sharding (xxhash3_64 % S) · Independent lock domains per shard</span>
+    <span class="cyber3d-metrics">RPO = 0 · FOR UPDATE takeover · FOR NO KEY UPDATE renewal</span>
+  </div>
+</div>
+
+<script>
+  import { mountShardingScene, type ShardingMode } from './sharding-scene';
+
+  const HUD_TEXT: Record<ShardingMode, string> = {
+    steady: '3 VIRTUAL SHARDS · FOR KEY SHARE WRITES · ZERO RENEWAL STARVATION',
+    failover: 'SHARD 0 SELF-FENCED · STANDBY PROMOTED TO GEN #42 · SHARDS 1-2 UNAFFECTED',
+  };
+
+  function initShell(shell: HTMLElement) {
+    if (shell.dataset.mounted === '1') return;
+    shell.dataset.mounted = '1';
+
+    const canvas = shell.querySelector<HTMLCanvasElement>('.cyber3d-canvas');
+    const labelLayer = shell.querySelector<HTMLElement>('.cyber3d-labels');
+    const viewport = shell.querySelector<HTMLElement>('.cyber3d-viewport');
+    const hud = shell.querySelector<HTMLElement>('[data-hud]');
+    const buttons = Array.from(shell.querySelectorAll<HTMLButtonElement>('[data-mode]'));
+    if (!canvas || !labelLayer || !viewport) return;
+
+    let controller: ReturnType<typeof mountShardingScene> | null = null;
+    try {
+      const rect = viewport.getBoundingClientRect();
+      const w = Math.max(320, rect.width || 960);
+      const h = Math.max(320, rect.height || 520);
+      controller = mountShardingScene(canvas, labelLayer, w, h, Math.min(window.devicePixelRatio || 1, 2));
+      shell.classList.add('is-webgl');
+    } catch {
+      shell.classList.add('is-fallback');
+      return;
+    }
+
+    let currentMode = (shell.dataset.initialMode as ShardingMode) || 'steady';
+    const applyMode = (next: ShardingMode) => {
+      currentMode = next;
+      controller?.setMode(next);
+      if (hud) hud.textContent = HUD_TEXT[next];
+      buttons.forEach((b) => b.classList.toggle('is-active', b.dataset.mode === next));
+    };
+    applyMode(currentMode);
+
+    buttons.forEach((b) => {
+      b.addEventListener('click', () => {
+        const m = b.dataset.mode as ShardingMode | undefined;
+        if (m) applyMode(m);
+      });
+    });
+
+    viewport.addEventListener('pointermove', (ev) => {
+      const r = viewport.getBoundingClientRect();
+      const nx = ((ev.clientX - r.left) / Math.max(r.width, 1)) * 2 - 1;
+      const ny = ((ev.clientY - r.top) / Math.max(r.height, 1)) * 2 - 1;
+      controller?.setPointer(nx, ny);
+    });
+    viewport.addEventListener('pointerleave', () => controller?.setPointer(0, 0));
+
+    const ro = new ResizeObserver(() => {
+      const r = viewport.getBoundingClientRect();
+      if (r.width > 10 && r.height > 10) {
+        controller?.resize(r.width, r.height, Math.min(window.devicePixelRatio || 1, 2));
+      }
+    });
+    ro.observe(viewport);
+
+    const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    let visible = true;
+    let rafId = 0;
+    const t0 = performance.now();
+
+    const io = new IntersectionObserver(
+      (entries) => {
+        visible = entries.some((e) => e.isIntersecting);
+        if (visible && !reducedMotion && !rafId) {
+          rafId = requestAnimationFrame(tick);
+        }
+      },
+      { threshold: 0.05 },
+    );
+    io.observe(shell);
+
+    const tick = (now: number) => {
+      rafId = 0;
+      if (!controller) return;
+      controller.renderAt((now - t0) / 1000);
+      if (visible && !reducedMotion) {
+        rafId = requestAnimationFrame(tick);
+      }
+    };
+
+    if (reducedMotion) {
+      controller.renderAt(1.8);
+    } else {
+      rafId = requestAnimationFrame(tick);
+    }
+  }
+
+  document.querySelectorAll<HTMLElement>('.cyber3d-shell[data-scene="sharding"]').forEach(initShell);
+</script>

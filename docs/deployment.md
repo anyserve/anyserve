@@ -6,7 +6,7 @@ PostgreSQL database schema (supporting active-standby failover and multi-shard s
 capacity. Separate database schemas isolate domains. Redis is not required.
 
 <p align="center">
-  <img src="assets/architecture-overview.svg" alt="AnyServe outbound-only control plane and pluggable journal topology" width="100%" />
+  <img src="https://github.com/anyserve/anyserve/releases/download/media-v0.8/architecture-3d.webp" alt="AnyServe 3D outbound-only control plane and pluggable journal topology" width="100%" />
 </p>
 
 ## Zero-VPS Quick Tunnel
@@ -35,7 +35,7 @@ For public multi-user deployments where anyone signs in with **GitHub Login** to
 ## PostgreSQL high availability
 
 <p align="center">
-  <img src="assets/ha-sharding-architecture.svg" alt="AnyServe PostgreSQL v6 single-leader and multi-shard HA topology" width="100%" />
+  <img src="https://github.com/anyserve/anyserve/releases/download/media-v0.8/ha-sharding-3d.webp" alt="AnyServe 3D PostgreSQL v6 single-leader and multi-shard HA topology" width="100%" />
 </p>
 
 Replace the SQLite `[journal]` section in the server file with:

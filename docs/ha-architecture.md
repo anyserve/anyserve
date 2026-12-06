@@ -3,7 +3,7 @@
 This document explains how AnyServe's PostgreSQL single-leader and multi-shard high availability works, what failure modes it defends against, how it compares with other open-source HA paradigms (PostgreSQL `SKIP LOCKED`, Redis or Valkey, Raft, and sharded multi-leader), and when to adopt each topology.
 
 <p align="center">
-  <img src="assets/ha-sharding-architecture.svg" alt="AnyServe multi-shard HA architecture with stateless gateway, shard leaders, optional watch relay, and PostgreSQL v6 lease fencing" width="100%" />
+  <img src="https://github.com/anyserve/anyserve/releases/download/media-v0.8/ha-sharding-3d.webp" alt="AnyServe 3D multi-shard HA architecture with stateless gateway, shard leaders, optional watch relay, and PostgreSQL v6 lease fencing" width="100%" />
 </p>
 
 ---

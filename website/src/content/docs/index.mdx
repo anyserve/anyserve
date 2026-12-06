@@ -22,6 +22,7 @@ hero:
 ---
 
 import { Card, CardGrid, Tabs, TabItem } from '@astrojs/starlight/components';
+import OutboundTopology3D from '../../components/three/OutboundTopology3D.astro';
 
 <div class="install-box">
 <Tabs>
@@ -51,13 +52,19 @@ import { Card, CardGrid, Tabs, TabItem } from '@astrojs/starlight/components';
 </Tabs>
 </div>
 
-## See the live control plane in action
+## Explore the outbound control plane in 3D
+
+Click the scenario buttons below to simulate a home RTX 4090 disconnecting mid-traffic with automatic spillover to cloud spot capacity, or switch between zero-disk `Invoke` streaming and 2-fsync durable `Submit`.
+
+<OutboundTopology3D height={560} initialMode="outbound" />
+
+## 60fps product tour: 3D topology to live `v0.8.0` Console
 
 <figure class="media-frame">
-  <video autoplay loop muted playsinline controls poster="/anyserve/assets/console-overview.png">
-    <source src="/anyserve/assets/demo-live.mp4" type="video/mp4" />
+  <video autoplay loop muted playsinline controls poster="https://github.com/anyserve/anyserve/releases/download/media-v0.8/architecture-3d.webp">
+    <source src="https://github.com/anyserve/anyserve/releases/download/media-v0.8/demo-live.mp4" type="video/mp4" />
   </video>
-  <figcaption class="media-caption">Recorded from a live v0.8.0 binary running five outbound Python workers across four pools: live lease routing, worker disconnect failover with zero errors, durable trace waterfall inspection, and in-browser DuckDB-WASM SQL analytics.</figcaption>
+  <figcaption class="media-caption">1080p 60fps walkthrough: outbound NAT traversal, live RTX 4090 disconnect spillover, 2x Retina live v0.8.0 Web Console telemetry (Trace Waterfall + DuckDB-WASM SQL), and PostgreSQL v6 multi-shard HA failover.</figcaption>
 </figure>
 
 <CardGrid>
@@ -74,13 +81,6 @@ import { Card, CardGrid, Tabs, TabItem } from '@astrojs/starlight/components';
     Keep model weights and app logic in your workers. Wrap vLLM, Ollama, Triton, ComfyUI, FastAPI, or ROS 2 nodes in a few lines of Python or Rust.
   </Card>
 </CardGrid>
-
-## Architecture at a glance
-
-<figure class="media-frame">
-  <img src="/anyserve/assets/architecture-overview.svg" alt="AnyServe outbound-only architecture diagram connecting clients and NAT-behind workers through one Rust control plane and pluggable durable journal" />
-  <figcaption class="media-caption">Zero inbound ports on workers. Read the <a href="/anyserve/guides/architecture/">Architecture guide</a> for Invoke vs Submit lifecycles and PostgreSQL v6 sharded HA.</figcaption>
-</figure>
 
 ## Measured `v0.8.0` performance
 

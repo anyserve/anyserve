@@ -16,6 +16,13 @@
     <style>
       .sans { font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
       .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+      @keyframes dashFlow { to { stroke-dashoffset: -24; } }
+      @keyframes pulseStroke { 0%, 100% { stroke-opacity: 0.65; } 50% { stroke-opacity: 1; } }
+      line[stroke-dasharray] { animation: dashFlow 1.4s linear infinite; }
+      rect[fill="#2A1D4D"] { animation: pulseStroke 2.2s ease-in-out infinite; }
+      @media (prefers-reduced-motion: reduce) {
+        line[stroke-dasharray], rect[fill="#2A1D4D"] { animation: none; }
+      }
     </style>
   </defs>
 

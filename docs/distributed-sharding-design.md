@@ -4,7 +4,7 @@
 > **适用对象**：负责实现与验收 Anyserve 多主分片及无状态网关的工程团队。
 
 <p align="center">
-  <img src="assets/ha-sharding-architecture.svg" alt="AnyServe multi-shard HA and stateless gateway topology" width="100%" />
+  <img src="https://github.com/anyserve/anyserve/releases/download/media-v0.8/ha-sharding-3d.webp" alt="AnyServe 3D multi-shard HA and stateless gateway topology" width="100%" />
 </p>
 
 ---

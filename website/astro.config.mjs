@@ -1,7 +1,7 @@
 import { defineConfig } from 'astro/config';
 import starlight from '@astrojs/starlight';
 
-const OG_IMAGE = 'https://anyserve.github.io/anyserve/assets/social-preview.png';
+const OG_IMAGE = 'https://github.com/anyserve/anyserve/releases/download/media-v0.8/social-preview.png';
 
 export default defineConfig({
   site: 'https://anyserve.github.io',

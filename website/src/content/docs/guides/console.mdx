@@ -6,10 +6,10 @@ description: Monitor queues, workers, trace waterfalls, DuckDB-WASM SQL Explore,
 The React Web Console is embedded directly in release binaries and the official Docker image. Enable it with `--console-listen 127.0.0.1:3001` (or `[console].enabled = true` in `server.toml`).
 
 <figure class="media-frame">
-  <video autoplay loop muted playsinline controls poster="/anyserve/assets/console-overview.png">
-    <source src="/anyserve/assets/demo-live.mp4" type="video/mp4" />
+  <video autoplay loop muted playsinline controls poster="https://github.com/anyserve/anyserve/releases/download/media-v0.8/console-overview.png">
+    <source src="https://github.com/anyserve/anyserve/releases/download/media-v0.8/demo-live.mp4" type="video/mp4" />
   </video>
-  <figcaption class="media-caption">Live v0.8.0 walkthrough: Overview counters, live worker disconnect failover, durable Trace Waterfall inspection, and DuckDB-WASM SQL analytics.</figcaption>
+  <figcaption class="media-caption">1080p 60fps walkthrough: 3D outbound NAT topology, live RTX 4090 disconnect spillover, 2x Retina Web Console views (Overview, Workers failover, Trace Waterfall, DuckDB-WASM SQL), and PostgreSQL v6 sharded HA.</figcaption>
 </figure>
 
 ## Views
@@ -19,7 +19,7 @@ The React Web Console is embedded directly in release binaries and the official 
 Tracks live queue depth, active leases, worker session health, memory byte budgets, SQLite or PostgreSQL journal commit latency, registered interfaces, and pool utilization.
 
 <figure class="media-frame">
-  <img src="/anyserve/assets/console-overview.png" alt="AnyServe Console Overview showing active leases, 5 healthy workers across 4 pools, memory budgets, and journal batch latency" />
+  <img src="https://github.com/anyserve/anyserve/releases/download/media-v0.8/console-overview.png" alt="AnyServe Console Overview showing active leases, 5 healthy workers across 4 pools, memory budgets, and journal batch latency" />
   <figcaption class="media-caption">Overview showing 5 outbound workers across local-gpu, cloud-spot, edge-robotics, and edge-vision pools with live SQLite WAL commit metrics.</figcaption>
 </figure>
 
@@ -28,7 +28,7 @@ Tracks live queue depth, active leases, worker session health, memory byte budge
 Filter retained and historical jobs by status, interface, namespace, worker, time range, or search query. Click any job to inspect request and response payloads alongside the W3C Trace Waterfall separating scheduling delay, queue wait, and worker handler runtime.
 
 <figure class="media-frame">
-  <img src="/anyserve/assets/console-waterfall.png" alt="AnyServe Console Jobs view with JSON payload inspector and W3C Trace Waterfall bars" />
+  <img src="https://github.com/anyserve/anyserve/releases/download/media-v0.8/console-waterfall.png" alt="AnyServe Console Jobs view with JSON payload inspector and W3C Trace Waterfall bars" />
   <figcaption class="media-caption">Durable job inspection with live latency histogram, JSON payload preview, and W3C Trace Waterfall breakdown.</figcaption>
 </figure>
 
@@ -37,7 +37,7 @@ Filter retained and historical jobs by status, interface, namespace, worker, tim
 Load bounded durable job history directly into in-browser DuckDB-WASM and run read-only `SELECT` or `WITH` queries with CSV export, adding zero query load to the scheduling hot path.
 
 <figure class="media-frame">
-  <img src="/anyserve/assets/console-explore.png" alt="AnyServe Console Explore view executing a DuckDB-WASM GROUP BY SQL query over durable SQLite job history" />
+  <img src="https://github.com/anyserve/anyserve/releases/download/media-v0.8/console-explore.png" alt="AnyServe Console Explore view executing a DuckDB-WASM GROUP BY SQL query over durable SQLite job history" />
   <figcaption class="media-caption">In-browser DuckDB-WASM SQL aggregation over durable job history with one-click CSV export.</figcaption>
 </figure>
 
