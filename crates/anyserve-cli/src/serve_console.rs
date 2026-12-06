@@ -35,6 +35,7 @@ pub struct ControlPlaneMetadata {
     pub grpc_tls_enabled: bool,
     pub public_endpoint: Option<String>,
     pub auth_portal_url: Option<String>,
+    pub public_demo_namespace: Option<String>,
     pub revocation_sync_ok: Option<Arc<AtomicBool>>,
     pub settings_path: Option<PathBuf>,
 }
@@ -107,6 +108,7 @@ pub async fn run_server_with_router(
             console_listen,
             public_endpoint: control_plane.public_endpoint,
             auth_portal_url: control_plane.auth_portal_url,
+            public_demo_namespace: control_plane.public_demo_namespace,
         }),
         settings: settings::SettingsStore::new(control_plane.settings_path),
     };

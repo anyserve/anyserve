@@ -262,12 +262,13 @@ impl RuntimeMode {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ServeConsoleConfig {
     pub listen: String,
     pub allowed_origins: Vec<String>,
     pub public_endpoint: Option<String>,
     pub auth_portal_url: Option<String>,
+    pub public_demo_namespace: Option<String>,
 }
 
 impl ResolvedServeConfig {

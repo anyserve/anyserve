@@ -37,6 +37,14 @@ use crate::serve_config::{InterfacePolicyDto, duration_ms, nonempty_trimmed};
 
 pub(crate) fn router(state: AppState) -> Router {
     let auth = Arc::clone(&state.auth);
+    let console_auth = crate::serve_auth::ConsoleAuthState {
+        policy: Arc::clone(&auth),
+        public_demo_namespace: state
+            .control_plane
+            .public_demo_namespace
+            .as_deref()
+            .map(Arc::<str>::from),
+    };
     let allowed_origins = Arc::clone(&state.allowed_origins);
     let http_ws =
         anyserve_core::http_ws_service::router_from_router(state.router.clone(), Arc::clone(&auth));
@@ -58,7 +66,7 @@ pub(crate) fn router(state: AppState) -> Router {
         .route("/api/settings/reset", post(reset_settings))
         .with_state(state)
         .layer(middleware::from_fn_with_state(
-            auth,
+            console_auth,
             crate::serve_auth::require_client_token,
         ))
         .merge(http_ws);
@@ -182,6 +190,7 @@ async fn info(State(state): State<AppState>) -> Json<InfoResponse> {
         auth_enabled: state.auth.is_enabled(),
         auth_portal_url: state.control_plane.auth_portal_url.clone(),
         public_endpoint: state.control_plane.public_endpoint.clone(),
+        public_demo_namespace: state.control_plane.public_demo_namespace.clone(),
         grpc_enabled: state.control_plane.grpc_enabled,
     })
 }
@@ -252,6 +261,9 @@ async fn overview(
     let scope = state.auth.is_enabled().then(|| ConsoleScopeSummary {
         is_operator: principal.is_operator,
         namespace: principal.namespace.clone(),
+        read_only: principal
+            .subject
+            .starts_with(crate::serve_auth::PUBLIC_DEMO_SUBJECT_PREFIX),
         subject: principal.subject.clone(),
     });
     let budgets = if principal.is_operator {

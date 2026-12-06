@@ -22,6 +22,9 @@ interface PlaygroundPaneProps {
   controlPlane?: ControlPlaneSummary;
   authPortalUrl?: string | null;
   lockedNamespace?: string | null;
+  readOnlyDemo?: boolean;
+  guestStarting?: boolean;
+  onStartGuestDemo?: () => void;
   initialWorkerToken?: string | null;
   remoteWorkersOnline?: number;
   remoteInterfaces?: InterfaceSummary[];
@@ -102,6 +105,9 @@ export function PlaygroundPane({
   controlPlane,
   authPortalUrl,
   lockedNamespace,
+  readOnlyDemo = false,
+  guestStarting = false,
+  onStartGuestDemo,
   initialWorkerToken,
   remoteWorkersOnline = 0,
   remoteInterfaces = [],
@@ -566,6 +572,24 @@ export function PlaygroundPane({
       </header>
 
       <div className="pg-body">
+        {readOnlyDemo ? (
+          <div className="demo-inline-callout" role="status">
+            <span>
+              Viewing read-only live demo namespace <code className="mono">{lockedNamespace ?? "demo-live"}</code>.
+              Launch an isolated guest sandbox to run Browser Workers and stream jobs interactively.
+            </span>
+            {onStartGuestDemo ? (
+              <button
+                type="button"
+                className="button button--primary button--sm"
+                disabled={guestStarting}
+                onClick={onStartGuestDemo}
+              >
+                {guestStarting ? "Creating Sandbox…" : "Open Interactive Sandbox (No Login)"}
+              </button>
+            ) : null}
+          </div>
+        ) : null}
         <div className="pg-auth-strip">
           {authEnabled ? (
             <>

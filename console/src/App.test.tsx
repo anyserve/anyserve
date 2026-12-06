@@ -1639,3 +1639,95 @@ it("navigates from Jobs to an offline worker profile, shows offline interface st
   await waitFor(() => expect(forgetWorker).toHaveBeenCalledWith("jetson-orin-01", "default"));
   expect(await screen.findByText(/No workers currently connected/i)).toBeTruthy();
 });
+
+it("renders anonymous read-only Live Demo banner without auth gate, hides mutations, and launches Guest Sandbox in 1 click", async () => {
+  window.history.replaceState(null, "", "/jobs");
+  vi.mocked(fetchInfo).mockResolvedValue({
+    auth_enabled: true,
+    auth_portal_url: "http://localhost:3000/tokens",
+    public_endpoint: "https://anyserve.arcosx.org",
+    public_demo_namespace: "demo-live",
+    grpc_enabled: true,
+  });
+  vi.mocked(fetchGuestStatus).mockResolvedValue({ guest_enabled: true, guest_ttl_secs: 1800 });
+  vi.mocked(createGuestSandbox).mockResolvedValue({
+    namespace: "guest-live1234",
+    client_token: "asv1.guest-client.live",
+    worker_token: "asv1.guest-worker.live",
+    expires_at: 1_900_000_000,
+    ttl_secs: 1800,
+  });
+  vi.mocked(getOverview).mockResolvedValue({
+    ...richOverview(),
+    control_plane: {
+      ...richOverview().control_plane!,
+      auth_enabled: true,
+      auth_portal_url: "http://localhost:3000/tokens",
+    },
+    scope: {
+      is_operator: false,
+      namespace: "demo-live",
+      subject: "public-demo:demo-live",
+      read_only: true,
+    },
+  });
+  vi.mocked(getJobs).mockResolvedValue({
+    jobs: [summary("demo-job-1", { state: "running", namespace: "demo-live", interface_name: "llm.vllm.chat.v1" })],
+    total: 1,
+    next_page_token: null,
+  });
+  vi.mocked(getJob).mockResolvedValue(
+    detail("demo-job-1", { state: "running", namespace: "demo-live", interface_name: "llm.vllm.chat.v1" }),
+  );
+  vi.mocked(getWorkers).mockResolvedValue({
+    total: 1,
+    healthy: 1,
+    draining: 0,
+    disconnected: 0,
+    workers: [
+      {
+        ...richWorkers().workers[0]!,
+        worker_id: "demo-rtx4090-01",
+        namespace: "demo-live",
+      },
+    ],
+  });
+
+  render(<App />);
+
+  // Anonymous visitor lands directly on live demo with read-only banner (no Connect wall).
+  expect(await screen.findByText("Live Demo")).toBeTruthy();
+  expect(await screen.findByRole("heading", { name: "demo-job-1" })).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "Cancel job" })).toBeNull();
+
+  // Workers tab hides Drain in read-only demo mode.
+  fireEvent.click(screen.getByRole("button", { name: /^Workers/i }));
+  expect(await screen.findByRole("heading", { name: "demo-rtx4090-01" })).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "Drain" })).toBeNull();
+
+  // Sign in opens auth form with a Back-to-Live-Demo escape hatch.
+  fireEvent.click(screen.getByRole("button", { name: "Sign in" }));
+  expect(await screen.findByRole("button", { name: /Watch Live Demo \(demo-live\)/i })).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: /Watch Live Demo \(demo-live\)/i }));
+  expect(await screen.findByText("Live Demo")).toBeTruthy();
+
+  // Clicking Open Interactive Sandbox mints isolated guest tokens and switches into Playground.
+  const sandboxBtn = await screen.findByRole("button", { name: /Open Interactive Sandbox \(30m\)/i });
+  vi.mocked(getOverview).mockResolvedValue({
+    ...richOverview(),
+    control_plane: {
+      ...richOverview().control_plane!,
+      auth_enabled: true,
+      auth_portal_url: "http://localhost:3000/tokens",
+    },
+    scope: {
+      is_operator: false,
+      namespace: "guest-live1234",
+      subject: "guest:guest-live1234",
+    },
+  });
+  fireEvent.click(sandboxBtn);
+  await waitFor(() => expect(createGuestSandbox).toHaveBeenCalledWith("http://localhost:3000/tokens"));
+  expect(await screen.findByText(/Browser Worker Playground/i)).toBeTruthy();
+  expect(screen.queryByText("Live Demo")).toBeNull();
+});

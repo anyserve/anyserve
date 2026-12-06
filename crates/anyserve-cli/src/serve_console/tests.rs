@@ -57,6 +57,7 @@ impl ConsoleClient {
                 console_listen: addr.to_string(),
                 public_endpoint: meta.public_endpoint,
                 auth_portal_url: meta.auth_portal_url,
+                public_demo_namespace: meta.public_demo_namespace,
             }),
             settings: super::settings::SettingsStore::new(meta.settings_path),
         };
@@ -109,6 +110,7 @@ async fn spawn_console_auth(runtime: Runtime, auth: AuthPolicy) -> ConsoleClient
         grpc_tls_enabled: false,
         public_endpoint: None,
         auth_portal_url: None,
+        public_demo_namespace: None,
         revocation_sync_ok: None,
         settings_path: None,
     };
@@ -1137,6 +1139,7 @@ async fn overview_exposes_health_control_plane_budgets_journal_policies_and_pool
             grpc_tls_enabled: true,
             public_endpoint: Some("wss://anyserve.example.com".into()),
             auth_portal_url: None,
+            public_demo_namespace: None,
             revocation_sync_ok: None,
             settings_path: None,
         },
@@ -1258,6 +1261,7 @@ async fn run_server_serves_control_plane_metadata_and_shuts_down_cleanly() {
         allowed_origins: vec![" http://console.test ".into(), "".into()],
         public_endpoint: None,
         auth_portal_url: None,
+        public_demo_namespace: None,
     };
     let meta = ControlPlaneMetadata {
         grpc_enabled: true,
@@ -1265,6 +1269,7 @@ async fn run_server_serves_control_plane_metadata_and_shuts_down_cleanly() {
         grpc_tls_enabled: true,
         public_endpoint: None,
         auth_portal_url: None,
+        public_demo_namespace: None,
         revocation_sync_ok: None,
         settings_path: None,
     };
@@ -1621,6 +1626,7 @@ async fn cors_middleware_allows_only_configured_origins() {
             console_listen: addr.to_string(),
             public_endpoint: None,
             auth_portal_url: None,
+            public_demo_namespace: None,
         }),
         settings: super::settings::SettingsStore::default(),
     };
@@ -1968,6 +1974,7 @@ async fn console_info_worker_drain_tenant_overview_redaction_and_metrics_work() 
             grpc_tls_enabled: false,
             public_endpoint: Some("https://relay.example.com".into()),
             auth_portal_url: Some("https://relay.example.com/tokens".into()),
+            public_demo_namespace: None,
             revocation_sync_ok: None,
             settings_path: None,
         },
@@ -2190,6 +2197,7 @@ async fn metrics_output_is_strictly_contiguous_avoids_other_collision_and_expose
             grpc_tls_enabled: false,
             public_endpoint: None,
             auth_portal_url: None,
+            public_demo_namespace: None,
             revocation_sync_ok: Some(Arc::clone(&sync_ok)),
             settings_path: None,
         },
@@ -2580,6 +2588,7 @@ async fn settings_api_enforces_operator_auth_updates_live_persists_and_resets() 
             grpc_tls_enabled: false,
             public_endpoint: None,
             auth_portal_url: None,
+            public_demo_namespace: None,
             revocation_sync_ok: None,
             settings_path: Some(settings_path.clone()),
         },
@@ -2931,6 +2940,7 @@ async fn console_routes_multi_shard_state_and_tracks_replaced_shard_zero() {
             console_listen: addr.to_string(),
             public_endpoint: None,
             auth_portal_url: None,
+            public_demo_namespace: None,
         }),
         settings: super::settings::SettingsStore::default(),
     };
@@ -3004,4 +3014,145 @@ async fn console_routes_multi_shard_state_and_tracks_replaced_shard_zero() {
 
     drop(c);
     router_obj.shutdown().await;
+}
+
+#[tokio::test]
+async fn public_demo_namespace_is_strictly_read_only_and_isolated() {
+    let runtime = test_runtime().await;
+    let demo_job_id = submit(
+        &runtime,
+        Some("demo-live"),
+        spec("llm.vllm.chat.v1", Durability::Ephemeral),
+    )
+    .await;
+    let private_job_id = submit(
+        &runtime,
+        Some("gh-alice"),
+        spec("private.v1", Durability::Ephemeral),
+    )
+    .await;
+
+    let auth = AuthPolicy::new(["op-tok".to_string()], ["w-op".to_string()]).with_scoped_tokens([
+        ScopedToken {
+            token: "c-alice".into(),
+            role: Role::Client,
+            namespace: "gh-alice".into(),
+            subject: "gh:alice".into(),
+            forced_pool: None,
+        },
+        ScopedToken {
+            token: "w-demo".into(),
+            role: Role::Worker,
+            namespace: "demo-live".into(),
+            subject: "demo:worker".into(),
+            forced_pool: None,
+        },
+    ]);
+    let c = ConsoleClient::spawn(
+        runtime.clone(),
+        auth,
+        ControlPlaneMetadata {
+            grpc_enabled: true,
+            grpc_listen: "127.0.0.1:50052".into(),
+            grpc_tls_enabled: false,
+            public_endpoint: Some("https://demo.example.com".into()),
+            auth_portal_url: Some("https://demo.example.com/tokens".into()),
+            public_demo_namespace: Some("demo-live".into()),
+            revocation_sync_ok: None,
+            settings_path: None,
+        },
+    )
+    .await;
+
+    let info = c.json(Method::GET, "/api/info", None).await;
+    assert_eq!(info["auth_enabled"], true);
+    assert_eq!(info["public_demo_namespace"], "demo-live");
+
+    let ov = c.json(Method::GET, "/api/overview", None).await;
+    assert_eq!(ov["scope"]["namespace"], "demo-live");
+    assert_eq!(ov["scope"]["is_operator"], false);
+    assert_eq!(ov["scope"]["read_only"], true);
+    assert_eq!(ov["queue"]["active"], 1);
+
+    let jobs = c.json(Method::GET, "/api/jobs", None).await;
+    let ids: Vec<&str> = jobs["jobs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|j| j["job_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, vec![demo_job_id.as_str()]);
+
+    assert_eq!(
+        c.status(Method::GET, &format!("/api/jobs/{demo_job_id}"), None)
+            .await,
+        200
+    );
+    assert_eq!(
+        c.status(Method::GET, &format!("/api/jobs/{private_job_id}"), None)
+            .await,
+        404
+    );
+    assert_eq!(
+        c.status(Method::GET, "/api/jobs?namespace=gh-alice", None)
+            .await,
+        403
+    );
+    assert_eq!(c.status(Method::GET, "/api/workers", None).await, 200);
+    assert_eq!(
+        c.status(
+            Method::GET,
+            "/api/analytics/jobs?source=retained&from_ms=0&to_ms=1000",
+            None
+        )
+        .await,
+        200
+    );
+    assert_eq!(
+        c.status(
+            Method::GET,
+            "/api/analytics/jobs?source=retained&from_ms=0&to_ms=1000&namespace=gh-alice",
+            None
+        )
+        .await,
+        403
+    );
+
+    // Every mutating, operator, or invalid-token request remains strictly 401.
+    assert_eq!(
+        c.status(
+            Method::POST,
+            &format!("/api/jobs/{demo_job_id}/cancel"),
+            None
+        )
+        .await,
+        401
+    );
+    assert_eq!(
+        c.status(Method::POST, "/api/workers/s1/drain", None).await,
+        401
+    );
+    assert_eq!(
+        c.status(Method::POST, "/api/workers/w1/forget", None).await,
+        401
+    );
+    assert_eq!(c.status(Method::GET, "/api/settings", None).await, 401);
+    assert_eq!(
+        c.status(Method::POST, "/api/settings/reset", None).await,
+        401
+    );
+    assert_eq!(c.status(Method::GET, "/metrics", None).await, 401);
+    assert_eq!(
+        c.status(Method::GET, "/api/overview", Some("bad-token"))
+            .await,
+        401
+    );
+
+    // Authenticated tenant & operator scopes remain unaffected and not read_only.
+    let alice_ov = c.json(Method::GET, "/api/overview", Some("c-alice")).await;
+    assert_eq!(alice_ov["scope"]["namespace"], "gh-alice");
+    assert!(alice_ov["scope"].get("read_only").is_none());
+
+    drop(c);
+    runtime.shutdown().await;
 }

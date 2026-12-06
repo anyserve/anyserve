@@ -31,6 +31,7 @@ pub(crate) struct ControlPlaneStatic {
     pub(crate) console_listen: String,
     pub(crate) public_endpoint: Option<String>,
     pub(crate) auth_portal_url: Option<String>,
+    pub(crate) public_demo_namespace: Option<String>,
 }
 
 #[derive(Debug)]
@@ -75,6 +76,8 @@ pub(crate) struct ConsoleScopeSummary {
     pub(crate) is_operator: bool,
     pub(crate) namespace: String,
     pub(crate) subject: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) read_only: bool,
 }
 
 #[derive(Serialize)]
@@ -84,6 +87,8 @@ pub(crate) struct InfoResponse {
     pub(crate) auth_portal_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) public_endpoint: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) public_demo_namespace: Option<String>,
     pub(crate) grpc_enabled: bool,
 }
 

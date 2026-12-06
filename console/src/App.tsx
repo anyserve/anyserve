@@ -647,9 +647,11 @@ export default function App() {
   const handleSelectTab = useCallback((tab: ConsoleTab) => navigateTo(tab), [navigateTo]);
 
   const loginAuthPortalUrl = safeHttpUrl(info?.auth_portal_url);
+  const isPublicDemo = Boolean(overview?.scope?.read_only);
+  const publicDemoNamespace = info?.public_demo_namespace ?? (isPublicDemo ? overview?.scope?.namespace ?? null : null);
 
   useEffect(() => {
-    if (!authRequired || !loginAuthPortalUrl) {
+    if ((!authRequired && !isPublicDemo) || !loginAuthPortalUrl) {
       setGuestStatus({ enabled: false, ttlSecs: 1800 });
       return;
     }
@@ -660,7 +662,7 @@ export default function App() {
       }
     });
     return () => ctrl.abort();
-  }, [authRequired, loginAuthPortalUrl]);
+  }, [authRequired, isPublicDemo, loginAuthPortalUrl]);
 
   const handleStartGuestDemo = useCallback(async () => {
     if (!loginAuthPortalUrl || guestStarting) return;
@@ -668,12 +670,26 @@ export default function App() {
     setError(null);
     try {
       const sandbox = await createGuestSandbox(loginAuthPortalUrl);
+      loadMoreAbort.current?.abort();
+      loadMoreAbort.current = null;
       setConsoleToken(sandbox.client_token);
       setGuestWorkerToken(sandbox.worker_token);
       setToken("");
       setAuthenticated(true);
+      setOverview(null);
+      setWorkers([]);
+      setWorkersResponse(null);
+      setKnownWorkers([]);
+      setFilters(EMPTY_FILTERS);
+      setServerSearch("");
+      setSelectedJobByScope(EMPTY_SCOPE_SELECTION);
+      setPinnedJobByScope(EMPTY_SCOPE_SELECTION);
+      setSelectedWorkerId(null);
+      setJobsPage(EMPTY_JOBS);
+      setJobDetail(null);
       authRequiredRef.current = false;
       setAuthRequired(false);
+      setManualRefreshSeq((s) => s + 1);
       setActiveTab("playground");
       const nextPath = routePath("playground", jobScope);
       if (window.location.pathname !== nextPath) {
@@ -685,6 +701,28 @@ export default function App() {
       setGuestStarting(false);
     }
   }, [loginAuthPortalUrl, guestStarting, jobScope]);
+
+  const handleReturnToLiveDemo = useCallback(() => {
+    clearConsoleToken();
+    setGuestWorkerToken(null);
+    setToken("");
+    setAuthenticated(false);
+    setOverview(null);
+    setWorkers([]);
+    setWorkersResponse(null);
+    setKnownWorkers([]);
+    setFilters(EMPTY_FILTERS);
+    setServerSearch("");
+    setSelectedJobByScope(EMPTY_SCOPE_SELECTION);
+    setPinnedJobByScope(EMPTY_SCOPE_SELECTION);
+    setSelectedWorkerId(null);
+    setJobsPage(EMPTY_JOBS);
+    setJobDetail(null);
+    setError(null);
+    authRequiredRef.current = false;
+    setAuthRequired(false);
+    setManualRefreshSeq((s) => s + 1);
+  }, []);
 
   if (authRequired) {
     const guestMinutes = Math.max(1, Math.round(guestStatus.ttlSecs / 60));
@@ -716,6 +754,11 @@ export default function App() {
               Sign in with GitHub
             </a>
           ) : null}
+          {publicDemoNamespace ? (
+            <button type="button" className="auth__back-demo" onClick={handleReturnToLiveDemo}>
+              ← Watch Live Demo ({publicDemoNamespace})
+            </button>
+          ) : null}
           <div className="auth__links">
             <a href={PROJECT_DOCS_URL} target="_blank" rel="noopener noreferrer">Docs</a>
             <span aria-hidden="true">·</span>
@@ -728,6 +771,7 @@ export default function App() {
 
   const jobStats = buildJobStats(jobScope, filters.status, overview);
   const authPortalUrl = safeHttpUrl(overview?.control_plane?.auth_portal_url) ?? loginAuthPortalUrl;
+  const guestMinutes = Math.max(1, Math.round(guestStatus.ttlSecs / 60));
 
   return (
     <div className="app-shell">
@@ -745,6 +789,32 @@ export default function App() {
         onDisconnect={handleDisconnect}
       />
       <div className="workspace">
+        {isPublicDemo ? (
+          <div className="demo-banner" role="status">
+            <div className="demo-banner__info">
+              <span className="status-dot status-dot--ok demo-banner__dot" aria-hidden="true" />
+              <span className="demo-banner__title">Live Demo</span>
+              <span className="demo-banner__meta">
+                Read-only · <code className="mono">{overview?.scope?.namespace}</code> fleet running continuously
+              </span>
+            </div>
+            <div className="demo-banner__actions">
+              {guestStatus.enabled ? (
+                <button
+                  type="button"
+                  className="button button--primary button--sm"
+                  disabled={guestStarting}
+                  onClick={() => void handleStartGuestDemo()}
+                >
+                  {guestStarting ? "Creating Sandbox…" : `Open Interactive Sandbox (${guestMinutes}m)`}
+                </button>
+              ) : null}
+              <button type="button" className="button button--sm" onClick={requireAuth}>
+                Sign in
+              </button>
+            </div>
+          </div>
+        ) : null}
         {error ? <div className="banner" role="alert">{error}</div> : null}
         <main className="layout">
           {activeTab === "overview" ? (
@@ -786,7 +856,7 @@ export default function App() {
                 <JobInspector
                   detail={selectedJob ? selectedJobDetail : null}
                   isCancelling={isCancelling}
-                  onCancel={handleCancel}
+                  onCancel={isPublicDemo ? undefined : handleCancel}
                   onOpenWorker={openWorker}
                   onOpenInterface={openInterface}
                   onFilterNamespace={filterJobNamespace}
@@ -819,7 +889,7 @@ export default function App() {
               onOpenInterface={openInterface}
               onOpenPool={(ns, iface, pool) => openPoolsByTarget({ ns, iface, pool })}
               onOpenConnect={() => setConnectOpen(true)}
-              onDrainWorker={async (sid) => {
+              onDrainWorker={isPublicDemo ? undefined : async (sid) => {
                 try {
                   await drainWorker(sid);
                   const markDraining = (list: WorkerSummary[]) =>
@@ -843,7 +913,7 @@ export default function App() {
                   handleError(err);
                 }
               }}
-              onForgetWorker={async (workerId, namespace) => {
+              onForgetWorker={isPublicDemo ? undefined : async (workerId, namespace) => {
                 try {
                   await forgetWorker(workerId, namespace);
                   const targetNs = namespace ?? "default";
@@ -891,6 +961,9 @@ export default function App() {
               controlPlane={overview?.control_plane}
               authPortalUrl={authPortalUrl}
               lockedNamespace={lockedTenantNs}
+              readOnlyDemo={isPublicDemo}
+              guestStarting={guestStarting}
+              onStartGuestDemo={guestStatus.enabled ? () => void handleStartGuestDemo() : undefined}
               initialWorkerToken={guestWorkerToken}
               remoteWorkersOnline={overview?.workers.healthy ?? 0}
               remoteInterfaces={overview?.interfaces ?? []}

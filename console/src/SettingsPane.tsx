@@ -131,7 +131,7 @@ export function SettingsPane({
   onSettingsApplied,
   onAuthenticationError,
 }: SettingsPaneProps) {
-  const isOperator = !overview?.scope || overview.scope.is_operator;
+  const isOperator = overview != null && (!overview.scope || overview.scope.is_operator);
   const endpoint = deriveEndpoint(overview?.control_plane);
   const safePortalUrl = safeHttpUrl(authPortalUrl);
 

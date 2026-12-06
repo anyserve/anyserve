@@ -573,6 +573,7 @@ mod grpc_toggle_tests {
             allowed_origins: Vec::new(),
             public_endpoint: Some("wss://anyserve.example.com".into()),
             auth_portal_url: None,
+            public_demo_namespace: None,
         });
         assert!(validate_listeners(&cfg).is_ok());
     }

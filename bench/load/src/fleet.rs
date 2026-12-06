@@ -234,8 +234,13 @@ pub(super) async fn run(args: FleetArgs) -> Result {
     let online_workers = Arc::new(AtomicUsize::new(0));
     let rtx_online = Arc::new(AtomicUsize::new(0));
 
+    let daemon_mode = args.rounds == 0;
     let mut worker_tasks = JoinSet::new();
     for profile in PROFILES {
+        let mut profile = profile.clone();
+        if daemon_mode {
+            profile.latency_ms = profile.latency_ms.saturating_mul(16);
+        }
         let ctx = SimWorkerCtx {
             endpoint: args.endpoint.clone(),
             namespace: args.namespace.clone(),
@@ -245,7 +250,6 @@ pub(super) async fn run(args: FleetArgs) -> Result {
             online_workers: Arc::clone(&online_workers),
             rtx_online: Arc::clone(&rtx_online),
         };
-        let profile = profile.clone();
         worker_tasks.spawn(async move {
             run_sim_worker(profile, ctx).await;
         });
@@ -304,7 +308,7 @@ pub(super) async fn run(args: FleetArgs) -> Result {
         let round_result = if drill {
             run_failover_round(&args, &tokens, &pause_tx, &rtx_online).await
         } else {
-            run_standard_round(&args, &tokens, round).await
+            run_standard_round(&args, &tokens, round, daemon_mode).await
         };
 
         match round_result {
@@ -356,9 +360,14 @@ pub(super) async fn run(args: FleetArgs) -> Result {
             break;
         }
 
+        let next_wait = if daemon_mode && !drill {
+            args.interval / 4
+        } else {
+            args.interval
+        };
         tokio::select! {
             _ = &mut stop_signal => break,
-            _ = tokio::time::sleep(args.interval) => {}
+            _ = tokio::time::sleep(next_wait) => {}
         }
     }
 
@@ -411,8 +420,18 @@ async fn connect_client(args: &FleetArgs, tokens: &TokenSource) -> Result<Execut
     Ok(client)
 }
 
-async fn run_standard_round(args: &FleetArgs, tokens: &TokenSource, round: u64) -> Result<u64> {
+async fn run_standard_round(
+    args: &FleetArgs,
+    tokens: &TokenSource,
+    round: u64,
+    stagger: bool,
+) -> Result<u64> {
     let mut client = connect_client(args, tokens).await?;
+    let gap = if stagger {
+        args.interval / 4
+    } else {
+        Duration::ZERO
+    };
 
     let llm_out = run_durable_json(
         &mut client,
@@ -422,6 +441,9 @@ async fn run_standard_round(args: &FleetArgs, tokens: &TokenSource, round: u64) 
     .await?;
     if llm_out.get("worker").and_then(Value::as_str).is_none() {
         return Err("llm.vllm.chat.v1 output missing worker field".into());
+    }
+    if !gap.is_zero() {
+        tokio::time::sleep(gap).await;
     }
 
     let chunks = run_streaming_invoke(
@@ -433,6 +455,9 @@ async fn run_standard_round(args: &FleetArgs, tokens: &TokenSource, round: u64) 
     if chunks != 4 {
         return Err(format!("robotics.smolvla.v1 expected 4 streamed chunks, got {chunks}").into());
     }
+    if !gap.is_zero() {
+        tokio::time::sleep(gap).await;
+    }
 
     let img_out = run_durable_json(
         &mut client,
@@ -442,6 +467,9 @@ async fn run_standard_round(args: &FleetArgs, tokens: &TokenSource, round: u64) 
     .await?;
     if img_out.get("workflow").and_then(Value::as_str) != Some("flux-dev") {
         return Err("image.comfyui.v1 output missing workflow=flux-dev".into());
+    }
+    if !gap.is_zero() {
+        tokio::time::sleep(gap).await;
     }
 
     let vis_out = run_ephemeral_json(

@@ -545,6 +545,9 @@ pub(crate) async fn run(args: ServeArgs, json_logs: bool) -> Result<()> {
         auth_portal_url: console_config
             .as_ref()
             .and_then(|c| c.auth_portal_url.clone()),
+        public_demo_namespace: console_config
+            .as_ref()
+            .and_then(|c| c.public_demo_namespace.clone()),
         revocation_sync_ok,
         settings_path,
     };

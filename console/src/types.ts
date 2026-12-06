@@ -38,6 +38,7 @@ export interface InfoResponse {
   auth_enabled: boolean;
   auth_portal_url?: string | null;
   public_endpoint?: string | null;
+  public_demo_namespace?: string | null;
   grpc_enabled: boolean;
 }
 
@@ -72,6 +73,7 @@ export interface ConsoleScopeSummary {
   is_operator: boolean;
   namespace: string;
   subject: string;
+  read_only?: boolean;
 }
 
 export interface OverviewResponse {

@@ -116,6 +116,7 @@ jobs:
           SHA_TAG: ${{ needs.build-images.outputs.sha_tag }}
           DEMO_GUEST_ENABLED: ${{ vars.ANYSERVE_AUTH_GUEST_ENABLED || '' }}
           DEMO_FLEET_ENABLED: ${{ vars.ANYSERVE_DEMO_FLEET_ENABLED || '' }}
+          DEMO_PUBLIC_NAMESPACE: ${{ vars.ANYSERVE_CONSOLE_PUBLIC_DEMO_NAMESPACE || '' }}
         run: |
           set -euo pipefail
           if [[ -z "${VPS_HOST}" || -z "${VPS_SSH_KEY}" ]]; then
@@ -155,6 +156,7 @@ jobs:
           read -r ANYSERVE_DEMO_FLEET_IMAGE
           read -r DEMO_GUEST_ENABLED
           read -r DEMO_FLEET_ENABLED
+          read -r DEMO_PUBLIC_NAMESPACE
           read -r GHCR_USER
           read -r GHCR_TOKEN
           printf '%s\n' "${GHCR_TOKEN}" | docker login ghcr.io -u "${GHCR_USER}" --password-stdin
@@ -168,6 +170,9 @@ jobs:
 
           if [[ -n "${DEMO_GUEST_ENABLED}" ]]; then
             export ANYSERVE_AUTH_GUEST_ENABLED="${DEMO_GUEST_ENABLED}"
+          fi
+          if [[ -n "${DEMO_PUBLIC_NAMESPACE}" ]]; then
+            export ANYSERVE_CONSOLE_PUBLIC_DEMO_NAMESPACE="${DEMO_PUBLIC_NAMESPACE}"
           fi
 
           profile_args=()
@@ -222,12 +227,13 @@ jobs:
           docker image prune -f --filter "until=168h" >/dev/null || true
           REMOTE
 
-          printf '%s\n%s\n%s\n%s\n%s\n%s\n%s\n' \
+          printf '%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n' \
             "${IMAGE_REPO}:${SHA_TAG}" \
             "${IMAGE_REPO}-auth-github:${SHA_TAG}" \
             "${IMAGE_REPO}-demo-fleet:${SHA_TAG}" \
             "${DEMO_GUEST_ENABLED}" \
             "${DEMO_FLEET_ENABLED}" \
+            "${DEMO_PUBLIC_NAMESPACE}" \
             "${GHCR_USER}" \
             "${GHCR_TOKEN}" \
             | ssh "${ssh_opts[@]}" "${vps_user}@${VPS_HOST}" '/opt/anyserve/.rollout.sh'

@@ -63,6 +63,7 @@ pub(super) const DEFAULT_SIGNING_KEYS_ENV: &str = anyserve_core::auth::SIGNING_K
 pub(super) const DEFAULT_REVOCATION_URL_ENV: &str = "ANYSERVE_AUTH_REVOCATION_URL";
 pub(super) const PUBLIC_ENDPOINT_ENV: &str = "ANYSERVE_PUBLIC_ENDPOINT";
 pub(super) const CONSOLE_AUTH_PORTAL_URL_ENV: &str = "ANYSERVE_CONSOLE_AUTH_PORTAL_URL";
+pub(super) const CONSOLE_PUBLIC_DEMO_NAMESPACE_ENV: &str = "ANYSERVE_CONSOLE_PUBLIC_DEMO_NAMESPACE";
 pub(super) const MEMORY_LIMIT_MB_ENV: &str = "ANYSERVE_MEMORY_LIMIT_MB";
 pub(super) const JOURNAL_MAX_BYTES_ENV: &str = "ANYSERVE_JOURNAL_MAX_BYTES";
 pub(super) const MIN_JOURNAL_MAX_BYTES: u64 = 65_536;
@@ -254,6 +255,7 @@ pub(super) struct ServeConsoleConfigFile {
     allowed_origins: Vec<String>,
     public_endpoint: Option<String>,
     auth_portal_url: Option<String>,
+    public_demo_namespace: Option<String>,
 }
 
 pub(crate) fn nonempty_trimmed(value: Option<String>) -> Option<String> {
@@ -292,6 +294,16 @@ impl ServeConsoleConfigFile {
                 "console auth_portal_url must use http:// or https:// scheme (got '{url}')"
             );
         }
+        let public_demo_namespace = nonempty_trimmed(env(CONSOLE_PUBLIC_DEMO_NAMESPACE_ENV))
+            .or_else(|| nonempty_trimmed(self.public_demo_namespace));
+        if let Some(ref ns) = public_demo_namespace {
+            anyserve_core::auth::validate_namespace(ns).map_err(|status| {
+                anyhow::anyhow!(
+                    "console public_demo_namespace invalid: {}",
+                    status.message()
+                )
+            })?;
+        }
 
         Ok(Some(ServeConsoleConfig {
             listen: self
@@ -300,6 +312,7 @@ impl ServeConsoleConfigFile {
             allowed_origins: self.allowed_origins,
             public_endpoint,
             auth_portal_url,
+            public_demo_namespace,
         }))
     }
 }
