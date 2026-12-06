@@ -1,0 +1,55 @@
+---
+title: Architecture
+description: Understand outbound-only NAT traversal, ephemeral Invoke vs durable Submit, and PostgreSQL v6 sharded HA.
+---
+
+AnyServe separates control-plane routing from worker compute. Clients and workers both open outbound connections to the control plane over HTTP/2 gRPC or WebSocket (`wss://`), so GPUs, workstations, and robots behind home or corporate NAT never expose an inbound port.
+
+## Outbound-only control plane
+
+<figure class="media-frame">
+  <img src="/anyserve/assets/architecture-overview.svg" alt="AnyServe outbound-only architecture connecting clients and NAT-behind workers through a single Rust control plane and pluggable journal" />
+  <figcaption class="media-caption">Clients and outbound workers both dial into a single Rust binary. Model weights and inference engines stay on worker machines.</figcaption>
+</figure>
+
+The control plane runs four subsystems inside one binary:
+
+1. **Ingress and auth**: Serves native HTTP/2 gRPC on `:50052` and HTTP, WebSocket (`/ws/v2/*`), and the embedded React Console on `:3001`. Token and HMAC `asv1.` verification runs over lock-free `ArcSwap` config snapshots.
+2. **In-memory scheduler**: Matches jobs to live worker sessions using interface name, namespace isolation, required and preferred attributes, resource capacity slots, ordered `pool_tiers` with automatic spillover, `affinity_key` sticky placement, `fairness_key` round-robin queues, and `concurrency_key` serialization.
+3. **Bounded streaming engine**: Multiplexes full-duplex binary frames over a 4 MiB per-stream credit window with coalesced `Ack` batching so fast producers never exhaust control-plane memory.
+4. **Pluggable durable recovery journal**: Writes durable job state to SQLite WAL (`libsqlite3-sys`, `PRAGMA synchronous = FULL`), PostgreSQL v6 (fenced multi-shard HA), or Cloudflare Durable Object SQLite plus R2.
+
+Workers keep all model weights, CUDA runtimes, and application dependencies. A home RTX 4090, an office Mac Studio, a Jetson Orin robot arm, and a cloud spot A100 can serve the same interface under different pools, with spillover shifting load to cloud capacity only when local GPUs saturate or disconnect.
+
+## Ephemeral Invoke vs durable Submit
+
+AnyServe exposes two execution primitives so callers pay for disk durability only when they need crash recovery.
+
+<figure class="media-frame">
+  <img src="/anyserve/assets/execution-lifecycle.svg" alt="Sequence diagram comparing zero-disk ephemeral Invoke streaming against 2-fsync durable Submit with AcceptAndStart" />
+  <figcaption class="media-caption">Invoke executes in memory with zero disk writes and instant drop cancellation. Submit persists to SQLite WAL in two serial fsyncs while preserving PRAGMA synchronous = FULL.</figcaption>
+</figure>
+
+- **`Invoke` (ephemeral streaming)**: Runs entirely in memory with zero journal writes. Calling `invoke` or `invoke_stream` assigns work directly to an idle worker via reservoir power-of-two-choices (P2C) sampling, relays zero-copy `Bytes` frames in both directions, and sends an immediate `Cancel` to the worker if the caller drops the stream. Measured at `16,896 req/s` (`C=64`) buffered and `6,838 req/s` (`C=16`, `74.7 MiB` RSS) streaming `64 x 1 KiB` frames on `v0.8.0`.
+- **`Submit` (durable recovery)**: Assigns a caller-supplied or generated `job_id`, enforces `(namespace, job_id)` idempotency, and persists job state before acknowledging acceptance. When an idle worker is ready on arrival, `v0.8.0` fuses acceptance and the first attempt lease into one atomic `AcceptAndStart` SQLite commit (`attempt_count = 1`), cutting the durable hot path from 3 serial fsyncs to 2 (`1,175 req/s` and `13.58 ms` p50 with `PRAGMA synchronous = FULL`). If the control plane crashes after the first fsync, recovery reloads the open job and retries within its attempt budget.
+
+At-least-once retries apply only before output bytes reach the caller. Once a streaming attempt exposes output, a mid-stream failure fails fast with `output_interrupted` rather than splicing two partial attempts.
+
+## High availability and multi-shard scale-out
+
+Single-node deployments use local SQLite WAL with zero external dependencies. Multi-replica deployments switch the journal backend to PostgreSQL v6 and scale either as one active-standby leader pair or across `S` virtual shards behind stateless `anyserve gateway` nodes.
+
+<figure class="media-frame">
+  <img src="/anyserve/assets/ha-sharding-architecture.svg" alt="Multi-shard HA architecture with stateless anyserve gateway, active and standby shard leaders, optional Redis or NATS watch relay, and PostgreSQL v6 lease fencing" />
+  <figcaption class="media-caption">Each namespace hashes deterministically to one virtual shard. PostgreSQL row-lock fencing guarantees at most one active writer per shard.</figcaption>
+</figure>
+
+### Five safety invariants
+
+1. **Deterministic namespace sharding**: Each authenticated `Principal.namespace` maps to `shard_id = xxhash3_64(namespace) % S` (`S = 1` for single-leader HA, `S = 16` or `64` for multi-shard clusters). Untrusted headers or lease prefixes never override shard routing.
+2. **PostgreSQL row-lock fencing without renewal starvation**: Every shard leader acquires `scheduler_lease(shard_id)` with `SELECT ... FOR UPDATE`, bumping a monotonic `generation`. Every durable write batch executes as a single SQL statement locked with `FOR KEY SHARE` on the matching `(shard_id, holder_id, generation)`. Because `FOR KEY SHARE` conflicts with standby takeover (`FOR UPDATE`) but never conflicts with the leader's own `FOR NO KEY UPDATE` heartbeat renewal, heavy writes never starve lease renewal.
+3. **Local monotonic self-fencing**: Each shard tracks a local monotonic `LeaseDeadline` (`CLOCK_BOOTTIME` on Linux, `CLOCK_MONOTONIC` on macOS, `GetTickCount64` on Windows) minus a clock-skew safety margin. If the deadline expires during a VM pause or network partition, the leader fences itself locally and aborts open streams with `UNAVAILABLE` before serving another RPC.
+4. **Stateless gateway and optional watch relay**: `anyserve gateway` caches `shard_id` routes from PostgreSQL, pools HTTP/2 channels per shard leader, coalesces multiple client `Watch` streams into one upstream stream per gateway, and optionally fans out live watch events over Redis or NATS while keeping PostgreSQL as the sole durable source of truth.
+5. **Minimal-churn rebalancing and offline resharding**: Adding or losing a control-plane replica triggers deterministic incremental shard handoffs bounded to the information-theoretic minimum move count with zero ping-pong. Changing virtual shard count `S` runs cleanly inside a maintenance window via `anyserve db reshard`.
+
+For full lock SQL, wire retry classes, and schema v6 migration steps, read [HA architecture](https://github.com/anyserve/anyserve/blob/main/docs/ha-architecture.md) and the [distributed sharding design](https://github.com/anyserve/anyserve/blob/main/docs/distributed-sharding-design.md).

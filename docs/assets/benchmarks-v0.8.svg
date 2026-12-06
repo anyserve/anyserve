@@ -1,0 +1,108 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 580" width="1200" height="580" role="img" aria-label="AnyServe v0.8.0 five-round alternating A/B benchmark gains">
+  <defs>
+    <linearGradient id="bg4" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#090E1A"/>
+      <stop offset="100%" stop-color="#111827"/>
+    </linearGradient>
+    <linearGradient id="barCyan" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#0284C7"/>
+      <stop offset="100%" stop-color="#38BDF8"/>
+    </linearGradient>
+    <linearGradient id="barGreen" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#059669"/>
+      <stop offset="100%" stop-color="#34D399"/>
+    </linearGradient>
+    <linearGradient id="barViolet" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#7C3AED"/>
+      <stop offset="100%" stop-color="#A78BFA"/>
+    </linearGradient>
+    <style>
+      .sans { font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+    </style>
+  </defs>
+
+  <rect x="0" y="0" width="1200" height="580" rx="18" fill="url(#bg4)"/>
+  <rect x="1" y="1" width="1198" height="578" rx="17" fill="none" stroke="#1E293B" stroke-width="2"/>
+
+  <!-- Header -->
+  <text x="40" y="48" class="sans" font-size="22" font-weight="700" fill="#F8FAFC">AnyServe v0.8.0 Benchmarks  (5-Round Alternating A/B, 0 Errors)</text>
+  <text x="40" y="72" class="sans" font-size="13.5" fill="#94A3B8">16-vCPU Intel Xeon 8259CL, Linux 6.14, rustc 1.92.0, SQLite WAL with PRAGMA synchronous = FULL. Base: 6f2af91 vs. v0.8.0: 0ad45ef.</text>
+
+  <!-- Legend -->
+  <rect x="860" y="34" width="14" height="14" rx="3" fill="#334155"/>
+  <text x="882" y="46" class="sans" font-size="12.5" fill="#94A3B8">Before (6f2af91)</text>
+  <rect x="1000" y="34" width="14" height="14" rx="3" fill="#38BDF8"/>
+  <text x="1022" y="46" class="sans" font-size="12.5" font-weight="600" fill="#F8FAFC">v0.8.0 (0ad45ef)</text>
+
+  <!-- CARD 1: S1-c64 Throughput -->
+  <rect x="40" y="102" width="546" height="196" rx="14" fill="#0F172A" stroke="#1E293B" stroke-width="1.5"/>
+  <text x="64" y="134" class="sans" font-size="15.5" font-weight="700" fill="#F8FAFC">S1 Invoke-Buffered (C=64)  Throughput</text>
+  <rect x="470" y="114" width="92" height="26" rx="13" fill="#0C2D48" stroke="#38BDF8" stroke-opacity="0.6"/>
+  <text x="516" y="131" text-anchor="middle" class="mono" font-size="12.5" font-weight="700" fill="#38BDF8">+56.3%</text>
+
+  <text x="64" y="172" class="mono" font-size="12" fill="#94A3B8">Before</text>
+  <rect x="130" y="156" width="230" height="24" rx="5" fill="#334155"/>
+  <text x="372" y="173" class="mono" font-size="13" fill="#CBD5E1">10,809 req/s  (p50 5.80 ms)</text>
+
+  <text x="64" y="216" class="mono" font-size="12" font-weight="700" fill="#38BDF8">v0.8.0</text>
+  <rect x="130" y="200" width="308" height="24" rx="5" fill="url(#barCyan)"/>
+  <text x="448" y="217" class="mono" font-size="13" font-weight="700" fill="#F8FAFC">16,896 req/s</text>
+
+  <text x="64" y="256" class="sans" font-size="12" fill="#94A3B8">p50: 5.80 ms -&gt; 3.69 ms (-36.4%)   |   S1-c16 max: 98.3 -&gt; 6.1 ms (-93.8%)</text>
+  <text x="64" y="276" class="mono" font-size="11" fill="#64748B">Limiter now: HTTP/2 framing across ~13.9 / 16 vCPUs</text>
+
+  <!-- CARD 2: S2-c16 RSS -->
+  <rect x="614" y="102" width="546" height="196" rx="14" fill="#0F172A" stroke="#1E293B" stroke-width="1.5"/>
+  <text x="638" y="134" class="sans" font-size="15.5" font-weight="700" fill="#F8FAFC">S2 Invoke-Stream (C=16)  Control-Plane RSS</text>
+  <rect x="1038" y="114" width="98" height="26" rx="13" fill="#0A2E24" stroke="#34D399" stroke-opacity="0.6"/>
+  <text x="1087" y="131" text-anchor="middle" class="mono" font-size="12.5" font-weight="700" fill="#34D399">-82.4%</text>
+
+  <text x="638" y="172" class="mono" font-size="12" fill="#94A3B8">Before</text>
+  <rect x="704" y="156" width="340" height="24" rx="5" fill="#475569"/>
+  <text x="1054" y="173" class="mono" font-size="13" fill="#CBD5E1">423.4 MiB</text>
+
+  <text x="638" y="216" class="mono" font-size="12" font-weight="700" fill="#34D399">v0.8.0</text>
+  <rect x="704" y="200" width="60" height="24" rx="5" fill="url(#barGreen)"/>
+  <text x="776" y="217" class="mono" font-size="13" font-weight="700" fill="#F8FAFC">74.7 MiB  (5.7x lower memory)</text>
+
+  <text x="638" y="256" class="sans" font-size="12" fill="#94A3B8">Throughput: 5,848 -&gt; 6,838 req/s (+16.9%)   |   CP CPU: -8.7%</text>
+  <text x="638" y="276" class="mono" font-size="11" fill="#64748B">LogEntry 176B -&gt; 72B, 0B VecDeque retention, coalesced Acks</text>
+
+  <!-- CARD 3: S3-c16 Durable Throughput -->
+  <rect x="40" y="324" width="546" height="196" rx="14" fill="#0F172A" stroke="#1E293B" stroke-width="1.5"/>
+  <text x="64" y="356" class="sans" font-size="15.5" font-weight="700" fill="#F8FAFC">S3 Submit-Durable (C=16, FULL Sync)</text>
+  <rect x="470" y="336" width="92" height="26" rx="13" fill="#231942" stroke="#A78BFA" stroke-opacity="0.7"/>
+  <text x="516" y="353" text-anchor="middle" class="mono" font-size="12.5" font-weight="700" fill="#C4B5FD">+74.1%</text>
+
+  <text x="64" y="394" class="mono" font-size="12" fill="#94A3B8">Before</text>
+  <rect x="130" y="378" width="206" height="24" rx="5" fill="#334155"/>
+  <text x="348" y="395" class="mono" font-size="13" fill="#CBD5E1">675 req/s  (p50 22.49 ms)</text>
+
+  <text x="64" y="438" class="mono" font-size="12" font-weight="700" fill="#C4B5FD">v0.8.0</text>
+  <rect x="130" y="422" width="310" height="24" rx="5" fill="url(#barViolet)"/>
+  <text x="450" y="439" class="mono" font-size="13" font-weight="700" fill="#F8FAFC">1,175 req/s</text>
+
+  <text x="64" y="478" class="sans" font-size="12" fill="#94A3B8">p50: 22.49 -&gt; 13.58 ms (-39.6%, ~95% of 12.9 ms raw fdatasync floor)</text>
+  <text x="64" y="498" class="mono" font-size="11" fill="#64748B">Atomic AcceptAndStart (3 -&gt; 2 fsyncs) + direct libsqlite3-sys writer</text>
+
+  <!-- CARD 4: S3-c16 Tail Latency -->
+  <rect x="614" y="324" width="546" height="196" rx="14" fill="#0F172A" stroke="#1E293B" stroke-width="1.5"/>
+  <text x="638" y="356" class="sans" font-size="15.5" font-weight="700" fill="#F8FAFC">S3 Submit-Durable (C=16)  p99 Tail Latency</text>
+  <rect x="1038" y="336" width="98" height="26" rx="13" fill="#0A2E24" stroke="#34D399" stroke-opacity="0.6"/>
+  <text x="1087" y="353" text-anchor="middle" class="mono" font-size="12.5" font-weight="700" fill="#34D399">-64.7%</text>
+
+  <text x="638" y="394" class="mono" font-size="12" fill="#94A3B8">Before</text>
+  <rect x="704" y="378" width="330" height="24" rx="5" fill="#475569"/>
+  <text x="1044" y="395" class="mono" font-size="13" fill="#CBD5E1">48.03 ms</text>
+
+  <text x="638" y="438" class="mono" font-size="12" font-weight="700" fill="#34D399">v0.8.0</text>
+  <rect x="704" y="422" width="116" height="24" rx="5" fill="url(#barGreen)"/>
+  <text x="832" y="439" class="mono" font-size="13" font-weight="700" fill="#F8FAFC">16.96 ms  (max 66.1 -&gt; 23.8 ms)</text>
+
+  <text x="638" y="478" class="sans" font-size="12" fill="#94A3B8">Eliminated synchronous wal_autocheckpoint=4000 stalls and 1 ms sleep jitter</text>
+  <text x="638" y="498" class="mono" font-size="11" fill="#64748B">Mean batch size: 15.96 / 16 concurrent clients  |  Async PASSIVE WAL</text>
+
+  <!-- Footer -->
+  <text x="40" y="555" class="mono" font-size="11.5" fill="#64748B">Reproduce: ./bench/load/run.sh --cases S1-c16,S1-c64,S2-c16,S3-c16 --duration 10s --warmup 3s --repeat 2   |   1,847,394 requests, 0 errors</text>
+</svg>

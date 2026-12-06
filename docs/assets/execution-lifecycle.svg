@@ -1,0 +1,134 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 560" width="1200" height="560" role="img" aria-label="AnyServe Invoke streaming and Submit durable execution lifecycles">
+  <defs>
+    <linearGradient id="bg3" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#090E1A"/>
+      <stop offset="100%" stop-color="#111827"/>
+    </linearGradient>
+    <marker id="aCyan" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M 1 1 L 9 5 L 1 9 z" fill="#38BDF8"/>
+    </marker>
+    <marker id="aGreen" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M 1 1 L 9 5 L 1 9 z" fill="#34D399"/>
+    </marker>
+    <marker id="aViolet" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M 1 1 L 9 5 L 1 9 z" fill="#A78BFA"/>
+    </marker>
+    <style>
+      .sans { font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+    </style>
+  </defs>
+
+  <rect x="0" y="0" width="1200" height="560" rx="18" fill="url(#bg3)"/>
+  <rect x="1" y="1" width="1198" height="558" rx="17" fill="none" stroke="#1E293B" stroke-width="2"/>
+
+  <text x="40" y="48" class="sans" font-size="22" font-weight="700" fill="#F8FAFC">Two Execution Primitives: Ephemeral Invoke vs. Durable Submit</text>
+  <text x="40" y="72" class="sans" font-size="13.5" fill="#94A3B8">Low-latency full-duplex streaming with zero disk writes on the left; crash-safe 2-fsync SQLite WAL durability on the right.</text>
+
+  <!-- LEFT PANEL: INVOKE -->
+  <rect x="36" y="102" width="548" height="424" rx="14" fill="#0F172A" stroke="#38BDF8" stroke-opacity="0.55" stroke-width="1.5"/>
+  <rect x="36" y="102" width="548" height="40" rx="14" fill="#0F2942"/>
+  <rect x="36" y="126" width="548" height="16" fill="#0F2942"/>
+  <text x="58" y="128" class="sans" font-size="14.5" font-weight="700" fill="#F8FAFC">Invoke  (Ephemeral Streaming  |  16,896 req/s C=64)</text>
+
+  <!-- Swimlane headers left -->
+  <rect x="64" y="156" width="110" height="28" rx="6" fill="#162033" stroke="#283548"/>
+  <text x="119" y="174" text-anchor="middle" class="mono" font-size="11.5" font-weight="700" fill="#38BDF8">Client</text>
+
+  <rect x="255" y="156" width="120" height="28" rx="6" fill="#162033" stroke="#283548"/>
+  <text x="315" y="174" text-anchor="middle" class="mono" font-size="11.5" font-weight="700" fill="#F8FAFC">Control Plane</text>
+
+  <rect x="448" y="156" width="110" height="28" rx="6" fill="#102520" stroke="#1E463A"/>
+  <text x="503" y="174" text-anchor="middle" class="mono" font-size="11.5" font-weight="700" fill="#34D399">Worker</text>
+
+  <!-- Lifelines left -->
+  <line x1="119" y1="184" x2="119" y2="452" stroke="#1E293B" stroke-width="2"/>
+  <line x1="315" y1="184" x2="315" y2="452" stroke="#1E293B" stroke-width="2"/>
+  <line x1="503" y1="184" x2="503" y2="452" stroke="#1E293B" stroke-width="2"/>
+
+  <!-- Steps left -->
+  <line x1="119" y1="214" x2="307" y2="214" stroke="#38BDF8" stroke-width="2" marker-end="url(#aCyan)"/>
+  <text x="213" y="206" text-anchor="middle" class="mono" font-size="11" fill="#E2E8F0">Invoke(Start + Input)</text>
+
+  <line x1="315" y1="248" x2="495" y2="248" stroke="#34D399" stroke-width="2" marker-end="url(#aGreen)"/>
+  <text x="405" y="240" text-anchor="middle" class="mono" font-size="11" fill="#6EE7B7">Assign (direct P2C)</text>
+
+  <line x1="503" y1="286" x2="323" y2="286" stroke="#34D399" stroke-width="2" marker-end="url(#aGreen)"/>
+  <text x="413" y="278" text-anchor="middle" class="mono" font-size="11" fill="#E2E8F0">Frame 1..N (zero-copy Bytes)</text>
+
+  <line x1="315" y1="318" x2="127" y2="318" stroke="#38BDF8" stroke-width="2" marker-end="url(#aCyan)"/>
+  <text x="221" y="310" text-anchor="middle" class="mono" font-size="11" fill="#7DD3FC">Output events (LogEntry 72B)</text>
+
+  <line x1="315" y1="354" x2="495" y2="354" stroke="#38BDF8" stroke-width="2" stroke-dasharray="5 3" marker-end="url(#aCyan)"/>
+  <text x="405" y="346" text-anchor="middle" class="mono" font-size="11" fill="#94A3B8">Coalesced Ack(up_to_seq)</text>
+
+  <line x1="503" y1="392" x2="323" y2="392" stroke="#34D399" stroke-width="2" marker-end="url(#aGreen)"/>
+  <text x="413" y="384" text-anchor="middle" class="mono" font-size="11" fill="#6EE7B7">Finish(outputs)</text>
+
+  <line x1="315" y1="426" x2="127" y2="426" stroke="#38BDF8" stroke-width="2" marker-end="url(#aCyan)"/>
+  <text x="221" y="418" text-anchor="middle" class="mono" font-size="11" fill="#34D399">Finished + 0B VecDeque compact</text>
+
+  <!-- Left footer callout -->
+  <rect x="56" y="464" width="508" height="46" rx="8" fill="#0B1324" stroke="#1E3A5F"/>
+  <text x="72" y="484" class="sans" font-size="12" font-weight="600" fill="#38BDF8">Zero disk I/O  |  Drop stream = instant Cancel to worker</text>
+  <text x="72" y="501" class="sans" font-size="11.5" fill="#94A3B8">Bounded 4 MiB credit window prevents fast producers from OOMing slow consumers.</text>
+
+  <!-- RIGHT PANEL: SUBMIT -->
+  <rect x="616" y="102" width="548" height="424" rx="14" fill="#0F172A" stroke="#A78BFA" stroke-opacity="0.6" stroke-width="1.5"/>
+  <rect x="616" y="102" width="548" height="40" rx="14" fill="#231942"/>
+  <rect x="616" y="126" width="548" height="16" fill="#231942"/>
+  <text x="638" y="128" class="sans" font-size="14.5" font-weight="700" fill="#F8FAFC">Submit  (Durable SQLite FULL  |  1,175 req/s  |  2 Fsyncs)</text>
+
+  <!-- Swimlane headers right -->
+  <rect x="636" y="156" width="96" height="28" rx="6" fill="#162033" stroke="#283548"/>
+  <text x="684" y="174" text-anchor="middle" class="mono" font-size="11" font-weight="700" fill="#38BDF8">Client</text>
+
+  <rect x="762" y="156" width="114" height="28" rx="6" fill="#162033" stroke="#283548"/>
+  <text x="819" y="174" text-anchor="middle" class="mono" font-size="11" font-weight="700" fill="#F8FAFC">Control Plane</text>
+
+  <rect x="906" y="156" width="110" height="28" rx="6" fill="#1E1838" stroke="#4C3B80"/>
+  <text x="961" y="174" text-anchor="middle" class="mono" font-size="11" font-weight="700" fill="#C4B5FD">SQLite Writer</text>
+
+  <rect x="1046" y="156" width="96" height="28" rx="6" fill="#102520" stroke="#1E463A"/>
+  <text x="1094" y="174" text-anchor="middle" class="mono" font-size="11" font-weight="700" fill="#34D399">Worker</text>
+
+  <!-- Lifelines right -->
+  <line x1="684" y1="184" x2="684" y2="452" stroke="#1E293B" stroke-width="2"/>
+  <line x1="819" y1="184" x2="819" y2="452" stroke="#1E293B" stroke-width="2"/>
+  <line x1="961" y1="184" x2="961" y2="452" stroke="#1E293B" stroke-width="2"/>
+  <line x1="1094" y1="184" x2="1094" y2="452" stroke="#1E293B" stroke-width="2"/>
+
+  <!-- Steps right -->
+  <line x1="684" y1="214" x2="811" y2="214" stroke="#38BDF8" stroke-width="2" marker-end="url(#aCyan)"/>
+  <text x="747" y="206" text-anchor="middle" class="mono" font-size="10.5" fill="#E2E8F0">Submit(job_id)</text>
+
+  <!-- Fsync 1 box -->
+  <rect x="796" y="228" width="194" height="34" rx="6" fill="#2A1D4D" stroke="#A78BFA"/>
+  <text x="893" y="242" text-anchor="middle" class="mono" font-size="10.5" font-weight="700" fill="#F8FAFC">Fsync #1: AcceptAndStart</text>
+  <text x="893" y="256" text-anchor="middle" class="mono" font-size="9.5" fill="#C4B5FD">attempt_count=1 (atomic)</text>
+
+  <line x1="819" y1="286" x2="692" y2="286" stroke="#38BDF8" stroke-width="2" marker-end="url(#aCyan)"/>
+  <text x="755" y="278" text-anchor="middle" class="mono" font-size="10.5" fill="#7DD3FC">Accepted</text>
+
+  <line x1="819" y1="286" x2="1086" y2="286" stroke="#34D399" stroke-width="2" marker-end="url(#aGreen)"/>
+  <text x="1028" y="278" text-anchor="middle" class="mono" font-size="10.5" fill="#6EE7B7">Assign</text>
+
+  <line x1="1094" y1="336" x2="827" y2="336" stroke="#34D399" stroke-width="2" marker-end="url(#aGreen)"/>
+  <text x="1028" y="328" text-anchor="middle" class="mono" font-size="10.5" fill="#6EE7B7">Finish(result)</text>
+
+  <!-- Fsync 2 box -->
+  <rect x="796" y="354" width="194" height="34" rx="6" fill="#2A1D4D" stroke="#A78BFA"/>
+  <text x="893" y="368" text-anchor="middle" class="mono" font-size="10.5" font-weight="700" fill="#F8FAFC">Fsync #2: Terminal</text>
+  <text x="893" y="382" text-anchor="middle" class="mono" font-size="9.5" fill="#C4B5FD">group commit + async WAL</text>
+
+  <line x1="819" y1="416" x2="692" y2="416" stroke="#38BDF8" stroke-width="2" marker-end="url(#aCyan)"/>
+  <text x="755" y="408" text-anchor="middle" class="mono" font-size="10.5" fill="#34D399">Watch: Finished</text>
+
+  <line x1="819" y1="416" x2="1086" y2="416" stroke="#A78BFA" stroke-width="2" stroke-dasharray="5 3" marker-end="url(#aViolet)"/>
+  <text x="1028" y="408" text-anchor="middle" class="mono" font-size="10.5" fill="#C4B5FD">AttemptFinished</text>
+
+  <!-- Right footer callout -->
+  <rect x="636" y="464" width="508" height="46" rx="8" fill="#161229" stroke="#4C3B80"/>
+  <text x="650" y="484" class="sans" font-size="11.2" font-weight="600" fill="#C4B5FD">synchronous = FULL preserved  |  13.58 ms p50 (~95% of fdatasync floor)</text>
+  <text x="650" y="501" class="sans" font-size="11.5" fill="#94A3B8">Crash after Fsync #1 recovers attempt_count=1 and retries within budget.</text>
+</svg>

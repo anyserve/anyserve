@@ -3,6 +3,10 @@
 > **文档状态**：Round 1–4 收敛方案已落地，并通过 workspace、PostgreSQL、Redis、NATS 和多进程 Chaos 验证。
 > **适用对象**：负责实现与验收 Anyserve 多主分片及无状态网关的工程团队。
 
+<p align="center">
+  <img src="assets/ha-sharding-architecture.svg" alt="AnyServe multi-shard HA and stateless gateway topology" width="100%" />
+</p>
+
 ---
 
 ## 1. 已拍板的范围、非目标与关键不变量

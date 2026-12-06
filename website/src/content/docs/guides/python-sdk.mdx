@@ -1,9 +1,9 @@
 ---
 title: Python SDK
-description: Build outbound Python workers and sync/async clients with anyserve-runtime.
+description: Build outbound Python workers and sync or async clients with anyserve-runtime.
 ---
 
-Install `anyserve-runtime` (Python 3.10+):
+Install `anyserve-runtime` (Python 3.10 or newer):
 
 ```bash
 pip install anyserve-runtime
@@ -11,7 +11,7 @@ pip install anyserve-runtime
 
 ## Client
 
-`AnyserveClient` (sync) and `AsyncAnyserveClient` (`asyncio`) resolve endpoints from `endpoint=` -> `ANYSERVE_ENDPOINT` -> `http://127.0.0.1:50052` (supports `http(s)://`, `ws(s)://`, or comma-separated leader lists), tokens from `token=` -> `ANYSERVE_TOKEN`, and namespaces from `namespace=` -> `ANYSERVE_NAMESPACE` -> `"default"`.
+`AnyserveClient` (sync) and `AsyncAnyserveClient` (`asyncio`) resolve endpoints from `endpoint=` -> `ANYSERVE_ENDPOINT` -> `http://127.0.0.1:50052` (supporting `http://`, `https://`, `ws://`, `wss://`, or comma-separated leader lists), tokens from `token=` -> `ANYSERVE_TOKEN`, and namespaces from `namespace=` -> `ANYSERVE_NAMESPACE` -> `"default"`.
 
 ```python
 from anyserve import AnyserveClient, ExecutionOptions
@@ -32,7 +32,7 @@ out = client.call(
 | `execute(interface, inputs=b"", *, options=None)` | Terminal output objects of an ephemeral `Invoke`. |
 | `invoke(interface, inputs=b"", *, options=None)` | Live event iterator; closing cancels unfinished work. |
 | `invoke_stream(interface, *, options=None)` | Full-duplex stream with `send(data)` and `finish_input()`. |
-| `submit(interface, inputs=b"", *, job_id=None, durability="durable", conflict_policy=None, options=None)` | Durable (or ephemeral) job submission with `job_id` idempotency. |
+| `submit(interface, inputs=b"", *, job_id=None, durability="durable", conflict_policy=None, options=None)` | Durable or ephemeral job submission with `job_id` idempotency. |
 | `get(job_id)` / `list(...)` / `result(job_id)` | Inspect status, list retained jobs, or await terminal output. |
 | `watch(job_id, *, after_sequence=0)` | Stream events; closing leaves the job running. |
 | `cancel(job_id, reason=...)` | Request cooperative cancellation. |
@@ -44,11 +44,11 @@ Use `inline_object(data, metadata=None)` or `uri_object(uri, sha256=..., size_by
 | Field | Purpose |
 |---|---|
 | `required_attributes` / `preferred_attributes` | Hard and soft worker attribute placement. |
-| `required_capacity` | Resource units reserved per attempt (e.g. `{"gpu": 1}`). |
+| `required_capacity` | Resource units reserved per attempt, such as `{"gpu": 1}`. |
 | `priority` | Higher runs first (`0..3` by default). |
 | `queue_timeout_ms` / `execution_timeout_ms` / `total_timeout_ms` | Queue, per-attempt, and end-to-end deadlines. |
 | `spillover_after_ms` | Hold for preferred workers before allowing partial matches. |
-| `max_attempts` | Total attempts including the first (`0` = server default, `1` = no retries). |
+| `max_attempts` | Total attempts including the first (`0` uses server default, `1` disables retries). |
 | `affinity_key` | Bounded-load sticky routing preference. |
 | `fairness_key` | Per-key round-robin fairness within a priority level. |
 | `concurrency_key` | Cap concurrent in-flight jobs per key. |
@@ -77,7 +77,7 @@ serve(echo)  # multiplex multiple handlers: serve(h1, h2, endpoint=...)
 ```
 
 - **Streaming input**: pass `streaming_input=True` to receive an iterator of chunk dicts (`data`, `object_index`, `uri`, `metadata`, `parameter_chunk`, `object_end`).
-- **JSON codec**: pass `codec="json"` for automatic JSON encode/decode.
+- **JSON codec**: pass `codec="json"` for automatic JSON encode and decode.
 - **Retries**: raise `WorkerError("transient", retryable=True)` to reschedule; unhandled exceptions fail without retry.
 - **Graceful drain**: `SIGTERM` on the main thread triggers preemptive drain so unexposed in-flight jobs reschedule cleanly.
-- **Ready-made examples & integrations**: OpenAI/vLLM/Ollama (plus local HTTP proxy), Triton, YOLO, SmolVLA, ComfyUI custom nodes, and ROS 2 nodes are documented in [Examples](/anyserve/examples/overview/) ([anyserve.universe](https://github.com/anyserve/anyserve.universe)).
+- **Ready-made examples and integrations**: OpenAI, vLLM, Ollama (including local HTTP proxy), Triton, YOLO, SmolVLA, ComfyUI custom nodes, and ROS 2 nodes live in [Examples](/anyserve/examples/overview/) and [anyserve.universe](https://github.com/anyserve/anyserve.universe).

@@ -1,6 +1,6 @@
 ---
 title: CLI & Operations
-description: Command-line reference, health probes, and Prometheus metrics.
+description: Command-line reference, stateless gateway, database resharding, health probes, and Prometheus metrics.
 ---
 
 ## Global flags
@@ -17,6 +17,8 @@ All subcommands accept:
 | Command | Summary |
 |---|---|
 | `anyserve serve` | Start the control plane (`--config`, `--grpc-host`, `--grpc-port`, `--no-grpc`, `--console-listen`, `--public-endpoint`, `--journal`, `--ephemeral`, `--client-token`, `--worker-token`, `--auto-token`, `--memory-limit`, `--journal-max-bytes`). |
+| `anyserve gateway` | Run a stateless multi-shard gRPC gateway (`--grpc-host`, `--grpc-port`, `--peer-endpoint`, `--client-token`, `--worker-token`, `--relay-redis-url`). |
+| `anyserve db reshard` | Reassign namespaces to a new fixed virtual-shard count `S` during a stop-write maintenance window. |
 | `anyserve invoke <INTERFACE>` | Invoke an interface (`--input TEXT\|-\|@PATH`, `--json`, `--stream`, `--token`, `--namespace`, `--timeout-secs`). |
 | `anyserve job ls` | List retained jobs (`--state`, `--limit`, `--page-token`, `-o text\|json`). |
 | `anyserve job inspect <JOB_ID>` | Show full job state, attempts, metadata, and error details. |
@@ -27,14 +29,14 @@ All subcommands accept:
 
 ## Management HTTP endpoints
 
-When `--console-listen` / `[console]` is enabled:
+When `--console-listen` or `[console]` is enabled:
 
 | Endpoint | Auth | Purpose |
 |---|---|---|
 | `GET /healthz` | Public | Process liveness (`204`). |
-| `GET /readyz` | Public | Leader & journal readiness (`204` ready, `503` standby/draining; includes `X-Anyserve-Role` and `X-Anyserve-Leader` on standby). |
-| `GET /leaderz` | Public | Strict active-leader probe (`204` active leader, `503` standby/fenced). |
-| `GET /api/info` | Public | Auth requirement & optional token portal URL. |
+| `GET /readyz` | Public | Leader and journal readiness (`204` ready, `503` standby or draining; includes `X-Anyserve-Role` and `X-Anyserve-Leader` on standby). |
+| `GET /leaderz` | Public | Strict active-leader probe (`204` active leader, `503` standby or fenced). |
+| `GET /api/info` | Public | Auth requirement and optional token portal URL. |
 | `GET /metrics` | Operator only | Prometheus text exposition format. |
 | `GET/PUT /api/settings`, `POST /api/settings/reset` | Operator only | Read, update, or reset live runtime settings. |
 | `/api/overview`, `/api/jobs`, `/api/workers`, `/api/analytics/jobs` | Operator or tenant client | Console API (tenant tokens restricted to their namespace). |
@@ -42,4 +44,4 @@ When `--console-listen` / `[console]` is enabled:
 
 ## Prometheus metrics
 
-`/metrics` exports runtime gauges (retained jobs by state, interfaces, pools, live & offline workers via `anyserve_live_workers` / `anyserve_offline_workers`, byte budgets, journal status) and cumulative counters (`anyserve_jobs_submitted_total`, `anyserve_jobs_completed_total`, `anyserve_attempts_started_total`, `anyserve_auth_rejections_total`, `anyserve_auth_revocation_sync_ok`, `anyserve_auth_revocation_last_sync_age_seconds`).
+`/metrics` exports runtime gauges (retained jobs by state, interfaces, pools, live and offline workers via `anyserve_live_workers` and `anyserve_offline_workers`, byte budgets, journal status) and cumulative counters (`anyserve_jobs_submitted_total`, `anyserve_jobs_completed_total`, `anyserve_attempts_started_total`, `anyserve_auth_rejections_total`, `anyserve_auth_revocation_sync_ok`, `anyserve_auth_revocation_last_sync_age_seconds`).

@@ -1,10 +1,13 @@
 # Deployment and Recovery
 
-An execution domain runs one active in-memory scheduler backed either by a
-PostgreSQL database/schema (allowing warm standby control-plane replicas for
-automatic failover) or by a local SQLite journal in a single process. Add
-workers for execution capacity. Separate database schemas isolate domains.
-Redis is not required.
+An execution domain runs an active in-memory scheduler per virtual shard backed either by a
+PostgreSQL database schema (supporting active-standby failover and multi-shard scale-out behind
+`anyserve gateway`) or by a local SQLite journal in a single process. Add workers for execution
+capacity. Separate database schemas isolate domains. Redis is not required.
+
+<p align="center">
+  <img src="assets/architecture-overview.svg" alt="AnyServe outbound-only control plane and pluggable journal topology" width="100%" />
+</p>
 
 ## Zero-VPS Quick Tunnel
 
@@ -31,6 +34,10 @@ For public multi-user deployments where anyone signs in with **GitHub Login** to
 
 ## PostgreSQL high availability
 
+<p align="center">
+  <img src="assets/ha-sharding-architecture.svg" alt="AnyServe PostgreSQL v6 single-leader and multi-shard HA topology" width="100%" />
+</p>
+
 Replace the SQLite `[journal]` section in the server file with:
 
 ```toml
@@ -52,11 +59,11 @@ secret manager. All control-plane instances point to the same writable primary
 database and schema (connections automatically verify `pg_is_in_recovery() = false`
 so pools do not pin to demoted read-only replicas during Patroni/CNPG/RDS failover).
 PostgreSQL's own HA replication, synchronous commit policy, backups and connection
-pooling remain database responsibilities. Schema v5 (`scheduler_lease`, `jobs`,
-`objects`, `workers`, `cluster_settings`) migrates existing v3 and v4 schemas in
-place automatically; legacy v1/v2 releases must drain and recreate the schema
-before upgrading. See [HA Architecture Guide](ha-architecture.md) for the full
-fencing analysis and comparison with Redis/Raft/sharded topologies.
+pooling remain database responsibilities. Schema v6 (`cluster_config`, `cluster_nodes`,
+`scheduler_lease`, `jobs`, `objects`, `workers`, `cluster_settings`) migrates existing v3, v4,
+and v5 schemas in place automatically; legacy v1 and v2 releases must drain and recreate the
+schema before upgrading. See [HA Architecture Guide](ha-architecture.md) for the full
+fencing analysis and comparison with Redis, Raft, and sharded topologies.
 
 For Stage 1 virtual shards, start every control-plane instance with the same
 `--shards COUNT` value, for example `--shards 16`. A v5 schema upgrade creates

@@ -1,0 +1,114 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 620" width="1200" height="620" role="img" aria-label="AnyServe HA lease fencing and sharded gateway architecture">
+  <defs>
+    <linearGradient id="bg2" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#090E1A"/>
+      <stop offset="100%" stop-color="#111827"/>
+    </linearGradient>
+    <marker id="arrC" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1 L 9 5 L 1 9 z" fill="#38BDF8"/>
+    </marker>
+    <marker id="arrG" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1 L 9 5 L 1 9 z" fill="#34D399"/>
+    </marker>
+    <marker id="arrV" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1 L 9 5 L 1 9 z" fill="#A78BFA"/>
+    </marker>
+    <marker id="arrA" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1 L 9 5 L 1 9 z" fill="#FBBF24"/>
+    </marker>
+    <style>
+      .sans { font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+    </style>
+  </defs>
+
+  <rect x="0" y="0" width="1200" height="620" rx="18" fill="url(#bg2)"/>
+  <rect x="1" y="1" width="1198" height="618" rx="17" fill="none" stroke="#1E293B" stroke-width="2"/>
+
+  <!-- Header -->
+  <text x="40" y="48" class="sans" font-size="22" font-weight="700" fill="#F8FAFC">High Availability &amp; Sharded Gateway Topology (v0.8)</text>
+  <text x="40" y="72" class="sans" font-size="13.5" fill="#94A3B8">Horizontal scaling via namespace sharding behind stateless gateways, with strict PostgreSQL v6 lease fencing and monotonic self-fencing.</text>
+
+  <!-- TOP: Stateless Gateways -->
+  <rect x="40" y="102" width="1120" height="94" rx="14" fill="#0F172A" stroke="#38BDF8" stroke-opacity="0.55" stroke-width="1.5"/>
+  <text x="64" y="128" class="sans" font-size="13" font-weight="700" fill="#38BDF8" letter-spacing="0.8">STATELESS GATEWAY TIER (anyserve gateway)</text>
+
+  <rect x="64" y="140" width="320" height="42" rx="8" fill="#132238" stroke="#1E3A5F"/>
+  <text x="224" y="158" text-anchor="middle" class="sans" font-size="13" font-weight="600" fill="#F8FAFC">Gateway Pod A / Load Balancer</text>
+  <text x="224" y="174" text-anchor="middle" class="mono" font-size="11" fill="#94A3B8">xxh3(namespace) -&gt; shard_id</text>
+
+  <rect x="424" y="140" width="340" height="42" rx="8" fill="#132238" stroke="#1E3A5F"/>
+  <text x="594" y="158" text-anchor="middle" class="sans" font-size="13" font-weight="600" fill="#F8FAFC">Persistent HTTP/2 ChannelPool</text>
+  <text x="594" y="174" text-anchor="middle" class="mono" font-size="11" fill="#38BDF8">Zero-task InboundForwardStream + failover</text>
+
+  <rect x="804" y="140" width="332" height="42" rx="8" fill="#132238" stroke="#1E3A5F"/>
+  <text x="970" y="158" text-anchor="middle" class="sans" font-size="13" font-weight="600" fill="#F8FAFC">Client Failover &amp; Leader Discovery</text>
+  <text x="970" y="174" text-anchor="middle" class="mono" font-size="11" fill="#94A3B8">x-anyserve-leader + StickyEndpointPool</text>
+
+  <!-- MIDDLE: 3 Shards -->
+  <!-- Shard 0 -->
+  <rect x="40" y="236" width="350" height="196" rx="14" fill="#0F172A" stroke="#34D399" stroke-opacity="0.6" stroke-width="1.5"/>
+  <text x="60" y="264" class="sans" font-size="14" font-weight="700" fill="#34D399">Shard 0  (Active Leader + Standby)</text>
+  <rect x="58" y="278" width="314" height="66" rx="9" fill="#102520" stroke="#1E463A"/>
+  <text x="74" y="300" class="sans" font-size="13" font-weight="700" fill="#F8FAFC">Leader Pod 0A   [READY /204]</text>
+  <text x="74" y="319" class="mono" font-size="11" fill="#6EE7B7">LeadershipGate: Active(term=42)</text>
+  <text x="74" y="334" class="mono" font-size="10.5" fill="#94A3B8">CLOCK_BOOTTIME LeaseDeadline guard</text>
+
+  <rect x="58" y="354" width="314" height="62" rx="9" fill="#162033" stroke="#283548"/>
+  <text x="74" y="376" class="sans" font-size="13" font-weight="600" fill="#CBD5E1">Standby Pod 0B   [STANDBY /503]</text>
+  <text x="74" y="395" class="mono" font-size="11" fill="#94A3B8">Forwards RPCs via ChannelPool to 0A</text>
+  <text x="74" y="409" class="mono" font-size="10.5" fill="#94A3B8">Acquires lease on 0A crash or drain</text>
+
+  <!-- Shard 1 -->
+  <rect x="425" y="236" width="350" height="196" rx="14" fill="#0F172A" stroke="#34D399" stroke-opacity="0.6" stroke-width="1.5"/>
+  <text x="445" y="264" class="sans" font-size="14" font-weight="700" fill="#34D399">Shard 1  (Active Leader + Standby)</text>
+  <rect x="443" y="278" width="314" height="66" rx="9" fill="#102520" stroke="#1E463A"/>
+  <text x="459" y="300" class="sans" font-size="13" font-weight="700" fill="#F8FAFC">Leader Pod 1A   [READY /204]</text>
+  <text x="459" y="319" class="mono" font-size="11" fill="#6EE7B7">LeadershipGate: Active(term=19)</text>
+  <text x="459" y="334" class="mono" font-size="10.5" fill="#94A3B8">Independent memory, queue &amp; workers</text>
+
+  <rect x="443" y="354" width="314" height="62" rx="9" fill="#162033" stroke="#283548"/>
+  <text x="459" y="376" class="sans" font-size="13" font-weight="600" fill="#CBD5E1">Standby Pod 1B   [STANDBY /503]</text>
+  <text x="459" y="395" class="mono" font-size="11" fill="#94A3B8">REPEATABLE READ snapshot recovery</text>
+  <text x="459" y="409" class="mono" font-size="10.5" fill="#94A3B8">Zero-downtime rolling Deployment</text>
+
+  <!-- Shard N / Multi-shard Console -->
+  <rect x="810" y="236" width="350" height="196" rx="14" fill="#0F172A" stroke="#FBBF24" stroke-opacity="0.55" stroke-width="1.5"/>
+  <text x="830" y="264" class="sans" font-size="14" font-weight="700" fill="#FBBF24">Event Relay &amp; Shard Ops</text>
+
+  <rect x="828" y="278" width="314" height="66" rx="9" fill="#221C10" stroke="#5B4616"/>
+  <text x="844" y="300" class="sans" font-size="13" font-weight="700" fill="#F8FAFC">Redis Streams / NATS Watch Relay</text>
+  <text x="844" y="319" class="mono" font-size="11" fill="#FCD34D">Persistent conn + XRANGE (last_id +</text>
+  <text x="844" y="334" class="mono" font-size="10.5" fill="#94A3B8">Cross-gateway live Watch fanout</text>
+
+  <rect x="828" y="354" width="314" height="62" rx="9" fill="#162033" stroke="#283548"/>
+  <text x="844" y="376" class="sans" font-size="13" font-weight="600" fill="#F8FAFC">RuntimeRouter &amp; Rebalance</text>
+  <text x="844" y="395" class="mono" font-size="11" fill="#94A3B8">anyserve db migrate / rebalance</text>
+  <text x="844" y="409" class="mono" font-size="10.5" fill="#94A3B8">Multi-shard Console metrics &amp; settings</text>
+
+  <!-- BOTTOM: PostgreSQL v6 -->
+  <rect x="40" y="476" width="1120" height="114" rx="14" fill="#161229" stroke="#A78BFA" stroke-opacity="0.65" stroke-width="1.6"/>
+  <text x="64" y="504" class="sans" font-size="14" font-weight="700" fill="#C4B5FD">PostgreSQL 18 (Schema v6)  |  Lock-Matrix Safe Lease Fencing</text>
+
+  <rect x="64" y="518" width="340" height="54" rx="9" fill="#1E1838" stroke="#4C3B80"/>
+  <text x="80" y="539" class="mono" font-size="12" font-weight="700" fill="#F8FAFC">Takeover: FOR UPDATE</text>
+  <text x="80" y="558" class="sans" font-size="11.5" fill="#C4B5FD">Blocks until in-flight writes commit or abort</text>
+
+  <rect x="424" y="518" width="340" height="54" rx="9" fill="#1E1838" stroke="#4C3B80"/>
+  <text x="440" y="539" class="mono" font-size="12" font-weight="700" fill="#F8FAFC">Renew: FOR NO KEY UPDATE</text>
+  <text x="440" y="558" class="sans" font-size="11.5" fill="#C4B5FD">Never starved by heavy batch writes or purges</text>
+
+  <rect x="784" y="518" width="352" height="54" rx="9" fill="#1E1838" stroke="#4C3B80"/>
+  <text x="800" y="539" class="mono" font-size="12" font-weight="700" fill="#F8FAFC">Batch Write &amp; Purge: FOR KEY SHARE</text>
+  <text x="800" y="558" class="sans" font-size="11.5" fill="#C4B5FD">Fenced on (shard_id, lease_term) + cluster_settings</text>
+
+  <!-- Arrows Gateway -> Shards -->
+  <line x1="215" y1="196" x2="215" y2="232" stroke="#38BDF8" stroke-width="2.4" marker-end="url(#arrC)"/>
+  <line x1="600" y1="196" x2="600" y2="232" stroke="#38BDF8" stroke-width="2.4" marker-end="url(#arrC)"/>
+  <line x1="985" y1="196" x2="985" y2="232" stroke="#FBBF24" stroke-width="2.4" marker-end="url(#arrA)"/>
+
+  <!-- Arrows Shards -> PostgreSQL -->
+  <line x1="215" y1="432" x2="215" y2="472" stroke="#A78BFA" stroke-width="2.4" marker-end="url(#arrV)" marker-start="url(#arrV)"/>
+  <line x1="600" y1="432" x2="600" y2="472" stroke="#A78BFA" stroke-width="2.4" marker-end="url(#arrV)" marker-start="url(#arrV)"/>
+  <line x1="985" y1="432" x2="985" y2="472" stroke="#A78BFA" stroke-width="2.2" stroke-dasharray="5 4" marker-end="url(#arrV)"/>
+</svg>

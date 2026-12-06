@@ -29,3 +29,4 @@ __pycache__/
 /website/.astro
 /website/public/install.sh
 /website/public/install.ps1
+/website/public/assets/

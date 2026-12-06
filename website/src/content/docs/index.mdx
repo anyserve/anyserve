@@ -1,19 +1,19 @@
 ---
 title: AnyServe
-description: Call the GPU under your desk from anywhere. Outbound-only execution and scheduling control plane.
+description: Call the GPU under your desk from anywhere. Outbound-only execution and scheduling control plane packaged as a single Rust binary.
 template: splash
 hero:
-  tagline: Call the GPU under your desk from anywhere. Workers and clients dial out over gRPC or WebSocket—zero open inbound ports.
+  tagline: Call the GPU under your desk from anywhere. Workers and clients dial out over HTTP/2 gRPC or WebSocket with zero open inbound ports.
   actions:
     - text: Quickstart
       link: /anyserve/getting-started/quickstart/
       icon: right-arrow
       variant: primary
-    - text: Examples
-      link: /anyserve/examples/overview/
+    - text: Architecture
+      link: /anyserve/guides/architecture/
       variant: secondary
-    - text: Install
-      link: /anyserve/getting-started/install/
+    - text: Benchmarks
+      link: /anyserve/reference/benchmarks/
       variant: minimal
     - text: Live Demo
       link: https://anyserve.arcosx.org
@@ -44,27 +44,60 @@ import { Card, CardGrid, Tabs, TabItem } from '@astrojs/starlight/components';
   </TabItem>
   <TabItem label="Docker">
     ```bash
-    docker run --rm -p 50052:50052 -p 3001:3001 ghcr.io/anyserve/anyserve:latest \
+    docker run --rm -p 50052:50052 -p 3001:3001 ghcr.io/anyserve/anyserve:v0.8.0 \
       serve --grpc-host 0.0.0.0 --console-listen 0.0.0.0:3001 --auto-token
     ```
   </TabItem>
 </Tabs>
 </div>
 
+## See the live control plane in action
+
+<figure class="media-frame">
+  <video autoplay loop muted playsinline controls poster="/anyserve/assets/console-overview.png">
+    <source src="/anyserve/assets/demo-live.mp4" type="video/mp4" />
+  </video>
+  <figcaption class="media-caption">Recorded from a live v0.8.0 binary running five outbound Python workers across four pools: live lease routing, worker disconnect failover with zero errors, durable trace waterfall inspection, and in-browser DuckDB-WASM SQL analytics.</figcaption>
+</figure>
+
 <CardGrid>
   <Card title="Outbound-only connectivity" icon="rocket">
-    Workers dial out over HTTP/2 gRPC or WebSocket (`wss://`). Expose local GPUs, robots, or private clusters without punching firewall holes.
+    Workers dial out over HTTP/2 gRPC or WebSocket (`wss://`). Expose home GPUs, office Macs, robots, and private clusters without punching firewall holes.
   </Card>
-  <Card title="Scheduling & backpressure" icon="setting">
-    Capability and capacity routing, pool spillover, sticky affinity, fairness queues, concurrency keys, retries, and optional durable recovery.
+  <Card title="Scheduling and backpressure" icon="setting">
+    Capability and VRAM placement, pool spillover, sticky affinity, fairness queues, concurrency keys, retries, and crash-safe SQLite, PostgreSQL v6, or Cloudflare DO journals.
   </Card>
   <Card title="Embedded Web Console" icon="laptop">
-    Inspect queues, workers, trace waterfalls, DuckDB-WASM SQL Explore, and live runtime settings from a single binary—no separate stack required.
+    Inspect queues, workers, W3C trace waterfalls, DuckDB-WASM SQL Explore, and live runtime settings from a single binary with no separate observability stack.
   </Card>
   <Card title="Backend-agnostic" icon="puzzle">
-    Keep model and app logic in your workers. Wrap vLLM, Ollama, Triton, FastAPI, or any local script in a few lines of Python or Rust.
+    Keep model weights and app logic in your workers. Wrap vLLM, Ollama, Triton, ComfyUI, FastAPI, or ROS 2 nodes in a few lines of Python or Rust.
   </Card>
 </CardGrid>
+
+## Architecture at a glance
+
+<figure class="media-frame">
+  <img src="/anyserve/assets/architecture-overview.svg" alt="AnyServe outbound-only architecture diagram connecting clients and NAT-behind workers through one Rust control plane and pluggable durable journal" />
+  <figcaption class="media-caption">Zero inbound ports on workers. Read the <a href="/anyserve/guides/architecture/">Architecture guide</a> for Invoke vs Submit lifecycles and PostgreSQL v6 sharded HA.</figcaption>
+</figure>
+
+## Measured `v0.8.0` performance
+
+<figure class="media-frame">
+  <img src="/anyserve/assets/benchmarks-v0.8.svg" alt="AnyServe v0.8.0 five-round A/B benchmark chart" />
+  <figcaption class="media-caption">5-round alternating A/B results on a 16-vCPU Linux host with 0 errors across 1,847,394 requests. See full ranges, active limiters, and reproduction commands in <a href="/anyserve/reference/benchmarks/">Benchmarks</a>.</figcaption>
+</figure>
+
+## How AnyServe compares
+
+| Tool | Inbound ports on workers | Capability and VRAM placement | Duplex streaming and backpressure | Bring your own GPUs behind NAT | Single binary with UI |
+|---|---|---|---|---|---|
+| **AnyServe** | None (outbound gRPC or WSS) | Yes (pools, spillover, sticky affinity) | Yes (credit flow control, drop cancels) | Yes (home GPU, Mac, Jetson, cloud spot) | Yes (embedded React Console) |
+| Tailscale + Ollama or vLLM | Private mesh only | No (raw HTTP endpoints) | Depends on app | Yes | No |
+| Ray Serve | Cluster ports required | Yes | Partial | Difficult across NAT | No (multi-process cluster) |
+| Modal or RunPod Serverless | Managed cloud | Yes | Yes | No (vendor GPUs only) | Cloud UI only |
+| Temporal or Restate | Outbound or HTTP workers | General workflows, not GPU pools | Not duplex binary streaming | Yes | Yes (Restate) |
 
 ## Connect any local model in 9 lines
 

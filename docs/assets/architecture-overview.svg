@@ -1,0 +1,167 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 640" width="1200" height="640" role="img" aria-label="AnyServe outbound-only architecture overview">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#090E1A"/>
+      <stop offset="100%" stop-color="#111827"/>
+    </linearGradient>
+    <linearGradient id="cpGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#132238"/>
+      <stop offset="100%" stop-color="#0F172A"/>
+    </linearGradient>
+    <linearGradient id="accentCyan" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#0284C7"/>
+      <stop offset="100%" stop-color="#38BDF8"/>
+    </linearGradient>
+    <linearGradient id="accentEmerald" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#059669"/>
+      <stop offset="100%" stop-color="#34D399"/>
+    </linearGradient>
+    <marker id="arrowCyan" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1 L 9 5 L 1 9 z" fill="#38BDF8"/>
+    </marker>
+    <marker id="arrowEmerald" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1 L 9 5 L 1 9 z" fill="#34D399"/>
+    </marker>
+    <marker id="arrowViolet" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1 L 9 5 L 1 9 z" fill="#A78BFA"/>
+    </marker>
+    <style>
+      .sans { font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+    </style>
+  </defs>
+
+  <!-- Outer card -->
+  <rect x="0" y="0" width="1200" height="640" rx="18" fill="url(#bg)"/>
+  <rect x="1" y="1" width="1198" height="638" rx="17" fill="none" stroke="#1E293B" stroke-width="2"/>
+
+  <!-- Header -->
+  <text x="40" y="48" class="sans" font-size="22" font-weight="700" fill="#F8FAFC">AnyServe Outbound-Only Execution Architecture</text>
+  <text x="40" y="72" class="sans" font-size="13.5" fill="#94A3B8">Clients and workers both dial out over HTTP/2 gRPC or WebSocket (wss://). Zero inbound ports on GPUs, Macs, or robots behind NAT.</text>
+  <rect x="1010" y="28" width="150" height="30" rx="15" fill="#0F2942" stroke="#38BDF8" stroke-opacity="0.45"/>
+  <text x="1085" y="48" text-anchor="middle" class="mono" font-size="12" font-weight="600" fill="#38BDF8">Single Rust Binary</text>
+
+  <!-- LEFT COLUMN: CLIENTS -->
+  <rect x="36" y="108" width="236" height="352" rx="14" fill="#0F172A" stroke="#1E293B" stroke-width="1.5"/>
+  <text x="56" y="138" class="sans" font-size="13" font-weight="700" fill="#38BDF8" letter-spacing="0.8">CLIENTS (DIAL OUT)</text>
+
+  <rect x="54" y="156" width="200" height="62" rx="10" fill="#162033" stroke="#283548"/>
+  <text x="70" y="182" class="sans" font-size="14" font-weight="600" fill="#F8FAFC">CLI &amp; Apps</text>
+  <text x="70" y="202" class="mono" font-size="11.5" fill="#94A3B8">anyserve invoke / submit</text>
+
+  <rect x="54" y="232" width="200" height="62" rx="10" fill="#162033" stroke="#283548"/>
+  <text x="70" y="258" class="sans" font-size="14" font-weight="600" fill="#F8FAFC">Python &amp; Rust SDKs</text>
+  <text x="70" y="278" class="mono" font-size="11.5" fill="#94A3B8">Invoke stream / Submit job</text>
+
+  <rect x="54" y="308" width="200" height="62" rx="10" fill="#162033" stroke="#283548"/>
+  <text x="70" y="334" class="sans" font-size="14" font-weight="600" fill="#F8FAFC">OpenAI &amp; ComfyUI</text>
+  <text x="70" y="354" class="mono" font-size="11.5" fill="#94A3B8">HTTP proxy / studio nodes</text>
+
+  <rect x="54" y="384" width="200" height="60" rx="10" fill="#162033" stroke="#283548"/>
+  <text x="70" y="410" class="sans" font-size="14" font-weight="600" fill="#F8FAFC">ROS 2 &amp; Browser UI</text>
+  <text x="70" y="430" class="mono" font-size="11.5" fill="#94A3B8">wss:// + optional WebRTC</text>
+
+  <!-- CENTER COLUMN: CONTROL PLANE -->
+  <rect x="366" y="108" width="440" height="352" rx="16" fill="url(#cpGrad)" stroke="#38BDF8" stroke-width="1.8" stroke-opacity="0.7"/>
+  <rect x="366" y="108" width="440" height="40" rx="16" fill="#0F2942"/>
+  <rect x="366" y="132" width="440" height="16" fill="#0F2942"/>
+  <text x="586" y="134" text-anchor="middle" class="sans" font-size="15" font-weight="700" fill="#F8FAFC">AnyServe Control Plane (anyserve serve)</text>
+
+  <!-- Layer 1: Transport & Auth -->
+  <rect x="386" y="164" width="400" height="58" rx="10" fill="#0B1324" stroke="#253650"/>
+  <text x="402" y="187" class="sans" font-size="13" font-weight="700" fill="#38BDF8">Ingress, Auth &amp; Routing</text>
+  <text x="402" y="207" class="mono" font-size="10.8" fill="#CBD5E1">gRPC (:50052)  ·  WSS &amp; HTTP (:3001)  ·  ArcSwap Auth</text>
+
+  <!-- Layer 2: Scheduler Core -->
+  <rect x="386" y="236" width="400" height="114" rx="10" fill="#0B1324" stroke="#253650"/>
+  <text x="402" y="259" class="sans" font-size="13" font-weight="700" fill="#34D399">Scheduling &amp; Streaming Engine</text>
+
+  <rect x="400" y="272" width="180" height="30" rx="6" fill="#13263A" stroke="#1E3A5F"/>
+  <text x="490" y="291" text-anchor="middle" class="mono" font-size="11.5" fill="#E2E8F0">Pool Tiers &amp; Spillover</text>
+
+  <rect x="592" y="272" width="180" height="30" rx="6" fill="#13263A" stroke="#1E3A5F"/>
+  <text x="682" y="291" text-anchor="middle" class="mono" font-size="11.5" fill="#E2E8F0">Reservoir P2C &amp; Affinity</text>
+
+  <rect x="400" y="310" width="180" height="30" rx="6" fill="#13263A" stroke="#1E3A5F"/>
+  <text x="490" y="329" text-anchor="middle" class="mono" font-size="11.5" fill="#E2E8F0">Credit Flow &amp; Ack Batch</text>
+
+  <rect x="592" y="310" width="180" height="30" rx="6" fill="#13263A" stroke="#1E3A5F"/>
+  <text x="682" y="329" text-anchor="middle" class="mono" font-size="11.5" fill="#E2E8F0">Fairness &amp; Drop-Cancel</text>
+
+  <!-- Layer 3: Embedded Console -->
+  <rect x="386" y="364" width="400" height="78" rx="10" fill="#0B1324" stroke="#253650"/>
+  <text x="402" y="387" class="sans" font-size="13" font-weight="700" fill="#FBBF24">Embedded Web Console &amp; Telemetry</text>
+  <text x="402" y="407" class="mono" font-size="11.5" fill="#CBD5E1">W3C Trace Waterfall  |  DuckDB-WASM SQL Explore</text>
+  <text x="402" y="426" class="mono" font-size="11.5" fill="#94A3B8">Live /settings  |  /metrics  |  /readyz  |  Playground</text>
+
+  <!-- NAT / FIREWALL BARRIER -->
+  <line x1="862" y1="112" x2="862" y2="458" stroke="#F59E0B" stroke-width="2" stroke-dasharray="7 6" stroke-opacity="0.85"/>
+  <rect x="816" y="466" width="94" height="24" rx="6" fill="#2A1D08" stroke="#F59E0B" stroke-opacity="0.7"/>
+  <text x="863" y="482" text-anchor="middle" class="mono" font-size="10.5" font-weight="700" fill="#FBBF24">NAT / FIREWALL</text>
+
+  <!-- RIGHT COLUMN: WORKERS -->
+  <rect x="916" y="108" width="248" height="352" rx="14" fill="#0F172A" stroke="#1E293B" stroke-width="1.5"/>
+  <text x="936" y="138" class="sans" font-size="13" font-weight="700" fill="#34D399" letter-spacing="0.8">WORKERS (DIAL OUT ONLY)</text>
+
+  <rect x="934" y="156" width="212" height="62" rx="10" fill="#102520" stroke="#1E463A"/>
+  <text x="950" y="181" class="sans" font-size="13.5" font-weight="600" fill="#F8FAFC">Home RTX 4090</text>
+  <text x="950" y="201" class="mono" font-size="10.5" fill="#6EE7B7">local-gpu · vLLM / ComfyUI</text>
+
+  <rect x="934" y="232" width="212" height="62" rx="10" fill="#102520" stroke="#1E463A"/>
+  <text x="950" y="257" class="sans" font-size="13.5" font-weight="600" fill="#F8FAFC">Mac Studio (M-Series)</text>
+  <text x="950" y="277" class="mono" font-size="10.5" fill="#6EE7B7">local-gpu · Ollama / MLX</text>
+
+  <rect x="934" y="308" width="212" height="62" rx="10" fill="#102520" stroke="#1E463A"/>
+  <text x="950" y="333" class="sans" font-size="13.5" font-weight="600" fill="#F8FAFC">Jetson Orin / Robot</text>
+  <text x="950" y="353" class="mono" font-size="10.2" fill="#6EE7B7">ARM64 glibc 2.28 · SmolVLA</text>
+
+  <rect x="934" y="384" width="212" height="60" rx="10" fill="#1D1B12" stroke="#5B4616"/>
+  <text x="950" y="409" class="sans" font-size="13.5" font-weight="600" fill="#F8FAFC">Cloud Spot GPU</text>
+  <text x="950" y="429" class="mono" font-size="10.5" fill="#FCD34D">cloud-spot · auto spillover</text>
+
+  <!-- BOTTOM ROW: PLUGGABLE DURABILITY -->
+  <rect x="366" y="512" width="440" height="96" rx="14" fill="#161229" stroke="#A78BFA" stroke-opacity="0.55" stroke-width="1.5"/>
+  <text x="586" y="538" text-anchor="middle" class="sans" font-size="13" font-weight="700" fill="#C4B5FD" letter-spacing="0.7">PLUGGABLE DURABLE RECOVERY JOURNAL</text>
+
+  <rect x="384" y="552" width="128" height="42" rx="8" fill="#1E1838" stroke="#4C3B80"/>
+  <text x="448" y="571" text-anchor="middle" class="sans" font-size="12.5" font-weight="700" fill="#F8FAFC">SQLite WAL</text>
+  <text x="448" y="586" text-anchor="middle" class="mono" font-size="10" fill="#C4B5FD">libsqlite3-sys FULL</text>
+
+  <rect x="522" y="552" width="128" height="42" rx="8" fill="#1E1838" stroke="#4C3B80"/>
+  <text x="586" y="571" text-anchor="middle" class="sans" font-size="12.5" font-weight="700" fill="#F8FAFC">PostgreSQL v6</text>
+  <text x="586" y="586" text-anchor="middle" class="mono" font-size="10" fill="#C4B5FD">HA lease fencing</text>
+
+  <rect x="660" y="552" width="128" height="42" rx="8" fill="#1E1838" stroke="#4C3B80"/>
+  <text x="724" y="571" text-anchor="middle" class="sans" font-size="12.5" font-weight="700" fill="#F8FAFC">Cloudflare DO</text>
+  <text x="724" y="586" text-anchor="middle" class="mono" font-size="10" fill="#C4B5FD">$0 DO SQLite + R2</text>
+
+  <!-- ARROWS -->
+  <!-- Clients -> Control Plane -->
+  <line x1="274" y1="262" x2="360" y2="262" stroke="#38BDF8" stroke-width="2.6" marker-end="url(#arrowCyan)"/>
+  <text x="317" y="246" text-anchor="middle" class="mono" font-size="11" font-weight="600" fill="#38BDF8">dial out</text>
+  <text x="317" y="282" text-anchor="middle" class="mono" font-size="10.5" fill="#94A3B8">gRPC / WSS</text>
+
+  <!-- Workers -> Control Plane (pointing LEFT across NAT!) -->
+  <line x1="914" y1="262" x2="812" y2="262" stroke="#34D399" stroke-width="2.6" marker-end="url(#arrowEmerald)"/>
+  <rect x="814" y="228" width="96" height="22" rx="5" fill="#090E1A" fill-opacity="0.9"/>
+  <text x="862" y="243" text-anchor="middle" class="mono" font-size="11" font-weight="600" fill="#34D399">dial out only</text>
+  <rect x="814" y="272" width="96" height="20" rx="5" fill="#090E1A" fill-opacity="0.9"/>
+  <text x="862" y="286" text-anchor="middle" class="mono" font-size="10.5" fill="#94A3B8">0 open ports</text>
+
+  <!-- Control Plane <-> Journal -->
+  <line x1="586" y1="462" x2="586" y2="508" stroke="#A78BFA" stroke-width="2.4" marker-end="url(#arrowViolet)" marker-start="url(#arrowViolet)"/>
+
+  <!-- Bottom Left Badge -->
+  <rect x="36" y="512" width="300" height="96" rx="14" fill="#0F172A" stroke="#1E293B"/>
+  <text x="56" y="540" class="sans" font-size="13" font-weight="700" fill="#F8FAFC">Why outbound-only matters</text>
+  <text x="56" y="562" class="sans" font-size="12" fill="#94A3B8">1. No port forwarding or VPN mesh setup</text>
+  <text x="56" y="580" class="sans" font-size="12" fill="#94A3B8">2. Mixed local + cloud GPUs share one API</text>
+  <text x="56" y="598" class="sans" font-size="12" fill="#94A3B8">3. Workers unplug safely with live spillover</text>
+
+  <!-- Bottom Right Badge -->
+  <rect x="836" y="512" width="328" height="96" rx="14" fill="#0F172A" stroke="#1E293B"/>
+  <text x="856" y="540" class="sans" font-size="13" font-weight="700" fill="#F8FAFC">v0.8.0 Verified Performance (16 vCPU)</text>
+  <text x="856" y="562" class="mono" font-size="11.5" fill="#38BDF8">Invoke C=64:  16,896 req/s  (p50 3.69 ms)</text>
+  <text x="856" y="580" class="mono" font-size="11.5" fill="#34D399">Stream C=16:   6,838 req/s  (RSS 74.7 MiB)</text>
+  <text x="856" y="598" class="mono" font-size="11.5" fill="#C4B5FD">Durable FULL:  1,175 req/s  (p50 13.58 ms)</text>
+</svg>

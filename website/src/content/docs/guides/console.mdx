@@ -1,28 +1,60 @@
 ---
 title: Web Console
-description: Monitor queues, workers, trace waterfalls, DuckDB SQL Explore, and live runtime settings.
+description: Monitor queues, workers, trace waterfalls, DuckDB-WASM SQL Explore, and live runtime settings from a single binary.
 ---
 
 The React Web Console is embedded directly in release binaries and the official Docker image. Enable it with `--console-listen 127.0.0.1:3001` (or `[console].enabled = true` in `server.toml`).
 
+<figure class="media-frame">
+  <video autoplay loop muted playsinline controls poster="/anyserve/assets/console-overview.png">
+    <source src="/anyserve/assets/demo-live.mp4" type="video/mp4" />
+  </video>
+  <figcaption class="media-caption">Live v0.8.0 walkthrough: Overview counters, live worker disconnect failover, durable Trace Waterfall inspection, and DuckDB-WASM SQL analytics.</figcaption>
+</figure>
+
 ## Views
 
-- **Overview (`/`)**: Live queue depth, worker health, interface activity, and recent jobs.
-- **Jobs (`/jobs`)**: Filter by status, interface, namespace, worker, time range, or search text; inspect inputs/outputs and the W3C Trace Waterfall separating scheduling/queue delay from handler runtime.
-- **Interfaces & Pools (`/interfaces`, `/pools`)**: Inspect registered interfaces (including live vs. offline worker counts and last-seen times), pool tiers, spillover policy, and active capacity.
-- **Workers (`/workers`)**: Live worker sessions alongside persisted offline worker registrations (retained across restarts for 7 days / up to 1,000 offline workers), active leases, load metrics, one-click drain, offline **Forget**, and the **Connect Worker** onboarding modal (Python SDK, AI Connectors, Rust SDK, Docker/Helm, and CLI one-line install).
-- **Playground (`/playground`)**: Run an in-browser Dedicated Web Worker (`demo.browser_echo.v1`), test live failover, or compare WebSocket Relay vs. optional WebRTC P2P data-plane transfer.
-- **Explore (`/explore`)**: Load bounded job metadata into in-browser DuckDB-WASM and run read-only SQL queries with CSV export.
-- **Settings (`/settings`)**: Configure both local Console preferences and live server runtime settings.
+### Fleet Overview (`/`)
+
+Tracks live queue depth, active leases, worker session health, memory byte budgets, SQLite or PostgreSQL journal commit latency, registered interfaces, and pool utilization.
+
+<figure class="media-frame">
+  <img src="/anyserve/assets/console-overview.png" alt="AnyServe Console Overview showing active leases, 5 healthy workers across 4 pools, memory budgets, and journal batch latency" />
+  <figcaption class="media-caption">Overview showing 5 outbound workers across local-gpu, cloud-spot, edge-robotics, and edge-vision pools with live SQLite WAL commit metrics.</figcaption>
+</figure>
+
+### Jobs and Trace Waterfall (`/jobs`)
+
+Filter retained and historical jobs by status, interface, namespace, worker, time range, or search query. Click any job to inspect request and response payloads alongside the W3C Trace Waterfall separating scheduling delay, queue wait, and worker handler runtime.
+
+<figure class="media-frame">
+  <img src="/anyserve/assets/console-waterfall.png" alt="AnyServe Console Jobs view with JSON payload inspector and W3C Trace Waterfall bars" />
+  <figcaption class="media-caption">Durable job inspection with live latency histogram, JSON payload preview, and W3C Trace Waterfall breakdown.</figcaption>
+</figure>
+
+### DuckDB-WASM SQL Explore (`/explore`)
+
+Load bounded durable job history directly into in-browser DuckDB-WASM and run read-only `SELECT` or `WITH` queries with CSV export, adding zero query load to the scheduling hot path.
+
+<figure class="media-frame">
+  <img src="/anyserve/assets/console-explore.png" alt="AnyServe Console Explore view executing a DuckDB-WASM GROUP BY SQL query over durable SQLite job history" />
+  <figcaption class="media-caption">In-browser DuckDB-WASM SQL aggregation over durable job history with one-click CSV export.</figcaption>
+</figure>
+
+### Fleet, Playground, and Settings
+
+- **Interfaces and Pools (`/interfaces`, `/pools`)**: Inspect registered interfaces (including live vs offline worker counts and last-seen times), ordered pool tiers, spillover policy, and active capacity.
+- **Workers (`/workers`)**: View live outbound sessions alongside persisted offline worker registrations (retained across restarts for 7 days, up to 1,000 offline workers), active leases, reported load, one-click drain, offline **Forget**, and the **Connect Worker** onboarding modal.
+- **Playground (`/playground`)**: Run an in-browser Dedicated Web Worker (`demo.browser_echo.v1`), test live failover, or compare WebSocket Relay against optional WebRTC peer-to-peer transfers.
+- **Settings (`/settings`)**: Configure local Console preferences and operator runtime controls without restarting the control plane.
 
 ## Settings (`/settings`)
 
 The Settings workspace separates client preferences from operator server controls:
 
-- **Appearance & Console (all users)**: Theme mode (`System / Light / Dark`) and polling cadence (`Auto / 2s / 5s / 10s / Paused`), stored in `localStorage`.
-- **Runtime & Scheduling (operators only)**: Live-edit default max attempts, max queue, concurrency limit, pending/terminal job limits, retention window, session cap, heartbeats, reconnect grace, retry backoff, and cancellation/stall timeouts.
+- **Appearance and Console (all users)**: Theme mode (`System`, `Light`, `Dark`) and polling cadence (`Live`, `2s`, `5s`, `10s`, `Paused`), stored in `localStorage`.
+- **Runtime and Scheduling (operators only)**: Live-edit default max attempts, max queue, concurrency limit, pending and terminal job limits, retention window, session cap, heartbeats, reconnect grace, retry backoff, and cancellation timeouts.
 - **Interface Routing Policies (operators only)**: Add, edit, or remove per-interface `max_queue`, `queue_timeout_ms`, `max_in_flight_per_key`, and ordered `pool_tiers` spillover rules.
 - **Export `server.toml`**: Copy a clean `[runtime]` TOML snippet reflecting your current live settings for GitOps or version control.
-- **Project & Quick Install**: Direct links to Docs, GitHub, Releases, and copyable one-line CLI installers.
 
-Scoped tenant tokens only see local Console preferences and connection info—server runtime settings require an operator token.
+Scoped tenant tokens see local Console preferences and connection info only. Server runtime settings require an operator token.

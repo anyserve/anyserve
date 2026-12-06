@@ -2,13 +2,21 @@
 
 Call the GPU under your desk from anywhere. AnyServe is a self-hosted outbound execution and scheduling control plane packaged as a single Rust binary. Clients and workers both dial out over HTTP/2 gRPC or WebSocket (`wss://`) with zero open inbound ports. The control plane handles placement, streaming backpressure, cancellation, retries, and optional durable recovery, while workers keep all model and application code.
 
-**[Documentation](https://anyserve.github.io/anyserve/)** | **[Live Demo](https://anyserve.arcosx.org)** | **[Benchmarks](BENCHMARKS.md)** | **[Changelog](CHANGELOG.md)** | **[Releases](https://github.com/anyserve/anyserve/releases)**
+**[Documentation](https://anyserve.github.io/anyserve/)** | **[Live Demo](https://anyserve.arcosx.org)** | **[Architecture](https://anyserve.github.io/anyserve/guides/architecture/)** | **[Benchmarks](BENCHMARKS.md)** | **[Changelog](CHANGELOG.md)** | **[Releases](https://github.com/anyserve/anyserve/releases)**
 
-```text
-Clients ── gRPC or WSS ──▶ Control plane (single leader, sharded gateway, or Cloudflare DO) ◀── gRPC or WSS ── Outbound workers
-                                   │                                                                                  │
-                     SQLite, PostgreSQL, or DO SQLite + R2                                                local GPU, Mac, or robot
-```
+<p align="center">
+  <img src="docs/assets/demo-live.gif" alt="Live AnyServe v0.8.0 Web Console showing 5 outbound GPU and edge workers across 4 pools, live worker disconnect failover, W3C trace waterfall inspection, and in-browser DuckDB-WASM SQL analytics" width="100%" />
+</p>
+
+*Recorded from a live `v0.8.0` binary (`--features embed-console`) running five outbound Python SDK workers (`home-rtx4090-01`, `mac-studio-m4`, `jetson-orin-arm-02`, `cloud-a100-spot-01`, `factory-edge-cam-07`) across four pools: live queue and lease telemetry, live worker disconnect failover with zero errors, durable trace waterfall inspection, and DuckDB-WASM SQL queries in the browser.*
+
+## Architecture
+
+<p align="center">
+  <img src="docs/assets/architecture-overview.svg" alt="AnyServe outbound-only architecture diagram connecting clients and NAT-behind workers to a single Rust control plane and pluggable durable journal" width="100%" />
+</p>
+
+Workers dial out only, so home GPUs, office Macs, edge robots, and cloud spot instances share one control plane without port forwarding or VPN meshes. Read the [Architecture guide](https://anyserve.github.io/anyserve/guides/architecture/) for ephemeral `Invoke` vs durable `Submit` execution flows and PostgreSQL v6 multi-shard HA diagrams.
 
 ## How AnyServe compares
 
@@ -71,6 +79,14 @@ These three commands start a control plane, connect an outbound Python worker wi
 
 To expose port `3001` over `wss://` without a server or domain, run `cloudflared tunnel --url http://127.0.0.1:3001`. See [Quick Tunnel](docs/deployment.md#zero-vps-quick-tunnel) for details. Pass `--ephemeral` to disable SQLite persistence, or pass `--config examples/server.toml` to load a declarative configuration file. The full echo script lives at [examples/python/worker.py](examples/python/worker.py).
 
+## Embedded Web Console
+
+Release binaries and the official container image embed the React Console with zero external database or Grafana stack required.
+
+| Live Fleet & Journal Overview | Durable Trace Waterfall & Payloads | In-Browser DuckDB-WASM SQL Explore |
+|---|---|---|
+| ![Console Overview](docs/assets/console-overview.png) | ![Console Trace Waterfall](docs/assets/console-waterfall.png) | ![Console DuckDB-WASM Explore](docs/assets/console-explore.png) |
+
 ## Wrap any local HTTP model in 9 lines
 
 AnyServe core never hosts weights or forces a fixed schema. Workers wrap any local server you already run, such as FastAPI, vLLM, Ollama, or Triton HTTP ([examples/python/local_model_worker.py](examples/python/local_model_worker.py)).
@@ -93,6 +109,10 @@ serve(predict)
 Ready-made connectors for OpenAI-compatible servers (vLLM, Ollama, local HTTP proxy), Triton, YOLO, SmolVLA, ComfyUI custom nodes, and ROS 2 perception and VLA nodes live in [anyserve.universe](https://github.com/anyserve/anyserve.universe). Read the integration walkthroughs in [Examples](docs/examples.md) or on the [documentation site](https://anyserve.github.io/anyserve/examples/overview/).
 
 ## Benchmarks
+
+<p align="center">
+  <img src="docs/assets/benchmarks-v0.8.svg" alt="AnyServe v0.8.0 five-round alternating A/B benchmark chart showing +56.3% invoke throughput, -82.4% streaming RSS, +74.1% durable SQLite FULL throughput, and -93.8% tail spike reduction" width="100%" />
+</p>
 
 Measured on `v0.8.0` (`0ad45ef`) on a 16-vCPU Intel Xeon Platinum 8259CL host running Linux 6.14 (`rustc 1.92.0`, SQLite WAL with `PRAGMA synchronous = FULL`, headless control plane, 5 alternating runs, 0 errors across 1,847,394 completed requests).
 
@@ -173,7 +193,8 @@ Regenerate this workspace member list with `cargo metadata --no-deps --format-ve
 
 ## Documentation
 
-- **[Documentation site](https://anyserve.github.io/anyserve/)**: Guides, examples, CLI reference, and installation instructions.
+- **[Documentation site](https://anyserve.github.io/anyserve/)**: Guides, architecture diagrams, examples, CLI reference, and installation instructions.
+- **[Architecture guide](https://anyserve.github.io/anyserve/guides/architecture/)**: Outbound NAT traversal, ephemeral `Invoke` vs durable `Submit`, and PostgreSQL v6 multi-shard HA.
 - **[Benchmarks](BENCHMARKS.md)**: Measured `v0.8.0` throughput, latency, memory, active limiters, and reproduction commands.
 - **[Changelog](CHANGELOG.md)**: Release history across `v0.6.0`, `v0.7.0`, and `v0.8.0`.
 - **[Examples and integrations](docs/examples.md)**: OpenAI, vLLM, Ollama, Triton, YOLO, SmolVLA, ComfyUI custom nodes, and ROS 2 nodes.

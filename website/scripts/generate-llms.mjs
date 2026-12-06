@@ -27,6 +27,8 @@ function parseDoc(filePath) {
   const frontmatter = match ? match[1] : '';
   const body = (match ? match[2] : raw)
     .replace(/^import\s+.*$/gm, '')
+    .replace(/<figure[^>]*>[\s\S]*?<figcaption[^>]*>([\s\S]*?)<\/figcaption>[\s\S]*?<\/figure>/g, (_, cap) => `_${cap.replace(/<[^>]+>/g, '').trim()}_\n`)
+    .replace(/<div[^>]*>|<\/div>/g, '')
     .replace(/<CardGrid[^>]*>|<\/CardGrid>/g, '')
     .replace(/<Card\s+title="([^"]+)"[^>]*>/g, '### $1\n')
     .replace(/<\/Card>/g, '')

@@ -1,12 +1,16 @@
-# High-Availability & Distributed Architecture Guide
+# High-Availability and Distributed Architecture Guide
 
-This document explains how AnyServe's PostgreSQL single-leader high availability works, what failure modes it defends against, how it compares with other open-source HA paradigms (PostgreSQL `SKIP LOCKED`, Redis/Valkey, Raft, and sharded multi-leader), and when to adopt each topology.
+This document explains how AnyServe's PostgreSQL single-leader and multi-shard high availability works, what failure modes it defends against, how it compares with other open-source HA paradigms (PostgreSQL `SKIP LOCKED`, Redis or Valkey, Raft, and sharded multi-leader), and when to adopt each topology.
+
+<p align="center">
+  <img src="assets/ha-sharding-architecture.svg" alt="AnyServe multi-shard HA architecture with stateless gateway, shard leaders, optional watch relay, and PostgreSQL v6 lease fencing" width="100%" />
+</p>
 
 ---
 
 ## 1. How AnyServe's Fenced PostgreSQL HA Works
 
-AnyServe keeps scheduling entirely in memory inside one active **Leader** replica while persisting durable jobs, worker registrations, and cluster-wide live settings to PostgreSQL (schema v5: `scheduler_lease`, `jobs`, `objects`, `workers`, `cluster_settings`).
+AnyServe keeps scheduling entirely in memory inside one active **Leader** replica per virtual shard (`S = 1` for single-leader HA, `S = 16` or `64` for multi-shard clusters) while persisting durable jobs, worker registrations, and cluster-wide live settings to PostgreSQL (schema v6: `cluster_config`, `cluster_nodes`, `scheduler_lease`, `jobs`, `objects`, `workers`, `cluster_settings`).
 
 ### Core Safety Invariants
 
@@ -74,8 +78,8 @@ Even with hardened PostgreSQL fencing, single-leader Active-Passive HA has expli
 
 ---
 
-## 4. Phased Evolution Roadmap
+## 4. Architecture Evolution Status
 
-- **Phase 1 (Implemented):** Hardened fenced PostgreSQL single-leader HA (`FOR KEY SHARE` / `FOR UPDATE`, local monotonic `LeaseDeadline`, atomic `REPEATABLE READ` recovery with concurrent renewal, `pg_is_in_recovery()` failover protection, schema v5 `cluster_settings` + `advertise_endpoint`, non-deadlocking Kubernetes `Deployment` Helm chart, local `deploy/ha` Compose stack, and jittered client/attempt failover).
-- **Phase 2 (Optional Ingress Scale-Out):** Stateless edge/API gateway nodes forwarding/relaying Console reads and `Watch`/`Invoke` streams via Redis/Valkey Streams or NATS while PostgreSQL remains the authoritative fenced journal.
-- **Phase 3 (Horizontal Scheduling Scale-Out):** Multi-leader sharding by `namespace` (`scheduler_lease` keyed by `shard_id`), where each shard runs an independent in-memory scheduler and gateway routing forwards requests to the owning shard leader.
+- **Phase 1 (Implemented):** Hardened fenced PostgreSQL single-leader HA (`FOR KEY SHARE` and `FOR UPDATE`, local monotonic `LeaseDeadline`, atomic `REPEATABLE READ` recovery with concurrent renewal, `pg_is_in_recovery()` failover protection, `cluster_settings` and `advertise_endpoint`, non-deadlocking Kubernetes `Deployment` Helm chart, local `deploy/ha` Compose stack, and jittered client and attempt failover).
+- **Phase 2 (Implemented in `v0.8.0`):** Stateless `anyserve gateway` nodes forwarding requests and coalescing `Watch` streams, with optional Redis or NATS live event fan-out (`--relay-redis-url`) while PostgreSQL remains the authoritative fenced journal.
+- **Phase 3 (Implemented in `v0.8.0`):** Multi-shard horizontal scale-out by `namespace` (`shard_id = xxhash3_64(namespace) % S`, schema v6 `scheduler_lease` keyed by `shard_id`), incremental minimal-churn shard rebalancing, and offline resharding via `anyserve db reshard`. See [distributed-sharding-design.md](distributed-sharding-design.md) for the full engineering contract.

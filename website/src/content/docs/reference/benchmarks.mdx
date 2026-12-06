@@ -1,0 +1,75 @@
+---
+title: Benchmarks
+description: Measured v0.8.0 control-plane throughput, latency, memory footprint, active limiters, and reproduction commands.
+---
+
+This page summarizes measured `v0.8.0` (`0ad45ef`) control-plane performance against `v0.7.0`-era `main` (`6f2af91`), names the active bottleneck for each workload, and lists commands to reproduce every result on your own hardware.
+
+<figure class="media-frame">
+  <img src="/anyserve/assets/benchmarks-v0.8.svg" alt="Four-panel chart of AnyServe v0.8.0 5-round alternating A/B benchmark improvements across S1, S2, and S3 workloads" />
+  <figcaption class="media-caption">5-round alternating A/B results on a 16-vCPU Linux host with 0 errors across 1,847,394 completed v0.8.0 requests.</figcaption>
+</figure>
+
+## Test environment
+
+All runs used release binaries built with `cargo build --release --locked -p anyserve -p anyserve-bench` on one host.
+
+- **CPU**: Intel Xeon Platinum 8259CL at 2.50 GHz (16 logical CPUs, full affinity `0..15`).
+- **OS and toolchain**: Linux 6.14 (`x86_64`, glibc 2.39), `rustc 1.92.0`.
+- **Control plane**: Default 16-thread Tokio runtime, fresh SQLite WAL journal per case with `full_sync = true` (`PRAGMA synchronous = FULL`), auth disabled, `[console] enabled = false`.
+- **Load generator**: `max(4, concurrency / 8)` worker processes (2 Tokio threads each, concurrency 16) and 1 client process (4 Tokio threads, `min(concurrency, 8)` HTTP/2 channels).
+- **Protocol**: 5 alternating A/B rounds (`6f2af91` then `0ad45ef` per case), 10 seconds measured after 3 seconds warmup. CPU profiling ran in a separate sampled pass (`bench/load/run.sh --profile`) and is excluded from latency and throughput tables.
+
+## Five-round A/B comparison
+
+Each value reports the 5-run median followed by `min..max`. Both builds completed every run with `0` errors.
+
+| Workload | Metric | `6f2af91` median (range) | `v0.8.0` median (range) | Delta |
+|---|---|---:|---:|---:|
+| `S1-c16` invoke-buffered | req/s | 10,332.9 (10,305.6..10,364.8) | **11,985.8** (11,972.5..12,062.9) | +16.0% |
+| `S1-c16` | p50 / p99 ms | 1.49 / 2.72 | **1.28 / 2.32** | -13.8% / -14.4% |
+| `S1-c16` | max ms | 98.27 (60.87..102.65) | **6.07** (4.98..16.86) | -93.8% |
+| `S1-c16` | CP RSS MiB | 93.22 (92.65..93.26) | **72.46** (71.92..72.75) | -22.3% |
+| `S1-c64` invoke-buffered | req/s | 10,809.4 (10,635.6..10,892.6) | **16,895.8** (16,782.3..16,952.9) | +56.3% |
+| `S1-c64` | p50 / p99 ms | 5.80 / 9.97 | **3.69 / 6.47** | -36.4% / -35.1% |
+| `S1-c64` | CP RSS MiB | 98.19 (97.62..98.70) | **76.71** (76.61..77.35) | -21.9% |
+| `S2-c16` invoke-stream (64 x 1 KiB) | req/s | 5,847.6 (5,692.0..5,921.6) | **6,837.7** (6,817.2..6,927.2) | +16.9% |
+| `S2-c16` | p50 / p99 ms | 2.65 / 4.65 | **2.26 / 4.03** | -14.6% / -13.2% |
+| `S2-c16` | CP CPU % | 723.0 (702.2..730.0) | **659.8** (658.5..671.4) | -8.7% |
+| `S2-c16` | CP RSS MiB | 423.36 (422.27..436.77) | **74.69** (74.41..74.89) | -82.4% |
+| `S3-c16` submit-durable (`FULL`) | req/s | 675.0 (671.9..683.0) | **1,175.2** (1,138.8..1,302.8) | +74.1% |
+| `S3-c16` | p50 / p99 ms | 22.49 / 48.03 | **13.58 / 16.96** | -39.6% / -64.7% |
+| `S3-c16` | max ms | 66.10 (57.59..69.77) | **23.75** (19.58..31.64) | -64.1% |
+| `S3-c16` | CP RSS MiB | 82.58 (81.12..83.06) | **73.22** (72.43..73.60) | -11.3% |
+
+## Active limiters and what changed
+
+- **`S1` invoke-buffered**: Moving UUIDv4 generation, causal timer sweeps, `pb::Assign` serialization, and channel sends outside `Inner::state`, splitting `JobMeta` from `JobPayload`, and materializing `JobIndex` B-trees lazily removed scheduler lock contention from the top-10 CPU profile. `S1-c64` now saturates ~13.9 of 16 vCPUs across client, control plane, and workers, bounded by HTTP/2 and gRPC framing (`H2Stream` 43.3%, `tonic::serve_connection` 30.2%, `h2::Connection` 25.0%).
+- **`S2` invoke-stream**: Compacting `LogEntry` from 176 B to 72 B, storing retained terminal `Finished` events inline while shrinking `VecDeque` buffers to `0` bytes, replacing `Arc<Notify>` with inline `Waker` slots, batching `ByteBudget` credits, and coalescing cumulative `Ack` frames reduced RSS by `82.4%`. `S2-c16` is now bound by HTTP/2 streaming framing and piping (`H2Stream` 36.3%, `PipeToSendStream` 23.3%, `receive_uploads` 20.7%).
+- **`S3` submit-durable**: Fusing `Accept` and first `AttemptStart` into one atomic `AcceptAndStart` insert (cutting 3 serial WAL fsyncs to 2), moving SQLite writes onto a dedicated `libsqlite3-sys` prepared-statement thread with microsecond `Condvar` wave coalescing, and moving `PASSIVE` WAL checkpoints off the commit path raised mean group-commit batch size to `15.96 / 16`. `S3-c16` is now bound by 2 serial `PRAGMA synchronous = FULL` `fdatasync` commits plus `sqlite3VdbeExec` (26.1% of CP CPU), near the ~12.9 ms raw disk `fdatasync` plus loopback RTT floor on the same volume.
+
+## Caveats
+
+- Each side of the A/B run executed its own `anyserve` server and `anyserve-bench` binaries, so deltas capture end-to-end improvements across both control plane and client SDK.
+- Headless `bench/load/run.sh` disables `[console]`, keeping lazy `JobIndex` B-trees dormant. When Console operators actively poll `/api/jobs`, `JobIndex` materializes and reduces the lazy-index portion of `S1` throughput gains. Measure active-console overhead separately with `bench/load/console.py`.
+- Single-request `max ms` ranges overlapped on `S1-c64` (`16.88..29.18` vs `13.80..30.16`) and `S2-c16` (`19.11..22.86` vs `18.57..20.26`).
+
+## Reproduce on your hardware
+
+Run the unprofiled baseline matrix:
+
+```bash
+./bench/load/run.sh --cases S1-c16,S1-c64,S2-c16,S3-c16 --duration 10s --warmup 3s --repeat 2
+```
+
+Capture separate sampled CPU profiles and `stats.json` counters:
+
+```bash
+./bench/load/run.sh --profile --duration 10s --warmup 3s
+```
+
+Benchmark with live Console operator polling active:
+
+```bash
+python3 bench/load/console.py --out bench/load/results/console-local --cases cold,S3-console --concurrency 16 --operators 2 --duration 10 --warmup 3 --repeat 1
+```

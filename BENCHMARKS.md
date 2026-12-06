@@ -2,6 +2,10 @@
 
 This document records the measured `v0.8.0` control-plane benchmark results, compares `v0.8.0` (`0ad45ef`) against `v0.7.0`-era main (`6f2af91`), names the active limiter for each workload, and provides commands to reproduce every number.
 
+<p align="center">
+  <img src="docs/assets/benchmarks-v0.8.svg" alt="AnyServe v0.8.0 five-round alternating A/B benchmark summary across S1 invoke-buffered, S2 invoke-stream, and S3 submit-durable workloads" width="100%" />
+</p>
+
 ## Test environment
 
 All measurements ran on a single host using release binaries built with `cargo build --release --locked -p anyserve -p anyserve-bench`.

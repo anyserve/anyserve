@@ -3,24 +3,24 @@ title: Configuration
 description: Configure anyserve serve via CLI flags, environment variables, server.toml, or live Console Settings.
 ---
 
-`anyserve serve` runs either zero-TOML (CLI flags + environment variables) or with `--config server.toml`. Precedence: **CLI flags > environment variables > TOML file > defaults**.
+`anyserve serve` runs either zero-TOML (CLI flags and environment variables) or with `--config server.toml`. Precedence order: **CLI flags > environment variables > TOML file > defaults**.
 
-## Zero-TOML flags & env vars
+## Zero-TOML flags and environment variables
 
 | Flag | Env fallback | Purpose |
 |---|---|---|
-| `--grpc-host`, `--grpc-port`, `--no-grpc` | — | Control the gRPC listener (default `127.0.0.1:50052`). |
-| `--console-listen ADDR` | — | Enable management HTTP, WebSocket (`/ws/v2/*`), and embedded Console. |
+| `--grpc-host`, `--grpc-port`, `--no-grpc` | None | Control the gRPC listener (default `127.0.0.1:50052`). |
+| `--console-listen ADDR` | None | Enable management HTTP, WebSocket (`/ws/v2/*`), and embedded Console. |
 | `--public-endpoint URL` | `ANYSERVE_PUBLIC_ENDPOINT` | Advertised endpoint shown in Console and `/api/overview`. |
 | `--client-token TOKEN` | `ANYSERVE_CLIENT_TOKENS` | Operator client tokens (comma-separated in env). |
 | `--worker-token TOKEN` | `ANYSERVE_WORKER_TOKENS` | Worker tokens (comma-separated in env). |
-| `--auto-token` | — | Generate & persist random `as_c_*` / `as_w_*` tokens when no auth is set. |
-| `--journal PATH` / `--ephemeral` | — | Choose SQLite path (default `.anyserve/journal.sqlite`) or disable persistence. |
+| `--auto-token` | None | Generate and persist random `as_c_*` and `as_w_*` tokens when no auth is set. |
+| `--journal PATH` or `--ephemeral` | None | Choose SQLite path (default `.anyserve/journal.sqlite`) or disable persistence. |
 | `--journal-max-bytes BYTES` | `ANYSERVE_JOURNAL_MAX_BYTES` | Cap SQLite database size with automatic terminal eviction. |
-| `--memory-limit MB` | `ANYSERVE_MEMORY_LIMIT_MB` | Scale pending/result/event byte budgets from total RAM. |
-| — | `ANYSERVE_SCOPED_TOKENS` | JSON array of `{ token, role, namespace, subject?, forced_pool? }`. |
-| — | `ANYSERVE_TOKEN_SIGNING_KEY` | Comma-separated HMAC keys verifying `asv1.` stateless tokens. |
-| — | `ANYSERVE_CONSOLE_AUTH_PORTAL_URL` | Optional token portal link shown in the Console UI. |
+| `--memory-limit MB` | `ANYSERVE_MEMORY_LIMIT_MB` | Scale pending, result, and event byte budgets from total RAM. |
+| None | `ANYSERVE_SCOPED_TOKENS` | JSON array of `{ token, role, namespace, subject?, forced_pool? }`. |
+| None | `ANYSERVE_TOKEN_SIGNING_KEY` | Comma-separated HMAC keys verifying `asv1.` stateless tokens. |
+| None | `ANYSERVE_CONSOLE_AUTH_PORTAL_URL` | Optional token portal link shown in the Console UI. |
 
 ## `server.toml` reference
 
@@ -85,11 +85,11 @@ max_terminal_jobs = 10000
 Operators can edit runtime scheduling parameters, heartbeats, retention limits, and per-interface pool tiers live from **Console -> Settings** (`/settings`, backed by operator-only `GET/PUT /api/settings` and `POST /api/settings/reset`).
 
 - Changes apply immediately in memory without restarting the control plane.
-- On SQLite servers, overrides persist atomically to `<journal_dir>/runtime-settings.json` (`0600`) and reload on startup.
-- Auth tokens, TLS certificates, and bind addresses remain startup-only (file/CLI/env) and are never exposed or mutated over HTTP.
+- On SQLite servers, overrides persist atomically to `<journal_dir>/runtime-settings.json` (`0600`) and reload on startup. On PostgreSQL HA servers, overrides persist in `cluster_settings`.
+- Auth tokens, TLS certificates, and bind addresses remain startup-only (file, CLI, or env) and are never exposed or mutated over HTTP.
 
 ## Authentication boundaries
 
-- If all token/signing-key lists are empty and `--auto-token` is omitted, auth is disabled.
-- Once enabled: `/healthz`, `/readyz`, and `/api/info` stay public; `/metrics` and `/api/settings*` require an **operator** token (`[auth].client_tokens`); Console `/api/*` accepts operator tokens (global view) or scoped/signed tenant `client` tokens (strictly restricted to their own namespace).
+- If all token and signing-key lists are empty and `--auto-token` is omitted, auth is disabled.
+- Once enabled, `/healthz`, `/readyz`, and `/api/info` stay public; `/metrics` and `/api/settings*` require an **operator** token (`[auth].client_tokens`); Console `/api/*` accepts operator tokens (global view) or scoped and signed tenant `client` tokens (restricted to their own namespace).
 - Terminate management HTTP TLS at your reverse proxy or ingress.
