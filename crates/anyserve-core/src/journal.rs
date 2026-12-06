@@ -243,34 +243,51 @@ pub(crate) trait JournalBackend: Send + Sync {
         op: JournalOp,
     ) -> Result<oneshot::Receiver<CommitOutcome>, RuntimeError>;
 
-    fn spec_hash<'a>(&'a self, job_id: &'a str) -> BoxFuture<'a, Result<Option<String>>>;
+    fn spec_hash<'a>(&'a self, _job_id: &'a str) -> BoxFuture<'a, Result<Option<String>>> {
+        Box::pin(async { Ok(None) })
+    }
 
-    fn receipt<'a>(&'a self, lease_id: &'a str) -> BoxFuture<'a, Result<Option<(String, String)>>>;
+    fn receipt<'a>(
+        &'a self,
+        _lease_id: &'a str,
+    ) -> BoxFuture<'a, Result<Option<(String, String)>>> {
+        Box::pin(async { Ok(None) })
+    }
 
     fn load_job<'a>(
         &'a self,
-        job_id: &'a str,
-        include_outputs: bool,
-        result_budget: Arc<ByteBudget>,
-    ) -> BoxFuture<'a, Result<Option<StoredJob>>>;
+        _job_id: &'a str,
+        _include_outputs: bool,
+        _result_budget: Arc<ByteBudget>,
+    ) -> BoxFuture<'a, Result<Option<StoredJob>>> {
+        Box::pin(async { Ok(None) })
+    }
 
     fn load_job_preview<'a>(
         &'a self,
-        job_id: &'a str,
-    ) -> BoxFuture<'a, Result<Option<StoredJobPreview>>>;
+        _job_id: &'a str,
+    ) -> BoxFuture<'a, Result<Option<StoredJobPreview>>> {
+        Box::pin(async { Ok(None) })
+    }
 
     fn scan_jobs<'a>(
         &'a self,
-        from_ms: u64,
-        to_ms: u64,
-        before: Option<(u64, String)>,
-        namespace: Option<&'a str>,
-        limit: usize,
-    ) -> BoxFuture<'a, Result<Vec<StoredJob>>>;
+        _from_ms: u64,
+        _to_ms: u64,
+        _before: Option<(u64, String)>,
+        _namespace: Option<&'a str>,
+        _limit: usize,
+    ) -> BoxFuture<'a, Result<Vec<StoredJob>>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
 
-    fn purge<'a>(&'a self, term: u64, before_ms: u64) -> BoxFuture<'a, Result<usize>>;
+    fn purge<'a>(&'a self, _term: u64, _before_ms: u64) -> BoxFuture<'a, Result<usize>> {
+        Box::pin(async { Ok(0) })
+    }
 
-    fn stats(&self) -> JournalStats;
+    fn stats(&self) -> JournalStats {
+        JournalStats::default()
+    }
 
     /// Whether this backend persists live runtime settings across failovers.
     fn supports_cluster_settings(&self) -> bool {
@@ -314,7 +331,9 @@ pub(crate) trait JournalBackend: Send + Sync {
         Box::pin(async { None })
     }
 
-    fn close(&self) -> BoxFuture<'_, ()>;
+    fn close(&self) -> BoxFuture<'_, ()> {
+        Box::pin(async {})
+    }
 }
 
 #[derive(Debug)]

@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use bytes::Bytes;
 use tokio::sync::watch;
 
-use super::api::Metadata;
+use super::api::{Metadata, metadata_bytes};
 use super::events::ByteBudget;
 use crate::error::RuntimeError;
 
@@ -42,12 +42,7 @@ impl InputLog {
     }
 
     pub(crate) fn push(&self, data: Bytes, metadata: Metadata) -> Result<(), RuntimeError> {
-        let cost = CHUNK_OVERHEAD
-            + data.len() as u64
-            + metadata
-                .iter()
-                .map(|(key, value)| (key.len() + value.len()) as u64)
-                .sum::<u64>();
+        let cost = CHUNK_OVERHEAD + data.len() as u64 + metadata_bytes(&metadata) as u64;
         let mut inner = self.inner.lock().expect("input log poisoned");
         if inner.finished || inner.aborted {
             return Err(RuntimeError::invalid("input stream is already closed"));

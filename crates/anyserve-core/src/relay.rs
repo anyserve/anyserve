@@ -280,16 +280,16 @@ impl RedisRelay {
                     payload = redis::from_redis_value::<Vec<u8>>(value).ok();
                 }
             }
-            if let (Some(sequence), Some(payload)) = (sequence, payload) {
-                if sequence > after_sequence {
-                    events.push(serde_json::from_slice(payload.as_slice()).map_err(|error| {
-                        redis::RedisError::from((
-                            redis::ErrorKind::UnexpectedReturnType,
-                            "invalid Anyserve event payload",
-                            error.to_string(),
-                        ))
-                    })?);
-                }
+            if let (Some(sequence), Some(payload)) = (sequence, payload)
+                && sequence > after_sequence
+            {
+                events.push(serde_json::from_slice(payload.as_slice()).map_err(|error| {
+                    redis::RedisError::from((
+                        redis::ErrorKind::UnexpectedReturnType,
+                        "invalid Anyserve event payload",
+                        error.to_string(),
+                    ))
+                })?);
             }
         }
         if after_sequence > 0

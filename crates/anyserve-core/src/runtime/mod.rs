@@ -183,17 +183,141 @@ impl Timers {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LeaseStatus {
+    Active,
+    Standby,
+    Lost,
+    Expired,
+}
+
+/// Consolidates leadership activation, local monotonic lease expiry, lease-loss
+/// fencing, and shutdown signalling behind one source of truth.
+pub(crate) struct LeadershipGate {
+    leader_active: AtomicBool,
+    lease_lost: AtomicBool,
+    leadership_tx: watch::Sender<bool>,
+    lease_lost_tx: watch::Sender<bool>,
+    stop_tx: watch::Sender<bool>,
+    lease_handle: Mutex<Option<LeaseHandle>>,
+    lease_deadline: ArcSwapOption<LeaseDeadline>,
+}
+
+impl LeadershipGate {
+    fn new(initially_active: bool) -> (Self, watch::Receiver<bool>) {
+        let (leadership_tx, _) = watch::channel(initially_active);
+        let (lease_lost_tx, _) = watch::channel(false);
+        let (stop_tx, stop_rx) = watch::channel(false);
+        (
+            Self {
+                leader_active: AtomicBool::new(initially_active),
+                lease_lost: AtomicBool::new(false),
+                leadership_tx,
+                lease_lost_tx,
+                stop_tx,
+                lease_handle: Mutex::new(None),
+                lease_deadline: ArcSwapOption::empty(),
+            },
+            stop_rx,
+        )
+    }
+
+    pub(crate) fn is_lease_lost(&self) -> bool {
+        self.lease_lost.load(Ordering::Acquire)
+    }
+
+    fn is_stopped_or_lost(&self) -> bool {
+        *self.stop_tx.borrow() || self.is_lease_lost()
+    }
+
+    pub(crate) fn check(&self) -> LeaseStatus {
+        if self.is_lease_lost() {
+            return LeaseStatus::Lost;
+        }
+        if !self.leader_active.load(Ordering::Acquire) {
+            return LeaseStatus::Standby;
+        }
+        if self
+            .lease_deadline
+            .load()
+            .as_ref()
+            .is_some_and(|d| d.is_expired())
+        {
+            return LeaseStatus::Expired;
+        }
+        LeaseStatus::Active
+    }
+
+    fn activate(&self, lease: LeaseHandle, deadline: Option<Arc<LeaseDeadline>>) {
+        *self.lease_handle.lock() = Some(lease);
+        self.lease_deadline.store(deadline);
+        self.leader_active.store(true, Ordering::Release);
+        self.leadership_tx.send_replace(true);
+    }
+
+    fn try_begin_lease_loss(&self) -> bool {
+        if self.lease_lost.swap(true, Ordering::AcqRel) {
+            return false;
+        }
+        self.leader_active.store(false, Ordering::Release);
+        self.lease_deadline.store(None);
+        self.leadership_tx.send_replace(false);
+        self.stop_tx.send_replace(true);
+        true
+    }
+
+    fn notify_lease_lost(&self) {
+        self.lease_lost_tx.send_replace(true);
+    }
+
+    fn begin_drain(&self) {
+        self.leadership_tx.send_replace(false);
+    }
+
+    fn begin_shutdown(&self) -> bool {
+        let already_lost = self.is_lease_lost();
+        self.stop_tx.send_replace(true);
+        already_lost
+    }
+
+    fn deactivate_for_shutdown(&self) {
+        self.leader_active.store(false, Ordering::Release);
+        self.lease_deadline.store(None);
+    }
+
+    fn take_lease_handle(&self) -> Option<LeaseHandle> {
+        self.lease_handle.lock().take()
+    }
+
+    fn subscribe_leadership(&self) -> watch::Receiver<bool> {
+        self.leadership_tx.subscribe()
+    }
+
+    fn subscribe_stop(&self) -> watch::Receiver<bool> {
+        self.stop_tx.subscribe()
+    }
+
+    async fn wait_for_lease_loss(&self) {
+        if self.is_lease_lost() {
+            return;
+        }
+        let mut rx = self.lease_lost_tx.subscribe();
+        loop {
+            if *rx.borrow() || self.is_lease_lost() {
+                return;
+            }
+            if rx.changed().await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        }
+    }
+}
+
 pub(crate) struct Inner {
     pub(crate) config: RuntimeConfig,
     pub(crate) live: ArcSwap<LiveRuntimeSettings>,
     pub(crate) generation: AtomicU64,
-    pub(crate) leader_active: AtomicBool,
-    pub(crate) lease_lost: AtomicBool,
-    pub(crate) leadership_tx: watch::Sender<bool>,
-    pub(crate) lease_lost_tx: watch::Sender<bool>,
-    pub(crate) stop_tx: watch::Sender<bool>,
-    pub(crate) lease_handle: Mutex<Option<LeaseHandle>>,
-    pub(crate) lease_deadline: ArcSwapOption<LeaseDeadline>,
+    pub(crate) leadership: LeadershipGate,
     pub(crate) purge_in_flight: AtomicBool,
     state: Mutex<State>,
     pub(crate) journal: Option<Arc<dyn JournalBackend>>,
@@ -243,6 +367,13 @@ impl Drop for StateGuard<'_> {
 }
 
 impl Inner {
+    pub(crate) fn postgres_config(&self) -> Option<&api::PostgresConfig> {
+        self.config
+            .journal
+            .as_ref()
+            .and_then(|journal| journal.postgres.as_ref())
+    }
+
     pub(crate) fn live(&self) -> ArcSwapGuard<Arc<LiveRuntimeSettings>> {
         self.live.load()
     }
@@ -432,7 +563,7 @@ impl Inner {
         let Some(journal) = &self.journal else {
             return;
         };
-        if !self.leader_active.load(Ordering::Acquire) {
+        if !self.has_valid_lease_now() {
             return;
         }
         let Some(retention) = self.config.journal.as_ref().map(|c| c.retention) else {
@@ -450,7 +581,7 @@ impl Inner {
     }
 
     pub(crate) fn activate_leadership(&self, leadership: Leadership) {
-        if *self.stop_tx.borrow() || self.lease_lost.load(Ordering::Acquire) {
+        if self.leadership.is_stopped_or_lost() {
             let lease = leadership.lease;
             tokio::spawn(async move {
                 lease.relinquish().await;
@@ -494,11 +625,7 @@ impl Inner {
         let deadline = leadership.lease.deadline();
         {
             let st = self.lock();
-            if st.shutting_down
-                || *self.stop_tx.borrow()
-                || self.lease_lost.load(Ordering::Acquire)
-                || *lost_rx.borrow()
-            {
+            if st.shutting_down || self.leadership.is_stopped_or_lost() || *lost_rx.borrow() {
                 drop(st);
                 let lease = leadership.lease;
                 tokio::spawn(async move {
@@ -506,11 +633,8 @@ impl Inner {
                 });
                 return;
             }
-            *self.lease_handle.lock() = Some(leadership.lease);
-            self.lease_deadline.store(deadline);
             *self.journal_status.lock() = JournalStatus::Healthy;
-            self.leader_active.store(true, Ordering::Release);
-            self.leadership_tx.send_replace(true);
+            self.leadership.activate(leadership.lease, deadline);
         }
         for op in pending_worker_ops {
             self.persist_worker_op(op);
@@ -518,45 +642,62 @@ impl Inner {
         tokio::spawn(lease_loss_watcher(
             self.me.clone(),
             lost_rx,
-            self.stop_tx.subscribe(),
+            self.leadership.subscribe_stop(),
         ));
+    }
+
+    pub(crate) fn ensure_active_leader(&self) -> Result<(), RuntimeError> {
+        match self.leadership.check() {
+            LeaseStatus::Active => Ok(()),
+            LeaseStatus::Standby => Err(RuntimeError::unavailable(
+                "control plane replica is on standby",
+            )),
+            LeaseStatus::Lost => Err(RuntimeError::unavailable(
+                "control plane lost its leadership lease",
+            )),
+            LeaseStatus::Expired => {
+                self.mark_lease_lost("local monotonic leadership lease deadline expired");
+                Err(RuntimeError::unavailable(
+                    "control plane lost its leadership lease",
+                ))
+            }
+        }
     }
 
     /// Lock-free hot-path leadership & local monotonic lease check for callers
     /// that do NOT hold `self.lock()`. Synchronously fences local state if the
     /// monotonic lease deadline has elapsed.
     pub(crate) fn has_valid_lease_now(&self) -> bool {
-        if self.lease_lost.load(Ordering::Acquire) || !self.leader_active.load(Ordering::Acquire) {
-            return false;
+        match self.leadership.check() {
+            LeaseStatus::Active => true,
+            LeaseStatus::Expired => {
+                self.mark_lease_lost("local monotonic leadership lease deadline expired");
+                false
+            }
+            LeaseStatus::Standby | LeaseStatus::Lost => false,
         }
-        if let Some(deadline) = self.lease_deadline.load().as_ref()
-            && deadline.is_expired()
-        {
-            self.mark_lease_lost("local monotonic leadership lease deadline expired");
-            return false;
-        }
-        true
     }
 
     /// Leadership & local monotonic lease check for callers already holding `st`.
     pub(crate) fn has_valid_lease_locked(&self, st: &mut State) -> bool {
-        if st.shutting_down
-            || self.lease_lost.load(Ordering::Acquire)
-            || !self.leader_active.load(Ordering::Acquire)
-        {
+        if st.shutting_down {
             return false;
         }
-        if let Some(deadline) = self.lease_deadline.load().as_ref()
-            && deadline.is_expired()
-        {
-            self.mark_lease_lost_locked(st, "local monotonic leadership lease deadline expired");
-            return false;
+        match self.leadership.check() {
+            LeaseStatus::Active => true,
+            LeaseStatus::Expired => {
+                self.mark_lease_lost_locked(
+                    st,
+                    "local monotonic leadership lease deadline expired",
+                );
+                false
+            }
+            LeaseStatus::Standby | LeaseStatus::Lost => false,
         }
-        true
     }
 
     pub(crate) fn mark_lease_lost(&self, reason: &str) {
-        if self.lease_lost.load(Ordering::Acquire) {
+        if self.leadership.is_lease_lost() {
             return;
         }
         let mut st = self.lock();
@@ -564,14 +705,10 @@ impl Inner {
     }
 
     pub(crate) fn mark_lease_lost_locked(&self, st: &mut State, reason: &str) {
-        if self.lease_lost.swap(true, Ordering::AcqRel) {
+        if !self.leadership.try_begin_lease_loss() {
             return;
         }
         tracing::error!(reason = %reason, "control plane lost leadership lease; fencing local state");
-        self.leader_active.store(false, Ordering::Release);
-        self.lease_deadline.store(None);
-        self.leadership_tx.send_replace(false);
-        self.stop_tx.send_replace(true);
         *self.journal_status.lock() = JournalStatus::Failed(reason.to_string());
         st.shutting_down = true;
         for lease in st.leases.values() {
@@ -595,7 +732,7 @@ impl Inner {
                 let _ = waiter.send(Err(err.clone()));
             }
         }
-        self.lease_lost_tx.send_replace(true);
+        self.leadership.notify_lease_lost();
     }
 
     fn recover(&self, recovery: Recovery) -> Vec<crate::journal::JournalOp> {
@@ -663,12 +800,7 @@ impl Inner {
                 }
                 self.insert_recovered_terminal_locked(&mut st, stored);
             }
-            while st.terminal_order.len() > max_terminal {
-                let Some(evicted) = self.evict_oldest_terminal_locked(&mut st) else {
-                    break;
-                };
-                st.released.jobs.push(evicted);
-            }
+            self.evict_excess_terminal_locked(&mut st, max_terminal);
         }
         let mut pending_worker_ops = Vec::new();
         if self.worker_registry_enabled() {
@@ -1048,9 +1180,7 @@ impl Runtime {
         let event_budget = config.max_event_bytes;
         let input_budget = config.max_pending_bytes;
         let result_budget = config.max_result_bytes;
-        let (leadership_tx, _) = watch::channel(initially_active);
-        let (lease_lost_tx, _) = watch::channel(false);
-        let (stop_tx, stop_rx) = watch::channel(false);
+        let (leadership, stop_rx) = LeadershipGate::new(initially_active);
         let standby_backend = (!initially_active)
             .then(|| journal.as_ref().cloned())
             .flatten();
@@ -1062,13 +1192,7 @@ impl Runtime {
         let live_initial = LiveRuntimeSettings::from_config(&config);
         let inner = Arc::new_cyclic(|me| Inner {
             generation: AtomicU64::new(generation),
-            leader_active: AtomicBool::new(initially_active),
-            lease_lost: AtomicBool::new(false),
-            leadership_tx,
-            lease_lost_tx,
-            stop_tx,
-            lease_handle: Mutex::new(None),
-            lease_deadline: ArcSwapOption::empty(),
+            leadership,
             purge_in_flight: AtomicBool::new(false),
             state: Mutex::new(State {
                 generation,
@@ -1114,6 +1238,20 @@ impl Runtime {
         (**self.inner.live()).clone()
     }
 
+    fn apply_live_settings(&self, next: LiveRuntimeSettings) -> LiveRuntimeSettings {
+        let max_terminal = next.max_terminal_jobs;
+        self.inner.live.store(Arc::new(next.clone()));
+        {
+            let mut st = self.inner.lock();
+            let now = now_ms();
+            self.inner.evict_terminal_locked(&mut st, now);
+            self.inner
+                .evict_excess_terminal_locked(&mut st, max_terminal);
+            self.inner.dispatch_locked(&mut st, now);
+        }
+        next
+    }
+
     /// Validates and applies updated operational settings immediately without
     /// restarting the control plane.
     pub fn update_live_settings(
@@ -1121,41 +1259,12 @@ impl Runtime {
         next: LiveRuntimeSettings,
     ) -> Result<LiveRuntimeSettings, RuntimeError> {
         next.validate(self.inner.config.max_attempts_limit)?;
-        let max_terminal = next.max_terminal_jobs;
-        self.inner.live.store(Arc::new(next.clone()));
-        {
-            let mut st = self.inner.lock();
-            let now = now_ms();
-            self.inner.evict_terminal_locked(&mut st, now);
-            while st.terminal_order.len() > max_terminal {
-                let Some(evicted) = self.inner.evict_oldest_terminal_locked(&mut st) else {
-                    break;
-                };
-                st.released.jobs.push(evicted);
-            }
-            self.inner.dispatch_locked(&mut st, now);
-        }
-        Ok(next)
+        Ok(self.apply_live_settings(next))
     }
 
     /// Restores live operational settings back to the startup baseline.
     pub fn reset_live_settings(&self) -> LiveRuntimeSettings {
-        let baseline = self.baseline_settings();
-        let max_terminal = baseline.max_terminal_jobs;
-        self.inner.live.store(Arc::new(baseline.clone()));
-        {
-            let mut st = self.inner.lock();
-            let now = now_ms();
-            self.inner.evict_terminal_locked(&mut st, now);
-            while st.terminal_order.len() > max_terminal {
-                let Some(evicted) = self.inner.evict_oldest_terminal_locked(&mut st) else {
-                    break;
-                };
-                st.released.jobs.push(evicted);
-            }
-            self.inner.dispatch_locked(&mut st, now);
-        }
-        baseline
+        self.apply_live_settings(self.baseline_settings())
     }
 
     pub fn generation(&self) -> u64 {
@@ -1167,27 +1276,15 @@ impl Runtime {
     }
 
     pub fn lease_lost(&self) -> bool {
-        self.inner.lease_lost.load(Ordering::Acquire)
+        self.inner.leadership.is_lease_lost()
     }
 
     pub fn shard_id(&self) -> u32 {
-        self.inner
-            .config
-            .journal
-            .as_ref()
-            .and_then(|journal| journal.postgres.as_ref())
-            .map(|postgres| postgres.shard_id)
-            .unwrap_or(0)
+        self.inner.postgres_config().map_or(0, |pg| pg.shard_id)
     }
 
     pub fn shard_count(&self) -> u32 {
-        self.inner
-            .config
-            .journal
-            .as_ref()
-            .and_then(|journal| journal.postgres.as_ref())
-            .map(|postgres| postgres.shard_count)
-            .unwrap_or(1)
+        self.inner.postgres_config().map_or(1, |pg| pg.shard_count)
     }
 
     pub fn supports_cluster_settings(&self) -> bool {
@@ -1195,6 +1292,45 @@ impl Runtime {
             .journal
             .as_ref()
             .is_some_and(|j| j.supports_cluster_settings())
+    }
+
+    async fn write_cluster_settings_if_version(
+        &self,
+        settings: Option<&LiveRuntimeSettings>,
+        expected_version: Option<u64>,
+    ) -> Result<bool, RuntimeError> {
+        self.ensure_active_leader()?;
+        let Some(journal) = &self.inner.journal else {
+            return Ok(false);
+        };
+        if !journal.supports_cluster_settings() {
+            return Ok(false);
+        }
+        let encoded = settings
+            .map(|settings| {
+                serde_json::to_string(settings).map_err(|err| {
+                    RuntimeError::invalid(format!("serialize runtime settings: {err}"))
+                })
+            })
+            .transpose()?;
+        let term = self.inner.generation.load(Ordering::Acquire);
+        let outcome = journal
+            .save_cluster_settings_if_version(term, encoded.as_deref(), expected_version)
+            .await
+            .map_err(|err| RuntimeError::unavailable(format!("{err:#}")))?;
+        match outcome {
+            CommitOutcome::Committed => Ok(true),
+            CommitOutcome::Fenced(reason) => {
+                self.inner.mark_lease_lost(&reason);
+                Err(RuntimeError::unavailable(reason))
+            }
+            CommitOutcome::RolledBack(reason) if reason.contains("version conflict") => {
+                Err(RuntimeError::conflict(reason))
+            }
+            CommitOutcome::RolledBack(reason) | CommitOutcome::Unknown(reason) => {
+                Err(RuntimeError::unavailable(reason))
+            }
+        }
     }
 
     /// Persists live runtime settings to the shared cluster journal (PostgreSQL)
@@ -1212,33 +1348,8 @@ impl Runtime {
         settings: &LiveRuntimeSettings,
         expected_version: Option<u64>,
     ) -> Result<bool, RuntimeError> {
-        self.ensure_active_leader()?;
-        let Some(journal) = &self.inner.journal else {
-            return Ok(false);
-        };
-        if !journal.supports_cluster_settings() {
-            return Ok(false);
-        }
-        let encoded = serde_json::to_string(settings)
-            .map_err(|err| RuntimeError::invalid(format!("serialize runtime settings: {err}")))?;
-        let term = self.inner.generation.load(Ordering::Acquire);
-        let outcome = journal
-            .save_cluster_settings_if_version(term, Some(&encoded), expected_version)
+        self.write_cluster_settings_if_version(Some(settings), expected_version)
             .await
-            .map_err(|err| RuntimeError::unavailable(format!("{err:#}")))?;
-        match outcome {
-            CommitOutcome::Committed => Ok(true),
-            CommitOutcome::Fenced(reason) => {
-                self.inner.mark_lease_lost(&reason);
-                Err(RuntimeError::unavailable(reason))
-            }
-            CommitOutcome::RolledBack(reason) if reason.contains("version conflict") => {
-                Err(RuntimeError::conflict(reason))
-            }
-            CommitOutcome::RolledBack(reason) | CommitOutcome::Unknown(reason) => {
-                Err(RuntimeError::unavailable(reason))
-            }
-        }
     }
 
     /// Removes persisted cluster runtime settings overrides (restoring baseline).
@@ -1250,31 +1361,8 @@ impl Runtime {
         &self,
         expected_version: Option<u64>,
     ) -> Result<bool, RuntimeError> {
-        self.ensure_active_leader()?;
-        let Some(journal) = &self.inner.journal else {
-            return Ok(false);
-        };
-        if !journal.supports_cluster_settings() {
-            return Ok(false);
-        }
-        let term = self.inner.generation.load(Ordering::Acquire);
-        let outcome = journal
-            .save_cluster_settings_if_version(term, None, expected_version)
+        self.write_cluster_settings_if_version(None, expected_version)
             .await
-            .map_err(|err| RuntimeError::unavailable(format!("{err:#}")))?;
-        match outcome {
-            CommitOutcome::Committed => Ok(true),
-            CommitOutcome::Fenced(reason) => {
-                self.inner.mark_lease_lost(&reason);
-                Err(RuntimeError::unavailable(reason))
-            }
-            CommitOutcome::RolledBack(reason) if reason.contains("version conflict") => {
-                Err(RuntimeError::conflict(reason))
-            }
-            CommitOutcome::RolledBack(reason) | CommitOutcome::Unknown(reason) => {
-                Err(RuntimeError::unavailable(reason))
-            }
-        }
     }
 
     pub async fn cluster_settings_version(&self) -> Result<Option<u64>, RuntimeError> {
@@ -1333,41 +1421,15 @@ impl Runtime {
     }
 
     pub fn subscribe_leadership(&self) -> watch::Receiver<bool> {
-        self.inner.leadership_tx.subscribe()
+        self.inner.leadership.subscribe_leadership()
     }
 
     pub async fn wait_for_lease_loss(&self) {
-        if self.inner.lease_lost.load(Ordering::Acquire) {
-            return;
-        }
-        let mut rx = self.inner.lease_lost_tx.subscribe();
-        loop {
-            if *rx.borrow() || self.inner.lease_lost.load(Ordering::Acquire) {
-                return;
-            }
-            if rx.changed().await.is_err() {
-                std::future::pending::<()>().await;
-            }
-        }
+        self.inner.leadership.wait_for_lease_loss().await;
     }
 
     pub fn ensure_active_leader(&self) -> Result<(), RuntimeError> {
-        if self.inner.lease_lost.load(Ordering::Acquire) {
-            return Err(RuntimeError::unavailable(
-                "control plane lost its leadership lease",
-            ));
-        }
-        if !self.inner.leader_active.load(Ordering::Acquire) {
-            return Err(RuntimeError::unavailable(
-                "control plane replica is on standby",
-            ));
-        }
-        if !self.inner.has_valid_lease_now() {
-            return Err(RuntimeError::unavailable(
-                "control plane lost its leadership lease",
-            ));
-        }
-        Ok(())
+        self.inner.ensure_active_leader()
     }
 
     pub(crate) fn result_budget(&self) -> Arc<ByteBudget> {
@@ -1430,15 +1492,13 @@ impl Runtime {
                 "routing keys (affinity_key, fairness_key, concurrency_key) must be at most {ident_limit} bytes"
             )));
         }
-        let metadata_bytes =
-            |m: &api::Metadata| m.iter().map(|(k, v)| k.len() + v.len()).sum::<usize>();
         let metadata = spec.demand.interface.len()
             + spec.demand.affinity_key.len()
             + spec.policy.fairness_key.len()
             + spec.policy.concurrency_key.len()
-            + metadata_bytes(&spec.metadata)
-            + metadata_bytes(&spec.demand.required_attributes)
-            + metadata_bytes(&spec.demand.preferred_attributes)
+            + api::metadata_bytes(&spec.metadata)
+            + api::metadata_bytes(&spec.demand.required_attributes)
+            + api::metadata_bytes(&spec.demand.preferred_attributes)
             + spec
                 .demand
                 .required_capacity
@@ -1448,7 +1508,7 @@ impl Runtime {
             + spec
                 .inputs
                 .iter()
-                .map(|o| metadata_bytes(o.metadata()))
+                .map(|o| api::metadata_bytes(o.metadata()))
                 .sum::<usize>();
         if metadata > limits.max_metadata_bytes as usize {
             return Err(RuntimeError::invalid(format!(
@@ -1539,11 +1599,7 @@ impl Runtime {
                 let mut st = self.inner.lock();
                 let now = now_ms();
                 if let Some(job) = st.jobs.get_mut(&scoped_id) {
-                    if job.indeterminate {
-                        return Err(RuntimeError::unavailable(format!(
-                            "job '{raw_id}' has an unknown commit outcome until restart"
-                        )));
-                    }
+                    job.ensure_accessible()?;
                     conflict(&job.spec_hash)?;
                     if !matches!(job.phase, Phase::Accepting) {
                         Next::Done(Box::new(SubmitOutcome {
@@ -1727,11 +1783,12 @@ impl Runtime {
         let ns = check_namespace(namespace)?;
         let scoped_id = identity::encode_scoped_id(ns, job_id);
         let st = self.inner.lock();
-        if let Some(job) = st.jobs.get(&scoped_id)
-            && !job.cold_terminal
-        {
-            let sub = job.log.subscribe();
-            return Ok(follow(sub, after_sequence, false, false));
+        if let Some(job) = st.jobs.get(&scoped_id) {
+            job.ensure_accessible()?;
+            if !job.cold_terminal {
+                let sub = job.log.subscribe();
+                return Ok(follow(sub, after_sequence, false, false));
+            }
         }
         if self.inner.journal.is_none() {
             return Err(RuntimeError::not_found("job", job_id));
@@ -1790,13 +1847,10 @@ impl Runtime {
         let log = {
             let st = self.inner.lock();
             match st.jobs.get(&scoped_id) {
-                Some(job) if job.indeterminate => {
-                    return Err(RuntimeError::unavailable(format!(
-                        "job '{job_id}' has an unknown commit outcome until restart"
-                    )));
+                Some(job) => {
+                    job.ensure_accessible()?;
+                    (!job.cold_terminal).then(|| Arc::clone(&job.log))
                 }
-                Some(job) if job.cold_terminal => None,
-                Some(job) => Some(Arc::clone(&job.log)),
                 None => None,
             }
         };
@@ -1897,11 +1951,7 @@ impl Runtime {
         {
             let st = self.inner.lock();
             if let Some(job) = st.jobs.get(&scoped_id) {
-                if job.indeterminate {
-                    return Err(RuntimeError::unavailable(format!(
-                        "job '{job_id}' has an unknown commit outcome until restart"
-                    )));
-                }
+                job.ensure_accessible()?;
                 if !include_outputs || !job.cold_terminal {
                     return Ok(job.view(include_outputs));
                 }
@@ -1925,21 +1975,15 @@ impl Runtime {
         }
     }
 
-    fn inspect_retained_job(
-        &self,
-        scoped_id: &str,
-        raw_id: &str,
-    ) -> Result<Option<JobInspection>, RuntimeError> {
+    fn inspect_retained_job(&self, scoped_id: &str) -> Result<Option<JobInspection>, RuntimeError> {
         let retained = {
             let st = self.inner.lock();
             match st.jobs.get(scoped_id) {
-                Some(job) if job.indeterminate => {
-                    return Err(RuntimeError::unavailable(format!(
-                        "job '{raw_id}' has an unknown commit outcome until restart"
-                    )));
+                Some(job) => {
+                    job.ensure_accessible()?;
+                    (!job.cold_terminal)
+                        .then(|| (job.view(true), Arc::clone(&job.spec), Arc::clone(&job.log)))
                 }
-                Some(job) if job.cold_terminal => None,
-                Some(job) => Some((job.view(true), Arc::clone(&job.spec), Arc::clone(&job.log))),
                 None => None,
             }
         };
@@ -1969,7 +2013,7 @@ impl Runtime {
         let ns = check_namespace(namespace)?;
         let scoped_id = identity::encode_scoped_id(ns, job_id);
         loop {
-            if let Some(retained) = self.inspect_retained_job(&scoped_id, job_id)? {
+            if let Some(retained) = self.inspect_retained_job(&scoped_id)? {
                 return Ok(retained);
             }
             let job = self.get_job_in(ns, job_id, true).await?;
@@ -2005,7 +2049,7 @@ impl Runtime {
                 mut job,
                 spec,
                 events,
-            }) = self.inspect_retained_job(&scoped_id, job_id)?
+            }) = self.inspect_retained_job(&scoped_id)?
             {
                 let outputs = job
                     .outputs
@@ -2094,11 +2138,7 @@ impl Runtime {
     ) -> Result<oneshot::Receiver<Result<JobView, RuntimeError>>, RuntimeError> {
         {
             let job = st.jobs.get_mut(job_id).expect("job");
-            if job.indeterminate {
-                return Err(RuntimeError::unavailable(format!(
-                    "job '{job_id}' has an unknown commit outcome until restart"
-                )));
-            }
+            job.ensure_accessible()?;
             let (tx, rx) = oneshot::channel();
             if job.is_terminal() {
                 let _ = tx.send(Ok(job.view(false)));
@@ -2268,14 +2308,9 @@ impl Runtime {
     }
 
     fn health_locked(&self, st: &State, journal: api::JournalHealth) -> Health {
-        let lease_expired_locally = self
-            .inner
-            .lease_deadline
-            .load()
-            .as_ref()
-            .is_some_and(|d| d.is_expired());
-        let live = !self.inner.lease_lost.load(Ordering::Acquire) && !lease_expired_locally;
-        let active = self.inner.leader_active.load(Ordering::Acquire);
+        let status = self.inner.leadership.check();
+        let live = !matches!(status, LeaseStatus::Lost | LeaseStatus::Expired);
+        let active = status == LeaseStatus::Active;
         Health {
             live,
             ready: live
@@ -2291,9 +2326,7 @@ impl Runtime {
 
     pub fn health(&self) -> Health {
         // Trigger synchronous local lease-expiry fencing if needed before reading health.
-        if self.inner.leader_active.load(Ordering::Acquire) {
-            let _ = self.inner.has_valid_lease_now();
-        }
+        let _ = self.inner.has_valid_lease_now();
         let journal = self.inner.journal_health();
         let st = self.inner.lock();
         self.health_locked(&st, journal)
@@ -2538,7 +2571,7 @@ impl Runtime {
     /// flips readiness to `false`, stops admitting/dispatching new work, and
     /// sends `Drain` frames to connected workers while their streams are still open.
     pub fn begin_drain(&self) {
-        self.inner.leadership_tx.send_replace(false);
+        self.inner.leadership.begin_drain();
         let mut st = self.inner.lock();
         if st.shutting_down {
             return;
@@ -2559,11 +2592,9 @@ impl Runtime {
     /// Stops accepting work, asks workers to drain, flushes queued commits, and
     /// relinquishes leadership so a standby can take over immediately.
     pub async fn shutdown(&self) {
-        let already_lost = self.inner.lease_lost.load(Ordering::Acquire);
-        self.inner.stop_tx.send_replace(true);
+        let already_lost = self.inner.leadership.begin_shutdown();
         self.begin_drain();
-        self.inner.leader_active.store(false, Ordering::Release);
-        self.inner.lease_deadline.store(None);
+        self.inner.leadership.deactivate_for_shutdown();
         if let Some(journal) = &self.inner.journal {
             if already_lost {
                 // Fenced leader: bound teardown tightly so a blackholed DB socket
@@ -2573,7 +2604,7 @@ impl Runtime {
                 journal.close().await;
             }
         }
-        let lease = self.inner.lease_handle.lock().take();
+        let lease = self.inner.leadership.take_lease_handle();
         if let Some(lease) = lease {
             if already_lost {
                 // Dropping `LeaseHandle` stops renewal without waiting on an
@@ -2834,57 +2865,6 @@ mod tests {
                 }
                 Ok(rx)
             }
-
-            fn spec_hash<'a>(
-                &'a self,
-                _id: &'a str,
-            ) -> BoxFuture<'a, anyhow::Result<Option<String>>> {
-                Box::pin(async { Ok(None) })
-            }
-            fn receipt<'a>(
-                &'a self,
-                _lease_id: &'a str,
-            ) -> BoxFuture<'a, anyhow::Result<Option<(String, String)>>> {
-                Box::pin(async { Ok(None) })
-            }
-            fn load_job<'a>(
-                &'a self,
-                _id: &'a str,
-                _include_outputs: bool,
-                _budget: Arc<ByteBudget>,
-            ) -> BoxFuture<'a, anyhow::Result<Option<StoredJob>>> {
-                Box::pin(async { Ok(None) })
-            }
-            fn load_job_preview<'a>(
-                &'a self,
-                _id: &'a str,
-            ) -> BoxFuture<'a, anyhow::Result<Option<(StoredJob, Vec<ObjectPreview>)>>>
-            {
-                Box::pin(async { Ok(None) })
-            }
-            fn scan_jobs<'a>(
-                &'a self,
-                _from: u64,
-                _to: u64,
-                _before: Option<(u64, String)>,
-                _ns: Option<&'a str>,
-                _limit: usize,
-            ) -> BoxFuture<'a, anyhow::Result<Vec<StoredJob>>> {
-                Box::pin(async { Ok(Vec::new()) })
-            }
-            fn purge<'a>(
-                &'a self,
-                _term: u64,
-                _before: u64,
-            ) -> BoxFuture<'a, anyhow::Result<usize>> {
-                Box::pin(async { Ok(0) })
-            }
-            fn stats(&self) -> api::JournalStats {
-                api::JournalStats::default()
-            }
-            fn close(&self) -> BoxFuture<'_, ()> {
-                Box::pin(async {})
-            }
         }
 
         let (lost_tx, _) = watch::channel(false);
@@ -3012,57 +2992,6 @@ mod tests {
                 let (tx, rx) = oneshot::channel();
                 let _ = tx.send(CommitOutcome::Committed);
                 Ok(rx)
-            }
-
-            fn spec_hash<'a>(
-                &'a self,
-                _id: &'a str,
-            ) -> BoxFuture<'a, anyhow::Result<Option<String>>> {
-                Box::pin(async { Ok(None) })
-            }
-            fn receipt<'a>(
-                &'a self,
-                _lease_id: &'a str,
-            ) -> BoxFuture<'a, anyhow::Result<Option<(String, String)>>> {
-                Box::pin(async { Ok(None) })
-            }
-            fn load_job<'a>(
-                &'a self,
-                _id: &'a str,
-                _include_outputs: bool,
-                _budget: Arc<ByteBudget>,
-            ) -> BoxFuture<'a, anyhow::Result<Option<StoredJob>>> {
-                Box::pin(async { Ok(None) })
-            }
-            fn load_job_preview<'a>(
-                &'a self,
-                _id: &'a str,
-            ) -> BoxFuture<'a, anyhow::Result<Option<(StoredJob, Vec<ObjectPreview>)>>>
-            {
-                Box::pin(async { Ok(None) })
-            }
-            fn scan_jobs<'a>(
-                &'a self,
-                _from: u64,
-                _to: u64,
-                _before: Option<(u64, String)>,
-                _ns: Option<&'a str>,
-                _limit: usize,
-            ) -> BoxFuture<'a, anyhow::Result<Vec<StoredJob>>> {
-                Box::pin(async { Ok(Vec::new()) })
-            }
-            fn purge<'a>(
-                &'a self,
-                _term: u64,
-                _before: u64,
-            ) -> BoxFuture<'a, anyhow::Result<usize>> {
-                Box::pin(async { Ok(0) })
-            }
-            fn stats(&self) -> api::JournalStats {
-                api::JournalStats::default()
-            }
-            fn close(&self) -> BoxFuture<'_, ()> {
-                Box::pin(async {})
             }
         }
 

@@ -18,6 +18,10 @@ use crate::error::RuntimeError;
 pub type Metadata = BTreeMap<String, String>;
 pub type Capacity = BTreeMap<String, i64>;
 
+pub(crate) fn metadata_bytes(metadata: &Metadata) -> usize {
+    metadata.iter().map(|(k, v)| k.len() + v.len()).sum()
+}
+
 /// Metadata keys that carry transport context rather than job meaning. They
 /// are excluded from the idempotency fingerprint; every other key counts.
 pub const IDENTITY_EXCLUDED_METADATA_KEYS: &[&str] =
@@ -449,7 +453,7 @@ pub struct JobQuery {
     pub histogram_buckets: usize,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct JobHistogramBucket {
     pub start_ms: u64,
     pub end_ms: u64,
@@ -459,7 +463,7 @@ pub struct JobHistogramBucket {
     pub cancelled: usize,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct JobHistogram {
     pub start_ms: u64,
     pub end_ms: u64,
@@ -561,6 +565,16 @@ pub enum JournalHealth {
     Unavailable(String),
 }
 
+impl JournalHealth {
+    pub fn merge(&mut self, other: &Self) {
+        if matches!(other, Self::Unavailable(_)) {
+            *self = other.clone();
+        } else if matches!(self, Self::Disabled) && matches!(other, Self::Healthy) {
+            *self = Self::Healthy;
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Health {
     pub live: bool,
@@ -568,6 +582,14 @@ pub struct Health {
     /// unavailable.
     pub ready: bool,
     pub journal: JournalHealth,
+}
+
+impl Health {
+    pub fn merge(&mut self, other: &Self) {
+        self.live |= other.live;
+        self.ready |= other.ready;
+        self.journal.merge(&other.journal);
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -583,6 +605,18 @@ pub struct InterfaceStats {
     pub last_seen_at_ms: Option<u64>,
 }
 
+impl InterfaceStats {
+    pub fn merge(&mut self, other: &Self) {
+        self.queued += other.queued;
+        self.running += other.running;
+        self.oldest_queued_age_ms = self.oldest_queued_age_ms.max(other.oldest_queued_age_ms);
+        self.sessions += other.sessions;
+        self.free_slots += other.free_slots;
+        self.offline_workers += other.offline_workers;
+        self.last_seen_at_ms = self.last_seen_at_ms.max(other.last_seen_at_ms);
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PoolStats {
     pub sessions: usize,
@@ -591,13 +625,32 @@ pub struct PoolStats {
     pub desired_additional_slots: usize,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+impl PoolStats {
+    pub fn merge(&mut self, other: &Self) {
+        self.sessions += other.sessions;
+        self.free_slots += other.free_slots;
+        self.active_leases += other.active_leases;
+        self.desired_additional_slots += other.desired_additional_slots;
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct JournalStats {
     pub pending_ops: usize,
     pub committed_batches: u64,
     pub committed_ops: u64,
     pub last_batch_size: usize,
     pub last_commit_micros: u64,
+}
+
+impl JournalStats {
+    pub fn merge(&mut self, other: &Self) {
+        self.pending_ops += other.pending_ops;
+        self.committed_batches += other.committed_batches;
+        self.committed_ops += other.committed_ops;
+        self.last_batch_size = self.last_batch_size.max(other.last_batch_size);
+        self.last_commit_micros = self.last_commit_micros.max(other.last_commit_micros);
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -612,11 +665,33 @@ pub struct WorkerStats {
     pub offline: usize,
 }
 
+impl WorkerStats {
+    pub fn merge(&mut self, other: &Self) {
+        self.total += other.total;
+        self.healthy += other.healthy;
+        self.draining += other.draining;
+        self.active_leases += other.active_leases;
+        self.offline += other.offline;
+        for (key, value) in &other.total_capacity {
+            *self.total_capacity.entry(key.clone()).or_default() += *value;
+        }
+        self.last_seen_at_ms = self.last_seen_at_ms.max(other.last_seen_at_ms);
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RuntimeSnapshot {
     pub health: Health,
     pub stats: RuntimeStats,
     pub workers: WorkerStats,
+}
+
+impl RuntimeSnapshot {
+    pub fn merge(&mut self, other: &Self) {
+        self.health.merge(&other.health);
+        self.stats.merge(&other.stats);
+        self.workers.merge(&other.workers);
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -646,6 +721,41 @@ pub struct RuntimeStats {
     pub jobs_failed_total: u64,
     pub jobs_cancelled_total: u64,
     pub attempts_started_total: u64,
+}
+
+impl RuntimeStats {
+    pub fn merge(&mut self, other: &Self) {
+        self.generation = self.generation.max(other.generation);
+        self.queued += other.queued;
+        self.running += other.running;
+        self.succeeded += other.succeeded;
+        self.failed += other.failed;
+        self.cancelled += other.cancelled;
+        self.retained_jobs += other.retained_jobs;
+        self.sessions += other.sessions;
+        self.input_bytes += other.input_bytes;
+        self.result_bytes += other.result_bytes;
+        self.event_bytes += other.event_bytes;
+        self.jobs_submitted_total += other.jobs_submitted_total;
+        self.jobs_succeeded_total += other.jobs_succeeded_total;
+        self.jobs_failed_total += other.jobs_failed_total;
+        self.jobs_cancelled_total += other.jobs_cancelled_total;
+        self.attempts_started_total += other.attempts_started_total;
+        match (self.journal.as_mut(), &other.journal) {
+            (Some(left), Some(right)) => left.merge(right),
+            (None, Some(right)) => self.journal = Some(right.clone()),
+            _ => {}
+        }
+        for (name, stats) in &other.interfaces {
+            self.interfaces
+                .entry(name.clone())
+                .or_default()
+                .merge(stats);
+        }
+        for (key, stats) in &other.pools {
+            self.pools.entry(key.clone()).or_default().merge(stats);
+        }
+    }
 }
 
 /// Size limits. Every inline budget stays below the 64 MiB gRPC message limit
@@ -748,19 +858,48 @@ impl LiveRuntimeSettings {
 
     pub fn validate(&self, max_attempts_limit: u32) -> Result<(), crate::error::RuntimeError> {
         use crate::error::RuntimeError;
+        fn check_range<T: PartialOrd + std::fmt::Display>(
+            name: impl std::fmt::Display,
+            value: T,
+            min: T,
+            max: T,
+        ) -> Result<(), RuntimeError> {
+            if value < min || value > max {
+                return Err(RuntimeError::invalid(format!(
+                    "{name} must be between {min} and {max}"
+                )));
+            }
+            Ok(())
+        }
+        fn check_duration(
+            name: impl std::fmt::Display,
+            value: Duration,
+            min: Duration,
+            max: Duration,
+        ) -> Result<(), RuntimeError> {
+            if value < min || value > max {
+                return Err(RuntimeError::invalid(format!(
+                    "{name} must be between {} and {}",
+                    min.as_millis(),
+                    max.as_millis()
+                )));
+            }
+            Ok(())
+        }
+
         let attempts_cap = max_attempts_limit.max(1);
-        if self.default_max_attempts == 0 || self.default_max_attempts > attempts_cap {
-            return Err(RuntimeError::invalid(format!(
-                "default_max_attempts must be between 1 and {attempts_cap}"
-            )));
-        }
-        if self.heartbeat_interval < Duration::from_millis(500)
-            || self.heartbeat_interval > Duration::from_secs(300)
-        {
-            return Err(RuntimeError::invalid(
-                "heartbeat_interval_ms must be between 500 and 300000",
-            ));
-        }
+        check_range(
+            "default_max_attempts",
+            self.default_max_attempts,
+            1,
+            attempts_cap,
+        )?;
+        check_duration(
+            "heartbeat_interval_ms",
+            self.heartbeat_interval,
+            Duration::from_millis(500),
+            Duration::from_secs(300),
+        )?;
         if self.heartbeat_timeout <= self.heartbeat_interval
             || self.heartbeat_timeout > Duration::from_secs(900)
         {
@@ -768,20 +907,20 @@ impl LiveRuntimeSettings {
                 "heartbeat_timeout_ms must be greater than heartbeat_interval_ms and at most 900000",
             ));
         }
-        if let Some(grace) = self.reconnect_grace
-            && (grace < Duration::from_millis(100) || grace > Duration::from_secs(900))
-        {
-            return Err(RuntimeError::invalid(
-                "reconnect_grace_ms must be between 100 and 900000",
-            ));
+        if let Some(grace) = self.reconnect_grace {
+            check_duration(
+                "reconnect_grace_ms",
+                grace,
+                Duration::from_millis(100),
+                Duration::from_secs(900),
+            )?;
         }
-        if self.default_initial_backoff < Duration::from_millis(10)
-            || self.default_initial_backoff > Duration::from_secs(60)
-        {
-            return Err(RuntimeError::invalid(
-                "default_initial_backoff_ms must be between 10 and 60000",
-            ));
-        }
+        check_duration(
+            "default_initial_backoff_ms",
+            self.default_initial_backoff,
+            Duration::from_millis(10),
+            Duration::from_secs(60),
+        )?;
         if self.default_max_backoff < self.default_initial_backoff
             || self.default_max_backoff > Duration::from_secs(600)
         {
@@ -789,23 +928,11 @@ impl LiveRuntimeSettings {
                 "default_max_backoff_ms must be >= default_initial_backoff_ms and at most 600000",
             ));
         }
-        if self.default_max_queue == 0 || self.default_max_queue > 1_000_000 {
-            return Err(RuntimeError::invalid(
-                "default_max_queue must be between 1 and 1000000",
-            ));
+        check_range("default_max_queue", self.default_max_queue, 1, 1_000_000)?;
+        if let Some(cap) = self.default_max_in_flight_per_key {
+            check_range("default_max_in_flight_per_key", cap, 1, 1_000_000)?;
         }
-        if let Some(cap) = self.default_max_in_flight_per_key
-            && (cap == 0 || cap > 1_000_000)
-        {
-            return Err(RuntimeError::invalid(
-                "default_max_in_flight_per_key must be between 1 and 1000000",
-            ));
-        }
-        if self.max_pending_jobs == 0 || self.max_pending_jobs > 1_000_000 {
-            return Err(RuntimeError::invalid(
-                "max_pending_jobs must be between 1 and 1000000",
-            ));
-        }
+        check_range("max_pending_jobs", self.max_pending_jobs, 1, 1_000_000)?;
         if self.max_terminal_jobs > 1_000_000 {
             return Err(RuntimeError::invalid(
                 "max_terminal_jobs must be at most 1000000",
@@ -816,25 +943,19 @@ impl LiveRuntimeSettings {
                 "terminal_retention_secs must be at most 31536000",
             ));
         }
-        if self.consumer_stall_timeout < Duration::from_secs(1)
-            || self.consumer_stall_timeout > Duration::from_secs(600)
-        {
-            return Err(RuntimeError::invalid(
-                "consumer_stall_timeout_ms must be between 1000 and 600000",
-            ));
-        }
-        if self.cancel_grace < Duration::from_secs(1)
-            || self.cancel_grace > Duration::from_secs(300)
-        {
-            return Err(RuntimeError::invalid(
-                "cancel_grace_ms must be between 1000 and 300000",
-            ));
-        }
-        if self.max_sessions == 0 || self.max_sessions > 100_000 {
-            return Err(RuntimeError::invalid(
-                "max_sessions must be between 1 and 100000",
-            ));
-        }
+        check_duration(
+            "consumer_stall_timeout_ms",
+            self.consumer_stall_timeout,
+            Duration::from_secs(1),
+            Duration::from_secs(600),
+        )?;
+        check_duration(
+            "cancel_grace_ms",
+            self.cancel_grace,
+            Duration::from_secs(1),
+            Duration::from_secs(300),
+        )?;
+        check_range("max_sessions", self.max_sessions, 1, 100_000)?;
         if self.interfaces.len() > 256 {
             return Err(RuntimeError::invalid(
                 "at most 256 interface policy overrides are supported",
@@ -846,12 +967,13 @@ impl LiveRuntimeSettings {
                     "interface '{iface}' must be 1..={MAX_INTERFACE_BYTES} bytes with no ASCII whitespace or control characters"
                 )));
             }
-            if let Some(q) = policy.max_queue
-                && (q == 0 || q > 1_000_000)
-            {
-                return Err(RuntimeError::invalid(format!(
-                    "interface '{iface}' max_queue must be between 1 and 1000000"
-                )));
+            if let Some(q) = policy.max_queue {
+                check_range(
+                    format_args!("interface '{iface}' max_queue"),
+                    q,
+                    1,
+                    1_000_000,
+                )?;
             }
             if let Some(qt) = policy.queue_timeout
                 && (qt.is_zero() || qt > Duration::from_secs(31 * 24 * 3600))
@@ -860,12 +982,13 @@ impl LiveRuntimeSettings {
                     "interface '{iface}' queue_timeout_ms must be between 1 and 2678400000"
                 )));
             }
-            if let Some(cap) = policy.max_in_flight_per_key
-                && (cap == 0 || cap > 1_000_000)
-            {
-                return Err(RuntimeError::invalid(format!(
-                    "interface '{iface}' max_in_flight_per_key must be between 1 and 1000000"
-                )));
+            if let Some(cap) = policy.max_in_flight_per_key {
+                check_range(
+                    format_args!("interface '{iface}' max_in_flight_per_key"),
+                    cap,
+                    1,
+                    1_000_000,
+                )?;
             }
             if policy.pool_tiers.len() > 32 {
                 return Err(RuntimeError::invalid(format!(
@@ -890,12 +1013,13 @@ impl LiveRuntimeSettings {
                         "interface '{iface}' spillover_after_ms must be at most 86400000"
                     )));
                 }
-                if let Some(grace) = tier.reconnect_grace
-                    && (grace < Duration::from_millis(100) || grace > Duration::from_secs(900))
-                {
-                    return Err(RuntimeError::invalid(format!(
-                        "interface '{iface}' tier reconnect_grace_ms must be between 100 and 900000"
-                    )));
+                if let Some(grace) = tier.reconnect_grace {
+                    check_duration(
+                        format_args!("interface '{iface}' tier reconnect_grace_ms"),
+                        grace,
+                        Duration::from_millis(100),
+                        Duration::from_secs(900),
+                    )?;
                 }
             }
         }

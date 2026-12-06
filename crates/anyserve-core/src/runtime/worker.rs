@@ -12,7 +12,7 @@ use tokio::sync::{mpsc, oneshot};
 use super::Runtime;
 use super::api::{
     ErrorInfo, JobState, MAX_INTERFACE_BYTES, Metadata, Object, WorkerLoad, codes,
-    is_valid_interface_name,
+    is_valid_interface_name, metadata_bytes,
 };
 use super::events::LogFull;
 use super::identity::outcome_digest;
@@ -73,6 +73,16 @@ pub(crate) enum WorkerOpenError {
     Runtime(RuntimeError),
 }
 
+impl WorkerOpenError {
+    fn check_auth(
+        auth: &crate::auth::AuthPolicy,
+        principal: &crate::auth::Principal,
+    ) -> Result<(), Self> {
+        auth.check_principal(principal)
+            .map_err(|_| Self::Unauthenticated(crate::auth::INVALIDATED_TOKEN_MESSAGE))
+    }
+}
+
 impl From<RuntimeError> for WorkerOpenError {
     fn from(err: RuntimeError) -> Self {
         Self::Runtime(err)
@@ -120,10 +130,6 @@ pub(crate) enum AttemptOutcome {
     Succeeded,
     Failed(ErrorInfo),
     Cancelled,
-}
-
-fn metadata_size(metadata: &Metadata) -> usize {
-    metadata.iter().map(|(k, v)| k.len() + v.len()).sum()
 }
 
 fn to_metadata(map: std::collections::HashMap<String, String>) -> Metadata {
@@ -212,8 +218,8 @@ impl Runtime {
         let metadata = to_metadata(hello.metadata);
         let limit = limits.max_metadata_bytes as usize;
         let interface_bytes: usize = hello.interfaces.iter().map(String::len).sum();
-        if metadata_size(&attributes)
-            + metadata_size(&metadata)
+        if metadata_bytes(&attributes)
+            + metadata_bytes(&metadata)
             + interface_bytes
             + capacity_key_bytes
             > limit
@@ -239,12 +245,7 @@ impl Runtime {
         let inner = &self.inner;
         let mut st = inner.lock();
         let now = now_ms();
-        if auth.is_principal_invalidated(&principal, now / 1000) {
-            auth.record_rejection();
-            return Err(WorkerOpenError::Unauthenticated(
-                "bearer token has been revoked or expired",
-            ));
-        }
+        WorkerOpenError::check_auth(auth, &principal)?;
         if st.shutting_down {
             return Err(RuntimeError::unavailable("runtime is shutting down").into());
         }
@@ -716,12 +717,7 @@ impl Runtime {
         if let Some((job_id, _)) = self.receipt_on_disk(&open.lease_id).await?
             && super::identity::decode_scoped_id(&job_id).0 == principal.namespace
         {
-            if auth.is_principal_invalidated(principal, now_ms() / 1000) {
-                auth.record_rejection();
-                return Err(WorkerOpenError::Unauthenticated(
-                    "bearer token has been revoked or expired",
-                ));
-            }
+            WorkerOpenError::check_auth(auth, principal)?;
             return Ok((
                 AttemptLink::Replay {
                     lease_id: open.lease_id.clone(),
@@ -765,12 +761,7 @@ impl Runtime {
         let inner = &self.inner;
         let mut st = inner.lock();
         let now = now_ms();
-        if auth.is_principal_invalidated(principal, now / 1000) {
-            auth.record_rejection();
-            return Err(WorkerOpenError::Unauthenticated(
-                "bearer token has been revoked or expired",
-            ));
-        }
+        WorkerOpenError::check_auth(auth, principal)?;
         let namespace = principal.namespace.as_str();
         let live_job_id = (open.generation == st.generation)
             .then(|| {
@@ -853,7 +844,7 @@ impl Runtime {
             Metadata::new()
         } else {
             let meta = to_metadata(std::mem::take(&mut frame.metadata));
-            if metadata_size(&meta) > limits.max_metadata_bytes as usize {
+            if metadata_bytes(&meta) > limits.max_metadata_bytes as usize {
                 return Err(RuntimeError::invalid("frame metadata is too large"));
             }
             meta
@@ -910,7 +901,7 @@ impl Runtime {
                         return Ok(frame.sequence);
                     }
                     Err(LogFull::BudgetFull) if !reclaimed => {
-                        let needed = (frame.data.len() + metadata_size(&metadata) + 128) as u64;
+                        let needed = (frame.data.len() + metadata_bytes(&metadata) + 128) as u64;
                         Step::Reclaim(needed)
                     }
                     Err(_) => Step::Wait(log),
@@ -1119,14 +1110,8 @@ impl Runtime {
             if matches!(link, AttemptLink::Replay { .. }) {
                 return Ok(FinishStatus::Fenced("lease is not finished".to_string()));
             }
-            if st
-                .jobs
-                .get(&lease.job_id)
-                .is_some_and(|job| job.indeterminate)
-            {
-                return Err(RuntimeError::unavailable(
-                    "the job's commit outcome is unknown until the control plane restarts",
-                ));
+            if let Some(job) = st.jobs.get(&lease.job_id) {
+                job.ensure_accessible()?;
             }
             if lease.cancelling {
                 inner.release_lease_locked(&mut st, &lease_id);
@@ -1176,15 +1161,6 @@ impl Runtime {
                                 },
                                 now,
                             );
-                            let Some(job) = st.jobs.get_mut(&job_id) else {
-                                return Ok(FinishStatus::Committed);
-                            };
-                            if job.is_terminal() {
-                                return Ok(FinishStatus::Committed);
-                            }
-                            let (tx, rx) = oneshot::channel();
-                            job.finish_waiters.push(tx);
-                            Some(rx)
                         }
                         Some(error) => {
                             let error = if error.code.is_empty() {
@@ -1192,29 +1168,28 @@ impl Runtime {
                             } else {
                                 error
                             };
-                            let retried = inner.attempt_ended_locked(
+                            if inner.attempt_ended_locked(
                                 &mut st,
                                 &job_id,
                                 error,
                                 LeaseEnd::Release,
                                 receipt,
                                 now,
-                            );
-                            if retried {
+                            ) {
                                 inner.dispatch_locked(&mut st, now);
                                 return Ok(FinishStatus::Committed);
                             }
-                            let Some(job) = st.jobs.get_mut(&job_id) else {
-                                return Ok(FinishStatus::Committed);
-                            };
-                            if job.is_terminal() {
-                                return Ok(FinishStatus::Committed);
-                            }
-                            let (tx, rx) = oneshot::channel();
-                            job.finish_waiters.push(tx);
-                            Some(rx)
                         }
                     }
+                    let Some(job) = st.jobs.get_mut(&job_id) else {
+                        return Ok(FinishStatus::Committed);
+                    };
+                    if job.is_terminal() {
+                        return Ok(FinishStatus::Committed);
+                    }
+                    let (tx, rx) = oneshot::channel();
+                    job.finish_waiters.push(tx);
+                    Some(rx)
                 }
                 _ => {
                     return Ok(FinishStatus::Fenced(
@@ -2393,52 +2368,6 @@ mod tests {
                 }
                 Ok(rx)
             }
-            fn spec_hash<'a>(
-                &'a self,
-                _: &'a str,
-            ) -> BoxFuture<'a, anyhow::Result<Option<String>>> {
-                Box::pin(async { Ok(None) })
-            }
-            fn receipt<'a>(
-                &'a self,
-                _: &'a str,
-            ) -> BoxFuture<'a, anyhow::Result<Option<(String, String)>>> {
-                Box::pin(async { Ok(None) })
-            }
-            fn load_job<'a>(
-                &'a self,
-                _: &'a str,
-                _: bool,
-                _: Arc<crate::runtime::events::ByteBudget>,
-            ) -> BoxFuture<'a, anyhow::Result<Option<crate::journal::StoredJob>>> {
-                Box::pin(async { Ok(None) })
-            }
-            fn load_job_preview<'a>(
-                &'a self,
-                _: &'a str,
-            ) -> BoxFuture<'a, anyhow::Result<Option<crate::journal::StoredJobPreview>>>
-            {
-                Box::pin(async { Ok(None) })
-            }
-            fn scan_jobs<'a>(
-                &'a self,
-                _: u64,
-                _: u64,
-                _: Option<(u64, String)>,
-                _: Option<&'a str>,
-                _: usize,
-            ) -> BoxFuture<'a, anyhow::Result<Vec<crate::journal::StoredJob>>> {
-                Box::pin(async { Ok(Vec::new()) })
-            }
-            fn purge<'a>(&'a self, _: u64, _: u64) -> BoxFuture<'a, anyhow::Result<usize>> {
-                Box::pin(async { Ok(0) })
-            }
-            fn stats(&self) -> crate::runtime::api::JournalStats {
-                Default::default()
-            }
-            fn close(&self) -> BoxFuture<'_, ()> {
-                Box::pin(async {})
-            }
         }
 
         let gate = Arc::new(tokio::sync::Notify::new());
@@ -2875,52 +2804,6 @@ mod tests {
                 };
                 let _ = tx.send(outcome);
                 Ok(rx)
-            }
-            fn spec_hash<'a>(
-                &'a self,
-                _: &'a str,
-            ) -> BoxFuture<'a, anyhow::Result<Option<String>>> {
-                Box::pin(async { Ok(None) })
-            }
-            fn receipt<'a>(
-                &'a self,
-                _: &'a str,
-            ) -> BoxFuture<'a, anyhow::Result<Option<(String, String)>>> {
-                Box::pin(async { Ok(None) })
-            }
-            fn load_job<'a>(
-                &'a self,
-                _: &'a str,
-                _: bool,
-                _: Arc<crate::runtime::events::ByteBudget>,
-            ) -> BoxFuture<'a, anyhow::Result<Option<StoredJob>>> {
-                Box::pin(async { Ok(None) })
-            }
-            fn load_job_preview<'a>(
-                &'a self,
-                _: &'a str,
-            ) -> BoxFuture<'a, anyhow::Result<Option<crate::journal::StoredJobPreview>>>
-            {
-                Box::pin(async { Ok(None) })
-            }
-            fn scan_jobs<'a>(
-                &'a self,
-                _: u64,
-                _: u64,
-                _: Option<(u64, String)>,
-                _: Option<&'a str>,
-                _: usize,
-            ) -> BoxFuture<'a, anyhow::Result<Vec<StoredJob>>> {
-                Box::pin(async { Ok(Vec::new()) })
-            }
-            fn purge<'a>(&'a self, _: u64, _: u64) -> BoxFuture<'a, anyhow::Result<usize>> {
-                Box::pin(async { Ok(0) })
-            }
-            fn stats(&self) -> crate::runtime::api::JournalStats {
-                Default::default()
-            }
-            fn close(&self) -> BoxFuture<'_, ()> {
-                Box::pin(async {})
             }
         }
 

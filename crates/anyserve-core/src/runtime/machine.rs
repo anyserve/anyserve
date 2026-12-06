@@ -15,8 +15,8 @@ use bytes::Bytes;
 use uuid::Uuid;
 
 use super::api::{
-    Durability, ErrorInfo, EventKind, InterfacePolicy, JobSpec, JobState, JournalHealth, Object,
-    PoolTier, codes,
+    Durability, ErrorInfo, EventKind, InterfacePolicy, JobSpec, JobState, JournalHealth, PoolTier,
+    codes, metadata_bytes,
 };
 use super::events::{JobLog, LogSubscription, Permit};
 use super::identity::decode_scoped_id;
@@ -49,13 +49,7 @@ pub(crate) fn new_id() -> String {
 
 fn new_lease_id(inner: &Inner) -> String {
     let raw = new_id();
-    match inner
-        .config
-        .journal
-        .as_ref()
-        .and_then(|journal| journal.postgres.as_ref())
-        .filter(|postgres| postgres.shard_count > 1)
-    {
+    match inner.postgres_config().filter(|pg| pg.shard_count > 1) {
         Some(postgres) => encode_lease_id(postgres.shard_id, &raw),
         None => raw,
     }
@@ -74,8 +68,7 @@ fn assign_inline_bytes(spec: &JobSpec) -> u64 {
         + spec
             .inputs
             .iter()
-            .flat_map(|o| o.metadata())
-            .map(|(k, v)| (k.len() + v.len()) as u64)
+            .map(|o| metadata_bytes(o.metadata()) as u64)
             .sum::<u64>()
 }
 
@@ -104,19 +97,6 @@ fn notify_job_waiters(waiters: &mut Vec<JobWaiter>, job: &Job) {
     let view = job.view(false);
     for waiter in waiters.drain(..) {
         let _ = waiter.send(Ok(view.clone()));
-    }
-}
-
-pub(crate) fn object_to_proto(object: &Object) -> pb::Object {
-    match object {
-        Object::Inline { data, metadata } => pb::Object {
-            body: Some(pb::object::Body::Inline(data.clone())),
-            metadata: to_proto_map(metadata),
-        },
-        Object::Uri { uri, metadata } => pb::Object {
-            body: Some(pb::object::Body::Uri(uri.clone())),
-            metadata: to_proto_map(metadata),
-        },
     }
 }
 
@@ -177,11 +157,7 @@ impl Inner {
         let Some(journal) = &self.journal else {
             return;
         };
-        if !self
-            .leader_active
-            .load(std::sync::atomic::Ordering::Acquire)
-            || self.lease_lost.load(std::sync::atomic::Ordering::Acquire)
-        {
+        if !self.has_valid_lease_now() {
             return;
         }
         let term = self.generation.load(std::sync::atomic::Ordering::Acquire);
@@ -643,7 +619,8 @@ impl Inner {
         }
         let job = st.jobs.get_mut(job_id).expect("job");
         let error = RuntimeError::unavailable(format!(
-            "outcome of a journal commit for job '{job_id}' is unknown until restart: {reason}"
+            "outcome of a journal commit for job '{}' is unknown until restart: {reason}",
+            job.raw_id
         ));
         for waiter in job.accept_waiters.drain(..).chain(job.waiters.drain(..)) {
             let _ = waiter.send(Err(error.clone()));
@@ -1380,7 +1357,11 @@ fn build_assign(generation: u64, job: &Job) -> pb::Assign {
         inline_inputs: if via {
             Vec::new()
         } else {
-            spec.inputs.iter().map(object_to_proto).collect()
+            spec.inputs
+                .iter()
+                .cloned()
+                .map(crate::client_service::object_to_proto)
+                .collect()
         },
         inputs_via_attempt: via,
         streaming_input: job.input.is_some(),
@@ -1911,12 +1892,7 @@ impl Inner {
         // Keep the count bound as jobs finish, one eviction each, instead of
         // leaving a second's worth to the maintenance pass.
         let max_terminal = self.live().max_terminal_jobs;
-        while st.terminal_order.len() > max_terminal {
-            let Some(evicted) = self.evict_oldest_terminal_locked(st) else {
-                break;
-            };
-            st.released.jobs.push(evicted);
-        }
+        self.evict_excess_terminal_locked(st, max_terminal);
     }
 
     /// Cancels a job on behalf of a caller. Ephemeral jobs end at once; durable
@@ -2034,6 +2010,16 @@ impl Inner {
         let terminal_id = Arc::clone(&job.index_id);
         st.insert_job(job);
         st.terminal_order.push_back((updated_at_ms, terminal_id));
+    }
+
+    /// Evicts oldest terminal jobs until `terminal_order.len() <= max_terminal`.
+    pub(crate) fn evict_excess_terminal_locked(&self, st: &mut State, max_terminal: usize) {
+        while st.terminal_order.len() > max_terminal {
+            let Some(evicted) = self.evict_oldest_terminal_locked(st) else {
+                break;
+            };
+            st.released.jobs.push(evicted);
+        }
     }
 
     /// Takes the oldest terminal job out of memory and returns it for the

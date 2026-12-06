@@ -109,14 +109,10 @@ impl JobIndex {
             (job.created_at_ms, Arc::clone(&job.raw_index_id)),
             Arc::clone(&job.index_id),
         );
-        self.insert_state(job);
+        self.insert_state(job, true);
     }
 
-    pub(crate) fn insert_state(&mut self, job: &Job) {
-        self.insert_state_inner(job, true);
-    }
-
-    fn insert_state_inner(&mut self, job: &Job, sync_pending: bool) {
+    fn insert_state(&mut self, job: &Job, sync_pending: bool) {
         let state = slot(job.state());
         let key = (Reverse(job.updated_at_ms), Arc::clone(&job.index_id));
         self.counts[state] += 1;
@@ -157,8 +153,8 @@ impl JobIndex {
         let prev_pending = slot(previous.0) <= 1;
         let next_pending = slot(job.state()) <= 1;
         let pending_changed = prev_pending != next_pending;
-        self.remove_position_inner(job, previous, false, pending_changed && prev_pending);
-        self.insert_state_inner(job, pending_changed && next_pending);
+        self.remove_position(job, previous, false, pending_changed && prev_pending);
+        self.insert_state(job, pending_changed && next_pending);
     }
 
     pub(crate) fn remove(&mut self, job: &Job, prune: bool) {
@@ -166,7 +162,7 @@ impl JobIndex {
             ns.created
                 .remove(&(job.created_at_ms, Arc::clone(&job.raw_index_id)));
         }
-        self.remove_position(job, Self::position(job), prune);
+        self.remove_position(job, Self::position(job), prune, true);
         if prune
             && let Some(ns) = self.namespaces.get(&job.namespace)
             && ns.counts.iter().all(|&c| c == 0)
@@ -248,17 +244,7 @@ impl JobIndex {
         items.into_iter().map(|(_, id)| id).collect()
     }
 
-    pub(crate) fn remove_position(&mut self, job: &Job, position: Position, prune: bool) {
-        self.remove_position_inner(job, position, prune, true);
-    }
-
-    fn remove_position_inner(
-        &mut self,
-        job: &Job,
-        position: Position,
-        prune: bool,
-        sync_pending: bool,
-    ) {
+    fn remove_position(&mut self, job: &Job, position: Position, prune: bool, sync_pending: bool) {
         let (previous_state, updated_at_ms, queued_since_ms) = position;
         let state = slot(previous_state);
         self.counts[state] = self.counts[state].saturating_sub(1);
@@ -730,7 +716,6 @@ mod tests {
                 let st = &mut *st;
                 if let Some(job) = st.jobs.get_mut(&scoped) {
                     let pos = JobIndex::position(job);
-                    st.job_index.remove_position(job, pos, false);
                     if let Some(ns_idx_map) = st.job_index.namespaces.get_mut(&ns) {
                         ns_idx_map
                             .created
@@ -742,7 +727,7 @@ mod tests {
                             Arc::clone(&job.index_id),
                         );
                     }
-                    st.job_index.insert_state(job);
+                    st.job_index.move_position(job, pos);
                 }
                 expected_scan.push((ts, scoped));
             }

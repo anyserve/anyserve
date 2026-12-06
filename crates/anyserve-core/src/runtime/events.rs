@@ -10,7 +10,7 @@ use parking_lot::{Mutex, MutexGuard};
 use tokio::sync::Notify;
 use tokio::sync::futures::{Notified, OwnedNotified};
 
-use super::api::{EventKind, ExecutionEvent, Metadata};
+use super::api::{EventKind, ExecutionEvent, Metadata, metadata_bytes};
 
 use std::sync::atomic::AtomicU64;
 
@@ -207,10 +207,6 @@ pub(crate) enum LogFull {
 }
 
 const EVENT_OVERHEAD: usize = 96;
-
-fn metadata_bytes(metadata: &Metadata) -> usize {
-    metadata.iter().map(|(k, v)| k.len() + v.len()).sum()
-}
 
 impl JobLog {
     pub(crate) fn new(

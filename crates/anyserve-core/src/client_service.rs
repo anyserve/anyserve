@@ -18,8 +18,8 @@ use tonic::transport::{Channel, Endpoint};
 use tonic::{Request, Response, Status, Streaming};
 
 use crate::auth::{
-    AuthPolicy, DEFAULT_NAMESPACE, NAMESPACE_HEADER, Principal, validate_namespace,
-    wait_optional_credential_invalidated,
+    AuthPolicy, DEFAULT_NAMESPACE, INVALIDATED_TOKEN_MESSAGE, NAMESPACE_HEADER, Principal,
+    validate_namespace, wait_optional_credential_invalidated,
 };
 use crate::router::RuntimeRouter;
 use crate::runtime::{Runtime, api};
@@ -223,13 +223,8 @@ impl Client for ClientGrpcService {
                 ));
             }
         };
-        if let (Some(auth), Some(principal)) = (auth.as_deref(), principal.as_ref())
-            && auth.is_principal_invalidated(principal, crate::now_ms() / 1000)
-        {
-            auth.record_rejection();
-            return Err(Status::unauthenticated(
-                "bearer token has been revoked or expired",
-            ));
+        if let (Some(auth), Some(principal)) = (auth.as_deref(), principal.as_ref()) {
+            auth.check_principal(principal)?;
         }
         merge_grpc_trace_headers(start.spec.as_mut(), &headers);
         let mut execution = start_invoke(&runtime, namespace, start).await?;
@@ -270,7 +265,7 @@ impl Client for ClientGrpcService {
                         if let Some(auth) = &auth {
                             auth.record_rejection();
                         }
-                        Err(Status::unauthenticated("bearer token has been revoked or expired"))?;
+                        Err(Status::unauthenticated(INVALIDATED_TOKEN_MESSAGE))?;
                     }
                     Next::Input(result) => { result?; input_done = true; }
                     Next::Event(next) => {
@@ -304,13 +299,8 @@ impl Client for ClientGrpcService {
         }
         let principal = request.extensions().get::<Principal>().cloned();
         let auth = request.extensions().get::<Arc<AuthPolicy>>().cloned();
-        if let (Some(auth), Some(principal)) = (auth.as_deref(), principal.as_ref())
-            && auth.is_principal_invalidated(principal, crate::now_ms() / 1000)
-        {
-            auth.record_rejection();
-            return Err(Status::unauthenticated(
-                "bearer token has been revoked or expired",
-            ));
+        if let (Some(auth), Some(principal)) = (auth.as_deref(), principal.as_ref()) {
+            auth.check_principal(principal)?;
         }
         let request = request.into_inner();
         let mut events = runtime.watch_in(&namespace, &request.job_id, request.after_sequence)?;
@@ -325,9 +315,7 @@ impl Client for ClientGrpcService {
                         biased;
                         _ = &mut invalidated => {
                             auth.record_rejection();
-                            yield Err(Status::unauthenticated(
-                                "bearer token has been revoked or expired",
-                            ));
+                            yield Err(Status::unauthenticated(INVALIDATED_TOKEN_MESSAGE));
                             break;
                         }
                         next = events.next() => match next {
@@ -696,103 +684,6 @@ fn state_from_proto(state: i32) -> Result<api::JobState, Status> {
         Ok(pb::JobState::Failed) => api::JobState::Failed,
         Ok(pb::JobState::Cancelled) => api::JobState::Cancelled,
         _ => return Err(Status::invalid_argument("unknown job state")),
-    })
-}
-pub fn error_from_proto(error: pb::ErrorInfo) -> api::ErrorInfo {
-    api::ErrorInfo {
-        code: error.code,
-        message: error.message,
-        retryable: error.retryable,
-    }
-}
-pub fn spec_to_proto(spec: &api::JobSpec) -> pb::JobSpec {
-    use crate::runtime::machine::{object_to_proto as ref_object_to_proto, to_proto_map};
-    pb::JobSpec {
-        demand: Some(pb::Demand {
-            interface: spec.demand.interface.clone(),
-            required_attributes: to_proto_map(&spec.demand.required_attributes),
-            preferred_attributes: to_proto_map(&spec.demand.preferred_attributes),
-            required_capacity: to_proto_map(&spec.demand.required_capacity),
-            affinity_key: spec.demand.affinity_key.clone(),
-        }),
-        inputs: spec.inputs.iter().map(ref_object_to_proto).collect(),
-        params: spec.params.clone(),
-        metadata: to_proto_map(&spec.metadata),
-        policy: Some(pb::ExecutionPolicy {
-            durability: match spec.policy.durability {
-                None => pb::Durability::Unspecified as i32,
-                Some(api::Durability::Ephemeral) => pb::Durability::Ephemeral as i32,
-                Some(api::Durability::Durable) => pb::Durability::Durable as i32,
-            },
-            priority: spec.policy.priority,
-            queue_timeout_ms: spec
-                .policy
-                .queue_timeout
-                .map(|d| d.as_millis().min(u64::MAX as u128) as u64)
-                .unwrap_or(0),
-            execution_timeout_ms: spec
-                .policy
-                .execution_timeout
-                .map(|d| d.as_millis().min(u64::MAX as u128) as u64)
-                .unwrap_or(0),
-            total_timeout_ms: spec
-                .policy
-                .total_timeout
-                .map(|d| d.as_millis().min(u64::MAX as u128) as u64)
-                .unwrap_or(0),
-            spillover_after_ms: spec
-                .policy
-                .spillover_after
-                .map(|d| d.as_millis().min(u64::MAX as u128) as u64)
-                .unwrap_or(0),
-            max_attempts: spec.policy.max_attempts.unwrap_or(0),
-            fairness_key: spec.policy.fairness_key.clone(),
-            concurrency_key: spec.policy.concurrency_key.clone(),
-        }),
-    }
-}
-pub fn event_from_proto(event: pb::ExecutionEvent) -> Result<api::ExecutionEvent, Status> {
-    let kind = match event
-        .event
-        .ok_or_else(|| Status::internal("missing execution event variant"))?
-    {
-        pb::execution_event::Event::Accepted(_) => api::EventKind::Accepted,
-        pb::execution_event::Event::Assigned(assigned) => api::EventKind::Assigned {
-            worker_id: assigned.worker_id,
-            attempt_number: assigned.attempt_number,
-        },
-        pb::execution_event::Event::Output(output) => api::EventKind::Output {
-            data: output.data,
-            metadata: output.metadata.into_iter().collect(),
-            progress: output.progress,
-        },
-        pb::execution_event::Event::AttemptRestarted(restarted) => {
-            api::EventKind::AttemptRestarted {
-                previous_attempt_id: restarted.previous_attempt_id,
-                reason: error_from_proto(
-                    restarted
-                        .reason
-                        .ok_or_else(|| Status::internal("missing restart reason"))?,
-                ),
-            }
-        }
-        pb::execution_event::Event::Finished(finished) => api::EventKind::Finished {
-            state: state_from_proto(finished.state)?,
-            outputs: finished
-                .outputs
-                .into_iter()
-                .map(object_from_proto)
-                .collect::<Result<_, _>>()?,
-            error: finished.error.map(error_from_proto),
-            handler_duration_ms: None,
-        },
-    };
-    Ok(api::ExecutionEvent {
-        job_id: event.job_id,
-        sequence: event.sequence,
-        attempt_id: nonempty(event.attempt_id),
-        at_ms: event.at_ms,
-        kind,
     })
 }
 fn nonempty(value: String) -> Option<String> {

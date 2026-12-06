@@ -22,12 +22,11 @@ use crate::auth::{
 use crate::error::ErrorKind;
 use crate::router::RuntimeRouter;
 use crate::runtime::Runtime;
-use crate::runtime::api::{ErrorInfo, Limits, Metadata, Object, codes};
+use crate::runtime::api::{ErrorInfo, Limits, Metadata, Object, codes, metadata_bytes};
 use crate::runtime::events::{ByteBudget, Permit, budgeted_bytes};
 use crate::runtime::input::InputStatus;
 use crate::runtime::state::FinishStatus;
 use crate::runtime::worker::{AttemptLink, AttemptOutcome, InputPlan, WorkerOpenError};
-use crate::sharding::{parse_lease_shard_prefix, shard_of};
 
 type ResponseStream<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send>>;
 
@@ -82,15 +81,6 @@ impl WorkerGrpcService {
     }
 }
 
-fn require_worker<T>(request: &Request<T>) -> Result<(), Status> {
-    match request.extensions().get::<Role>() {
-        Some(Role::Client) => Err(Status::permission_denied(
-            "client credentials cannot open worker streams",
-        )),
-        _ => Ok(()),
-    }
-}
-
 pub(crate) fn down(msg: pb::attempt_down::Msg) -> pb::AttemptDown {
     pb::AttemptDown { msg: Some(msg) }
 }
@@ -114,8 +104,12 @@ pub(crate) fn finish_to_proto(status: FinishStatus) -> pb::AttemptDown {
 }
 
 fn worker_principal<T>(request: &Request<T>) -> Result<Principal, Status> {
-    require_worker(request)?;
     if let Some(principal) = request.extensions().get::<Principal>() {
+        if principal.role == Role::Client {
+            return Err(Status::permission_denied(
+                "client credentials cannot open worker streams",
+            ));
+        }
         return Ok(principal.clone());
     }
     let namespace = match request
@@ -316,19 +310,6 @@ impl Worker for WorkerGrpcService {
             Err(_) => return Err(Status::deadline_exceeded("no Open received")),
         };
         let (tx, rx) = mpsc::channel::<Result<pb::AttemptDown, Status>>(64);
-        if let Some(prefix_shard) = parse_lease_shard_prefix(&open.lease_id)
-            && (prefix_shard >= self.router.shard_count()
-                || prefix_shard != shard_of(&principal.namespace, self.router.shard_count()))
-        {
-            let _ = tx
-                .send(Ok(finished(
-                    pb::attempt_finished::Status::Fenced,
-                    "lease is not active in this generation and has no recorded outcome",
-                )))
-                .await;
-            tokio::spawn(drain(inbound, timeout));
-            return Ok(Response::new(Box::pin(ReceiverStream::new(rx))));
-        }
         let (link, resume_from) = match runtime
             .open_attempt_for(
                 &principal,
@@ -613,17 +594,14 @@ impl ResultAssembler {
         }
         if self.current.is_none() {
             let metadata: Metadata = chunk.metadata.into_iter().collect();
-            let metadata_bytes = metadata
-                .iter()
-                .map(|(k, v)| (k.len() + v.len()) as u64)
-                .sum::<u64>();
+            let meta_bytes = metadata_bytes(&metadata) as u64;
             self.total = self
                 .total
                 .saturating_add(OBJECT_OVERHEAD)
-                .saturating_add(metadata_bytes)
+                .saturating_add(meta_bytes)
                 .saturating_add(chunk.uri.len() as u64);
             if self.next_index >= self.limits.max_objects
-                || metadata_bytes > self.limits.max_metadata_bytes as u64
+                || meta_bytes > self.limits.max_metadata_bytes as u64
             {
                 self.overflow();
             }

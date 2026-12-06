@@ -1880,7 +1880,7 @@ async fn ensure_schema_v6(pool: &PgPool, schema: &str, shard_count: u32) -> Resu
             }
             migrate_v5_to_v6(pool, schema, shard_count).await?;
         }
-        Some(version) if matches!(version, 3 | 4) => {
+        Some(3 | 4) => {
             ensure_schema_v5(pool, schema).await?;
             migrate_v5_to_v6(pool, schema, shard_count).await?;
         }
@@ -2849,6 +2849,7 @@ async fn commit_batch(
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn commit_batch_inner(
     write_pool: &PgPool,
     read_pool: &PgPool,

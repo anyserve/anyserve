@@ -483,27 +483,13 @@ impl State {
     ) -> Option<WorkerRecord> {
         let session = self.sessions.get(session_id)?;
         let key = (session.namespace.clone(), session.worker_id.clone());
-        let first_seen_ms = self
-            .workers
-            .get(&key)
-            .map(|existing| existing.first_seen_ms)
-            .filter(|&ts| ts > 0)
-            .unwrap_or(now);
-        let record = WorkerRecord {
-            namespace: session.namespace.clone(),
-            worker_id: session.worker_id.clone(),
-            pool: session.pool.clone(),
-            interfaces: session.interfaces.iter().cloned().collect(),
-            attributes: session.attributes.clone(),
-            total_capacity: session.total_capacity.clone(),
-            max_concurrency: session.max_concurrency,
-            first_seen_ms,
-            last_seen_ms: session.last_seen_ms.max(now),
-            last_session_id: session.id.clone(),
-            last_connected_at_ms: session.connected_at_ms,
-            offline_since_ms: None,
-            offline_reason: None,
-        };
+        let record = worker_record_from_session(
+            session,
+            self.workers.get(&key),
+            now,
+            session.last_seen_ms.max(now),
+            None,
+        );
         self.workers.insert(key, record.clone());
         Some(record)
     }
@@ -535,35 +521,47 @@ impl State {
                 worker_id: removed.worker_id.clone(),
             });
         }
-        let first_seen_ms = self
-            .workers
-            .get(&key)
-            .map(|existing| existing.first_seen_ms)
-            .filter(|&ts| ts > 0)
-            .unwrap_or(removed.connected_at_ms);
-        let last_seen_ms = self
-            .workers
-            .get(&key)
-            .map(|existing| existing.last_seen_ms)
-            .unwrap_or(0)
+        let existing = self.workers.get(&key);
+        let last_seen_ms = existing
+            .map_or(0, |r| r.last_seen_ms)
             .max(removed.last_seen_ms);
-        let record = WorkerRecord {
-            namespace: removed.namespace.clone(),
-            worker_id: removed.worker_id.clone(),
-            pool: removed.pool.clone(),
-            interfaces: removed.interfaces.iter().cloned().collect(),
-            attributes: removed.attributes.clone(),
-            total_capacity: removed.total_capacity.clone(),
-            max_concurrency: removed.max_concurrency,
-            first_seen_ms,
+        let record = worker_record_from_session(
+            removed,
+            existing,
+            removed.connected_at_ms,
             last_seen_ms,
-            last_session_id: removed.id.clone(),
-            last_connected_at_ms: removed.connected_at_ms,
-            offline_since_ms: Some(now),
-            offline_reason: Some(reason.to_owned()),
-        };
+            Some((now, reason)),
+        );
         self.workers.insert(key, record.clone());
         Some(crate::journal::JournalOp::WorkerUpsert(Box::new(record)))
+    }
+}
+
+fn worker_record_from_session(
+    session: &Session,
+    existing: Option<&WorkerRecord>,
+    fallback_first_seen: u64,
+    last_seen_ms: u64,
+    offline: Option<(u64, &str)>,
+) -> WorkerRecord {
+    let first_seen_ms = existing
+        .map(|r| r.first_seen_ms)
+        .filter(|&ts| ts > 0)
+        .unwrap_or(fallback_first_seen);
+    WorkerRecord {
+        namespace: session.namespace.clone(),
+        worker_id: session.worker_id.clone(),
+        pool: session.pool.clone(),
+        interfaces: session.interfaces.iter().cloned().collect(),
+        attributes: session.attributes.clone(),
+        total_capacity: session.total_capacity.clone(),
+        max_concurrency: session.max_concurrency,
+        first_seen_ms,
+        last_seen_ms,
+        last_session_id: session.id.clone(),
+        last_connected_at_ms: session.connected_at_ms,
+        offline_since_ms: offline.map(|(ts, _)| ts),
+        offline_reason: offline.map(|(_, reason)| reason.to_owned()),
     }
 }
 
@@ -830,6 +828,16 @@ impl Job {
 
     pub(crate) fn is_terminal(&self) -> bool {
         matches!(self.phase, Phase::Terminal(_))
+    }
+
+    pub(crate) fn ensure_accessible(&self) -> Result<(), RuntimeError> {
+        if self.indeterminate {
+            return Err(RuntimeError::unavailable(format!(
+                "job '{}' has an unknown commit outcome until restart",
+                self.raw_id
+            )));
+        }
+        Ok(())
     }
 
     pub(crate) fn current_worker_id(&self) -> Option<&str> {

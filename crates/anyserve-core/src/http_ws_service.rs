@@ -28,7 +28,10 @@ use prost::Message as ProstMessage;
 use tokio::sync::{Notify, mpsc};
 use tonic::Status;
 
-use crate::auth::{AuthPolicy, Principal, Role, WsAuthResult, wait_credential_invalidated};
+use crate::auth::{
+    AuthPolicy, INVALIDATED_TOKEN_MESSAGE, Principal, Role, WsAuthResult,
+    wait_credential_invalidated,
+};
 use crate::client_service::{
     cancel_request, event_to_proto, get_job_request, handle_invoke_message, list_jobs_request,
     start_invoke, submit_request,
@@ -37,7 +40,6 @@ use crate::error::ErrorKind;
 use crate::router::RuntimeRouter;
 use crate::runtime::worker::WorkerOpenError;
 use crate::runtime::{Runtime, api};
-use crate::sharding::parse_lease_shard_prefix;
 use crate::worker_service::{down, finished, receive_uploads, send_inputs};
 
 pub const GRPC_CODE_HEADER: &str = "x-anyserve-grpc-code";
@@ -125,10 +127,9 @@ fn status_response(status: Status) -> Response {
     for name in ["x-anyserve-error", "x-anyserve-leader"] {
         if let Some(value) = status.metadata().get(name)
             && let Ok(value) = HeaderValue::from_bytes(value.as_bytes())
+            && let Ok(header_name) = HeaderName::try_from(name)
         {
-            if let Ok(header_name) = HeaderName::try_from(name) {
-                headers.insert(header_name, value);
-            }
+            headers.insert(header_name, value);
         }
     }
     response
@@ -740,21 +741,6 @@ async fn handle_worker_attempt(
         }
     };
 
-    if let Some(prefix_shard) = parse_lease_shard_prefix(&open.lease_id)
-        && (prefix_shard >= runtime.shard_count() || prefix_shard != runtime.shard_id())
-    {
-        let _ = send_ok(
-            &mut ws_tx,
-            &finished(
-                pb::attempt_finished::Status::Fenced,
-                "lease is not active in this generation and has no recorded outcome",
-            ),
-        )
-        .await;
-        send_close(&mut ws_tx).await;
-        return;
-    }
-
     let (link, resume_from) = match runtime.open_attempt_for(&principal, &auth, &open).await {
         Ok(opened) => opened,
         Err(WorkerOpenError::Runtime(error)) if error.kind == ErrorKind::StaleLease => {
@@ -986,13 +972,8 @@ async fn handle_client_invoke(
             return;
         }
     };
-    if auth.is_principal_invalidated(&principal, crate::now_ms() / 1000) {
-        auth.record_rejection();
-        send_error_and_close(
-            &mut ws_tx,
-            &Status::unauthenticated("bearer token has been revoked or expired"),
-        )
-        .await;
+    if let Err(status) = auth.check_principal(&principal) {
+        send_error_and_close(&mut ws_tx, &status).await;
         return;
     }
     merge_trace_header_pairs(start.spec.as_mut(), &trace_headers);
@@ -1015,7 +996,7 @@ async fn handle_client_invoke(
                 auth.record_rejection();
                 send_error_and_close(
                     &mut ws_tx,
-                    &Status::unauthenticated("bearer token has been revoked or expired"),
+                    &Status::unauthenticated(INVALIDATED_TOKEN_MESSAGE),
                 )
                 .await;
                 break;
@@ -1113,13 +1094,8 @@ async fn handle_client_watch(
         }
         Err(None) => return,
     };
-    if auth.is_principal_invalidated(&principal, crate::now_ms() / 1000) {
-        auth.record_rejection();
-        send_error_and_close(
-            &mut ws_tx,
-            &Status::unauthenticated("bearer token has been revoked or expired"),
-        )
-        .await;
+    if let Err(status) = auth.check_principal(&principal) {
+        send_error_and_close(&mut ws_tx, &status).await;
         return;
     }
     let mut events = match runtime.watch_in(&principal.namespace, &req.job_id, req.after_sequence) {
@@ -1139,7 +1115,7 @@ async fn handle_client_watch(
                 auth.record_rejection();
                 send_error_and_close(
                     &mut ws_tx,
-                    &Status::unauthenticated("bearer token has been revoked or expired"),
+                    &Status::unauthenticated(INVALIDATED_TOKEN_MESSAGE),
                 )
                 .await;
                 break;
@@ -1725,52 +1701,6 @@ mod tests {
             ) -> Result<tokio::sync::oneshot::Receiver<CommitOutcome>, crate::error::RuntimeError>
             {
                 unreachable!()
-            }
-            fn spec_hash<'a>(
-                &'a self,
-                _: &'a str,
-            ) -> BoxFuture<'a, anyhow::Result<Option<String>>> {
-                Box::pin(async { Ok(None) })
-            }
-            fn receipt<'a>(
-                &'a self,
-                _: &'a str,
-            ) -> BoxFuture<'a, anyhow::Result<Option<(String, String)>>> {
-                Box::pin(async { Ok(None) })
-            }
-            fn load_job<'a>(
-                &'a self,
-                _: &'a str,
-                _: bool,
-                _: Arc<crate::runtime::events::ByteBudget>,
-            ) -> BoxFuture<'a, anyhow::Result<Option<crate::journal::StoredJob>>> {
-                Box::pin(async { Ok(None) })
-            }
-            fn load_job_preview<'a>(
-                &'a self,
-                _: &'a str,
-            ) -> BoxFuture<'a, anyhow::Result<Option<crate::journal::StoredJobPreview>>>
-            {
-                Box::pin(async { Ok(None) })
-            }
-            fn scan_jobs<'a>(
-                &'a self,
-                _: u64,
-                _: u64,
-                _: Option<(u64, String)>,
-                _: Option<&'a str>,
-                _: usize,
-            ) -> BoxFuture<'a, anyhow::Result<Vec<crate::journal::StoredJob>>> {
-                Box::pin(async { Ok(Vec::new()) })
-            }
-            fn purge<'a>(&'a self, _: u64, _: u64) -> BoxFuture<'a, anyhow::Result<usize>> {
-                Box::pin(async { Ok(0) })
-            }
-            fn stats(&self) -> api::JournalStats {
-                api::JournalStats::default()
-            }
-            fn close(&self) -> BoxFuture<'_, ()> {
-                Box::pin(async {})
             }
         }
 

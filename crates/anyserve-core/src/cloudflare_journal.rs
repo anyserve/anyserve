@@ -1523,9 +1523,6 @@ struct LoadJobResponse {
     job: Option<WireStoredJob>,
     #[serde(default)]
     budget_exceeded: bool,
-    #[serde(default)]
-    #[allow(dead_code)]
-    required_bytes: u64,
 }
 
 #[derive(Serialize)]
@@ -1537,15 +1534,6 @@ struct LoadJobPreviewRequest<'a> {
 #[derive(Deserialize)]
 struct LoadJobPreviewResponse {
     job: Option<WireStoredJob>,
-    #[serde(default)]
-    #[allow(dead_code)]
-    input_previews: Vec<WireObjectPreview>,
-    #[serde(default)]
-    #[allow(dead_code)]
-    params_head_b64: String,
-    #[serde(default)]
-    #[allow(dead_code)]
-    params_size_bytes: usize,
     #[serde(default)]
     output_previews: Vec<WireObjectPreview>,
 }

@@ -4,15 +4,17 @@
 //! credential check before any request reaches the runtime. Tokens are split by
 //! role and resolve into a [`Principal`] carrying the caller's `namespace`.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::BTreeSet;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
+use ahash::AHashSet;
 use anyhow::Context as _;
+use arc_swap::ArcSwap;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use http::HeaderMap;
@@ -62,18 +64,13 @@ pub struct RevocationSnapshot {
     pub revoked_jtis: Vec<String>,
 }
 
-#[derive(Clone, Debug, Default)]
-struct RevocationState {
-    version: u64,
-    revoked_jtis: HashSet<String>,
-    last_sync_at_ms: Option<u64>,
-}
+pub(crate) const INVALIDATED_TOKEN_MESSAGE: &str = "bearer token has been revoked or expired";
 
 fn now_secs() -> u64 {
     crate::now_ms() / 1000
 }
 
-pub fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
+fn hmac_sha256_parts(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
     const BLOCK_LEN: usize = 64;
     let mut k0 = [0u8; BLOCK_LEN];
     if key.len() > BLOCK_LEN {
@@ -92,13 +89,19 @@ pub fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
 
     let mut inner = Sha256::new();
     inner.update(ipad);
-    inner.update(data);
+    for part in parts {
+        inner.update(part);
+    }
     let inner_hash = inner.finalize();
 
     let mut outer = Sha256::new();
     outer.update(opad);
     outer.update(inner_hash);
     outer.finalize().into()
+}
+
+pub fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
+    hmac_sha256_parts(key, &[data])
 }
 
 fn parse_role(raw: &str) -> Option<Role> {
@@ -170,11 +173,11 @@ fn signature_matches(keys: &[Vec<u8>], payload_b64: &str, sig: &[u8]) -> bool {
     if sig.len() != 32 {
         return false;
     }
-    let signing_input = format!("{SIGNED_TOKEN_PREFIX}{payload_b64}");
+    let parts = [SIGNED_TOKEN_PREFIX.as_bytes(), payload_b64.as_bytes()];
     keys.iter()
         .filter(|key| !key.is_empty())
         .fold(false, |ok, key| {
-            ok | constant_time_bytes_eq(&hmac_sha256(key, signing_input.as_bytes()), sig)
+            ok | constant_time_bytes_eq(&hmac_sha256_parts(key, &parts), sig)
         })
 }
 
@@ -208,13 +211,7 @@ pub fn internal_revocation_bearer(signing_key: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(b"anyserve-internal-revocations:");
     hasher.update(signing_key);
-    let digest: [u8; 32] = hasher.finalize().into();
-    let mut out = String::with_capacity(64);
-    for b in digest {
-        use std::fmt::Write as _;
-        let _ = write!(&mut out, "{b:02x}");
-    }
-    out
+    crate::runtime::identity::hex(&hasher.finalize())
 }
 
 pub fn constant_time_eq(left: &str, right: &str) -> bool {
@@ -321,7 +318,9 @@ pub struct AuthPolicy {
     worker_tokens: BTreeSet<String>,
     scoped_tokens: Vec<ScopedToken>,
     signing_keys: Vec<Vec<u8>>,
-    revocations: Arc<RwLock<RevocationState>>,
+    revoked_jtis: Arc<ArcSwap<AHashSet<String>>>,
+    revocation_version: Arc<AtomicU64>,
+    revocation_last_sync_at_ms: Arc<AtomicU64>,
     revocation_tx: Arc<tokio::sync::watch::Sender<u64>>,
     auth_rejections_total: Arc<AtomicU64>,
 }
@@ -362,7 +361,9 @@ impl AuthPolicy {
             worker_tokens: clean(&mut worker_tokens.into_iter()),
             scoped_tokens: Vec::new(),
             signing_keys: Vec::new(),
-            revocations: Arc::new(RwLock::new(RevocationState::default())),
+            revoked_jtis: Arc::new(ArcSwap::from_pointee(AHashSet::new())),
+            revocation_version: Arc::new(AtomicU64::new(0)),
+            revocation_last_sync_at_ms: Arc::new(AtomicU64::new(0)),
             revocation_tx: Arc::new(revocation_tx),
             auth_rejections_total: Arc::new(AtomicU64::new(0)),
         }
@@ -385,31 +386,26 @@ impl AuthPolicy {
     }
 
     pub fn revocation_version(&self) -> u64 {
-        self.revocations
-            .read()
-            .expect("revocations lock poisoned")
-            .version
+        self.revocation_version.load(Ordering::Acquire)
     }
 
     pub fn revocation_last_sync_at_ms(&self) -> Option<u64> {
-        self.revocations
-            .read()
-            .expect("revocations lock poisoned")
-            .last_sync_at_ms
+        let ts = self.revocation_last_sync_at_ms.load(Ordering::Acquire);
+        (ts > 0).then_some(ts)
     }
 
     pub fn mark_revocation_synced(&self) {
-        let mut guard = self.revocations.write().expect("revocations lock poisoned");
-        guard.last_sync_at_ms = Some(crate::now_ms());
+        self.revocation_last_sync_at_ms
+            .store(crate::now_ms().max(1), Ordering::Release);
     }
 
     pub fn apply_revocations(&self, snapshot: RevocationSnapshot) {
-        {
-            let mut guard = self.revocations.write().expect("revocations lock poisoned");
-            guard.version = snapshot.version;
-            guard.revoked_jtis = snapshot.revoked_jtis.into_iter().collect();
-            guard.last_sync_at_ms = Some(crate::now_ms());
-        }
+        let revoked: AHashSet<String> = snapshot.revoked_jtis.into_iter().collect();
+        self.revoked_jtis.store(Arc::new(revoked));
+        self.revocation_version
+            .store(snapshot.version, Ordering::Release);
+        self.revocation_last_sync_at_ms
+            .store(crate::now_ms().max(1), Ordering::Release);
         self.revocation_tx
             .send_modify(|seq| *seq = seq.wrapping_add(1));
     }
@@ -432,11 +428,7 @@ impl AuthPolicy {
     }
 
     pub fn is_jti_revoked(&self, jti: &str) -> bool {
-        self.revocations
-            .read()
-            .expect("revocations lock poisoned")
-            .revoked_jtis
-            .contains(jti)
+        self.revoked_jtis.load().contains(jti)
     }
 
     pub(crate) fn is_principal_invalidated(&self, principal: &Principal, now_secs: u64) -> bool {
@@ -445,6 +437,13 @@ impl AuthPolicy {
                 .jti
                 .as_deref()
                 .is_some_and(|jti| self.is_jti_revoked(jti))
+    }
+
+    pub(crate) fn check_principal(&self, principal: &Principal) -> Result<(), Status> {
+        if self.is_principal_invalidated(principal, now_secs()) {
+            return self.reject(Status::unauthenticated(INVALIDATED_TOKEN_MESSAGE));
+        }
+        Ok(())
     }
 
     pub fn auth_rejections_total(&self) -> u64 {
@@ -528,44 +527,29 @@ impl AuthPolicy {
         matched
     }
 
-    pub fn authorize_client_headers(&self, headers: &HeaderMap) -> Result<(), Status> {
-        self.verify_client_headers(headers).map(|_| ())
-    }
-
     /// Verifies management/operator HTTP access (`/metrics`, global queries): requires an
     /// operator-level client token when auth is enabled; tenant tokens and workers get `PermissionDenied`.
     pub fn authorize_operator_headers(&self, headers: &HeaderMap) -> Result<(), Status> {
         if !self.is_enabled() {
             return Ok(());
         }
-        let Some(token) = bearer_token(headers) else {
-            return self.reject(Status::unauthenticated("missing or invalid bearer token"));
-        };
-        match self.principal_for_token(token) {
-            Some(principal) if principal.role == Role::Client && principal.is_operator => Ok(()),
-            Some(_) => self.reject(Status::permission_denied(
-                "management API requires an operator client token",
-            )),
-            None => self.reject(Status::unauthenticated("missing or invalid bearer token")),
-        }
+        self.authenticate_token(
+            bearer_token(headers),
+            |p| p.role == Role::Client && p.is_operator,
+            "management API requires an operator client token",
+        )
+        .map(|_| ())
     }
 
     /// Verifies Console `/api/*` access: allows both operator client tokens and tenant-scoped
     /// client tokens, returning the caller's [`Principal`] for namespace enforcement.
     pub fn authorize_console_headers(&self, headers: &HeaderMap) -> Result<Principal, Status> {
-        if !self.is_enabled() {
-            return Self::unauthenticated_principal(Role::Client, headers);
-        }
-        let Some(token) = bearer_token(headers) else {
-            return self.reject(Status::unauthenticated("missing or invalid bearer token"));
-        };
-        match self.principal_for_token(token) {
-            Some(principal) if principal.role == Role::Client => Ok(principal),
-            Some(_) => self.reject(Status::permission_denied(
-                "worker token cannot access console API",
-            )),
-            None => self.reject(Status::unauthenticated("missing or invalid bearer token")),
-        }
+        self.authenticate_headers(
+            headers,
+            Role::Client,
+            |p| p.role == Role::Client,
+            "worker token cannot access console API",
+        )
     }
 
     pub fn authorize(&self, path: &str, headers: &HeaderMap) -> Result<(), Status> {
@@ -602,22 +586,16 @@ impl AuthPolicy {
         } else {
             Role::Client
         };
-        if !self.is_enabled() {
-            return Self::unauthenticated_principal(default_role, headers).map(Some);
-        }
-        let Some(principal) =
-            bearer_token(headers).and_then(|token| self.principal_for_token(token))
-        else {
-            return self.reject(Status::unauthenticated("missing or invalid bearer token"));
-        };
-        if (principal.role == Role::Client && path.starts_with(V2_WORKER_PREFIX))
-            || (principal.role == Role::Worker && path.starts_with(V2_CLIENT_PREFIX))
-        {
-            return self.reject(Status::permission_denied(
-                "token role cannot call this execution service",
-            ));
-        }
-        Ok(Some(principal))
+        self.authenticate_headers(
+            headers,
+            default_role,
+            |p| {
+                !((p.role == Role::Client && path.starts_with(V2_WORKER_PREFIX))
+                    || (p.role == Role::Worker && path.starts_with(V2_CLIENT_PREFIX)))
+            },
+            "token role cannot call this execution service",
+        )
+        .map(Some)
     }
 
     pub fn verify_client_headers(&self, headers: &HeaderMap) -> Result<Principal, Status> {
@@ -651,17 +629,14 @@ impl AuthPolicy {
             Ok(parsed) => parsed,
             Err(status) => return self.reject(status),
         };
-        if !self.is_enabled() {
-            let principal = Self::unauthenticated_principal(expected, headers)?;
-            return Ok(WsAuthResult {
-                principal,
-                selected_protocol,
-            });
-        }
-        let token = subprotocol_token
-            .as_deref()
-            .or_else(|| bearer_token(headers));
-        let principal = self.verify_role_token(token, expected)?;
+        let principal = if !self.is_enabled() {
+            Self::unauthenticated_principal(expected, headers)?
+        } else {
+            let token = subprotocol_token
+                .as_deref()
+                .or_else(|| bearer_token(headers));
+            self.authenticate_token(token, |p| p.role == expected, role_denied_message(expected))?
+        };
         Ok(WsAuthResult {
             principal,
             selected_protocol,
@@ -673,21 +648,45 @@ impl AuthPolicy {
         headers: &HeaderMap,
         expected: Role,
     ) -> Result<Principal, Status> {
-        if !self.is_enabled() {
-            return Self::unauthenticated_principal(expected, headers);
-        }
-        self.verify_role_token(bearer_token(headers), expected)
+        self.authenticate_headers(
+            headers,
+            expected,
+            |p| p.role == expected,
+            role_denied_message(expected),
+        )
     }
 
-    fn verify_role_token(&self, token: Option<&str>, expected: Role) -> Result<Principal, Status> {
+    fn authenticate_headers(
+        &self,
+        headers: &HeaderMap,
+        default_role: Role,
+        allow: impl FnOnce(&Principal) -> bool,
+        denied_message: &'static str,
+    ) -> Result<Principal, Status> {
+        if !self.is_enabled() {
+            return Self::unauthenticated_principal(default_role, headers);
+        }
+        self.authenticate_token(bearer_token(headers), allow, denied_message)
+    }
+
+    fn authenticate_token(
+        &self,
+        token: Option<&str>,
+        allow: impl FnOnce(&Principal) -> bool,
+        denied_message: &'static str,
+    ) -> Result<Principal, Status> {
         match token.and_then(|token| self.principal_for_token(token)) {
-            Some(principal) if principal.role == expected => Ok(principal),
-            Some(_) => self.reject(Status::permission_denied(match expected {
-                Role::Client => "worker token cannot be used for client requests",
-                Role::Worker => "client token cannot be used for worker requests",
-            })),
+            Some(principal) if allow(&principal) => Ok(principal),
+            Some(_) => self.reject(Status::permission_denied(denied_message)),
             None => self.reject(Status::unauthenticated("missing or invalid bearer token")),
         }
+    }
+}
+
+fn role_denied_message(expected: Role) -> &'static str {
+    match expected {
+        Role::Client => "worker token cannot be used for client requests",
+        Role::Worker => "client token cannot be used for worker requests",
     }
 }
 
@@ -838,13 +837,13 @@ pub(crate) async fn wait_optional_credential_invalidated(
 
 #[derive(Clone)]
 pub struct AuthLayer {
-    policy: Arc<AuthPolicy>,
+    policy: Option<Arc<AuthPolicy>>,
 }
 
 impl AuthLayer {
     pub fn new(policy: AuthPolicy) -> Self {
         Self {
-            policy: Arc::new(policy),
+            policy: policy.is_enabled().then(|| Arc::new(policy)),
         }
     }
 }
@@ -855,7 +854,7 @@ impl<S> Layer<S> for AuthLayer {
     fn layer(&self, inner: S) -> Self::Service {
         AuthService {
             inner,
-            policy: Arc::clone(&self.policy),
+            policy: self.policy.clone(),
         }
     }
 }
@@ -863,7 +862,7 @@ impl<S> Layer<S> for AuthLayer {
 #[derive(Clone)]
 pub struct AuthService<S> {
     inner: S,
-    policy: Arc<AuthPolicy>,
+    policy: Option<Arc<AuthPolicy>>,
 }
 
 pin_project_lite::pin_project! {
@@ -904,21 +903,16 @@ where
     }
 
     fn call(&mut self, mut request: http::Request<B>) -> Self::Future {
-        // Fast path when auth is disabled and no explicit namespace header needs validation:
-        // skip Principal/Extensions allocation and shared Arc<AuthPolicy> refcount contention.
-        if !self.policy.is_enabled() && !request.headers().contains_key(NAMESPACE_HEADER) {
+        let Some(policy) = &self.policy else {
             return AuthFuture::Inner {
                 fut: self.inner.call(request),
             };
-        }
-        match self.policy.verify(request.uri().path(), request.headers()) {
+        };
+        match policy.verify(request.uri().path(), request.headers()) {
             Ok(principal) => {
                 if let Some(principal) = principal {
-                    request.extensions_mut().insert(principal.role);
                     request.extensions_mut().insert(principal);
-                    if self.policy.is_enabled() {
-                        request.extensions_mut().insert(Arc::clone(&self.policy));
-                    }
+                    request.extensions_mut().insert(Arc::clone(policy));
                 }
                 AuthFuture::Inner {
                     fut: self.inner.call(request),

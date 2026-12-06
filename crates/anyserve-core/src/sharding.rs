@@ -171,7 +171,7 @@ pub fn plan_next_move(input: &RebalanceInput) -> Result<Option<ShardMove>, Rebal
         if by_shard.insert(lease.shard_id, lease).is_some() {
             return Err(RebalanceError::DuplicateShard(lease.shard_id));
         }
-        if !nodes.binary_search(&lease.owner).is_ok() {
+        if nodes.binary_search(&lease.owner).is_err() {
             return Err(RebalanceError::UnknownOwner {
                 shard_id: lease.shard_id,
                 owner: lease.owner.clone(),
@@ -217,10 +217,8 @@ pub fn plan_next_move(input: &RebalanceInput) -> Result<Option<ShardMove>, Rebal
         return Ok(None);
     }
 
-    let mut best: Option<(
-        ShardMove,
-        (usize, usize, i128, u64, std::cmp::Reverse<u32>, String),
-    )> = None;
+    type MoveScore = (usize, usize, i128, u64, std::cmp::Reverse<u32>, String);
+    let mut best: Option<(ShardMove, MoveScore)> = None;
     for source in &over {
         for destination in &under {
             for lease in by_shard.values().filter(|lease| lease.owner == *source) {

@@ -1,3 +1,7 @@
+#![allow(
+    clippy::result_large_err,
+    reason = "tonic::Status is the transport error type"
+)]
 //! Stateless gRPC Gateway forwarding to one of the configured control-plane peers.
 
 use std::collections::HashMap;
@@ -104,15 +108,13 @@ impl GatewayService {
                         None => None,
                     };
                     let result = async {
-                        if relay.is_some() && lock_token.is_none() {
+                        if let Some(relay) = relay.as_ref().filter(|_| lock_token.is_none()) {
                             let mut after = 0u64;
                             loop {
                                 if publisher.receiver_count() == 0 {
                                     break;
                                 }
                                 let events = relay
-                                    .as_ref()
-                                    .expect("relay exists")
                                     .read_proto_after(&key, after)
                                     .await
                                     .map_err(|error| Status::unavailable(error.to_string()))?
@@ -190,10 +192,7 @@ fn cloned_request<T: Clone>(request: &Request<T>) -> Request<T> {
     cloned
 }
 
-fn forward_stream<T: Send + 'static>(request: Request<Streaming<T>>) -> Request<ReceiverStream<T>>
-where
-    T: Send,
-{
+fn forward_stream<T: Send + 'static>(request: Request<Streaming<T>>) -> Request<ReceiverStream<T>> {
     let (metadata, extensions, mut inbound) = request.into_parts();
     let (tx, rx) = mpsc::channel(64);
     tokio::spawn(async move {
