@@ -449,8 +449,6 @@ async fn send_ping(ws_tx: &mut WsTx) -> bool {
 }
 
 async fn send_ok<M: ProstMessage>(ws_tx: &mut WsTx, msg: &M) -> bool {
-    // Axum 0.7's `Message::Binary(Vec<u8>)` takes an owned buffer by value, so an
-    // exact-capacity allocation avoids both reallocations and an extra copy.
     let mut buf = Vec::with_capacity(1 + msg.encoded_len());
     buf.push(WS_MSG_TAG);
     if msg.encode(&mut buf).is_err() {

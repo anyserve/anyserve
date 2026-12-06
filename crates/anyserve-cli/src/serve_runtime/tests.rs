@@ -1010,7 +1010,6 @@ mod grpc_toggle_tests {
             ws
         };
 
-        // Connect a worker backed by signed jti-revoked.
         let tok_rev = sign_token(
             &new_key,
             &SignedTokenClaims {
@@ -1027,7 +1026,6 @@ mod grpc_toggle_tests {
         let _w_rev = connect_signed_worker(grpc_server.endpoint.clone(), tok_rev, "w-rev").await;
         assert_eq!(runtime.list_workers().len(), 1);
 
-        // 1. 200 OK applies revocation, sets sync_ok=true, and disconnects revoked session.
         *mode.lock().unwrap() = MockMode::Snapshot {
             expected_bearer: new_bearer.clone(),
             version: 1,
@@ -1046,7 +1044,6 @@ mod grpc_toggle_tests {
                 .all(|w| !w.connected && w.offline_since_ms.is_some())
         );
 
-        // 2. 304 Not Modified keeps sync_ok=true and updates last_sync.
         *mode.lock().unwrap() = MockMode::NotModified {
             expected_bearer: new_bearer,
         };
@@ -1056,7 +1053,6 @@ mod grpc_toggle_tests {
         assert!(sync_ok.load(Ordering::Relaxed));
         assert!(auth.revocation_last_sync_at_ms().is_some());
 
-        // 3. 401 on primary bearer falls back to secondary key during signing-key rotation.
         *mode.lock().unwrap() = MockMode::Snapshot {
             expected_bearer: old_bearer,
             version: 2,
@@ -1069,7 +1065,6 @@ mod grpc_toggle_tests {
         assert!(auth.is_jti_revoked("jti-rotated"));
         assert_eq!(auth.revocation_version(), 2);
 
-        // 4. HTTP 500 sets sync_ok=false while STILL disconnecting expired sessions across ALL shards.
         let shard1_server = TestServer::start(RuntimeConfig::default(), auth.clone()).await;
         let multi_router = anyserve_core::router::RuntimeRouter::new(
             vec![runtime.clone(), shard1_server.runtime.clone()],

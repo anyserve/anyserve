@@ -173,13 +173,10 @@ fn try_append_frame(
     ) {
         Ok((_, wakers)) => {
             st.last_frame_seq = frame.sequence;
-            // A live caller may read it any moment: never
-            // retry this attempt behind its back.
             if stream.streamed && !frame.progress {
                 st.exposed = true;
             }
             drop(st);
-            // Followers wake once the lock is free.
             wakers.wake();
             Ok(AppendFrameOutcome::Done(frame.sequence))
         }
@@ -204,6 +201,18 @@ struct ValidatedHello {
     total_capacity: Capacity,
     max_concurrency: u32,
     held_lease_ids: Vec<String>,
+}
+
+struct SessionConnect {
+    validated: ValidatedHello,
+    namespace: String,
+    forced_pool: Option<String>,
+    token_jti: Option<String>,
+    token_exp: Option<u64>,
+    resume: bool,
+    tx: mpsc::Sender<pb::ServerMessage>,
+    connection: u64,
+    now: u64,
 }
 
 impl Runtime {
@@ -260,15 +269,17 @@ impl Runtime {
         let worker_id = validated.worker_id.clone();
         let (session_id, was_draining, held_lease_ids) = self.upsert_session(
             &mut st,
-            validated,
-            namespace.clone(),
-            principal.forced_pool,
-            principal.jti,
-            principal.exp,
-            resume,
-            tx.clone(),
-            connection,
-            now,
+            SessionConnect {
+                validated,
+                namespace: namespace.clone(),
+                forced_pool: principal.forced_pool,
+                token_jti: principal.jti,
+                token_exp: principal.exp,
+                resume,
+                tx: tx.clone(),
+                connection,
+                now,
+            },
         );
         let (resumed, fenced) = self.reconcile_held_leases(
             &mut st,
@@ -447,20 +458,22 @@ impl Runtime {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn upsert_session(
         &self,
         st: &mut State,
-        validated: ValidatedHello,
-        namespace: String,
-        forced_pool: Option<String>,
-        token_jti: Option<String>,
-        token_exp: Option<u64>,
-        resume: bool,
-        tx: mpsc::Sender<pb::ServerMessage>,
-        connection: u64,
-        now: u64,
+        connect: SessionConnect,
     ) -> (Arc<str>, bool, Vec<String>) {
+        let SessionConnect {
+            validated,
+            namespace,
+            forced_pool,
+            token_jti,
+            token_exp,
+            resume,
+            tx,
+            connection,
+            now,
+        } = connect;
         let session_id: Arc<str> = if resume {
             Arc::from(validated.resume_session_id)
         } else {
@@ -1019,11 +1032,7 @@ impl Runtime {
                     payload: job.payload.clone(),
                     streaming: job.input.clone(),
                 });
-                // `Assigned` and `Running` share `JobState::Running` in `JobIndex`,
-                // so flipping phase in place needs no index update or clock read.
-                if matches!(job.phase, Phase::Assigned) {
-                    job.phase = Phase::Running;
-                }
+                job.mark_running_if_assigned();
                 Opened::Live { stream, inputs }
             } else if let Some((job_id, _)) = state.finished_leases.get(open.lease_id.as_str())
                 && super::identity::decode_scoped_id(job_id).0 == namespace
@@ -1119,12 +1128,7 @@ impl Runtime {
                     }
                     AppendFrameOutcome::Full { log, .. } => log,
                 };
-            // Register our waiter and arm `Notify` BEFORE retrying once
-            // under `stream.state`, so any consumer progress after the
-            // retry is guaranteed to wake `notified`.
-            let _waiter = log.register_consumed_waiter();
-            let mut notified = std::pin::pin!(log.notified_consumed());
-            notified.as_mut().enable();
+            let notified = log.arm_consumed_waiter();
             let retry_cause =
                 match try_append_frame(stream, &mut frame, &mut metadata, now_ms(), reclaimed)? {
                     AppendFrameOutcome::Done(seq) => return Ok(seq),
@@ -1134,15 +1138,11 @@ impl Runtime {
                 let stall = self.inner.live().consumer_stall_timeout;
                 (stall, tokio::time::Instant::now() + stall)
             });
-            // The frame stays unacknowledged meanwhile, so the worker's window
-            // stops it from sending more.
             let woke = tokio::time::timeout_at(deadline, async {
                 match retry_cause {
                     LogFull::ConsumerBehind => {
                         notified.await;
                     }
-                    // Room comes from other jobs: retry periodically, and on
-                    // this job's consumer progress.
                     LogFull::BudgetFull => tokio::select! {
                         _ = notified => {}
                         _ = tokio::time::sleep(BUDGET_RETRY) => {}
@@ -1156,8 +1156,6 @@ impl Runtime {
                     self.consumer_stalled(&stream.job_id, lease_id, stall);
                     return Err(RuntimeError::stale("the job's consumer stopped reading"));
                 }
-                // Other jobs held the budget throughout. The job is not failed
-                // here; the worker's Finish decides what happens next.
                 Err(_) => {
                     return Err(RuntimeError::exhausted("event buffers stayed at capacity"));
                 }
@@ -1186,9 +1184,7 @@ impl Runtime {
                 .filter(|attempt| attempt.lease_id.as_ref() == lease_id)
                 .ok_or_else(|| RuntimeError::stale("lease is not the job's current attempt"))?;
             let stream = Arc::clone(&attempt.stream);
-            if matches!(job.phase, Phase::Assigned) {
-                job.phase = Phase::Running;
-            }
+            job.mark_running_if_assigned();
             stream
         };
         self.push_frame_live(lease_id, &stream, frame).await

@@ -27,20 +27,38 @@ pub mod wire {
     pub const WS_CLIENT_INVOKE_PATH: &str = "/ws/v2/client/invoke";
     pub const WS_CLIENT_WATCH_PATH: &str = "/ws/v2/client/watch";
 
+    mod grpc_code {
+        use tonic::Code;
+
+        pub const INVALID_ARGUMENT: i32 = Code::InvalidArgument as i32;
+        pub const DEADLINE_EXCEEDED: i32 = Code::DeadlineExceeded as i32;
+        pub const NOT_FOUND: i32 = Code::NotFound as i32;
+        pub const ALREADY_EXISTS: i32 = Code::AlreadyExists as i32;
+        pub const PERMISSION_DENIED: i32 = Code::PermissionDenied as i32;
+        pub const RESOURCE_EXHAUSTED: i32 = Code::ResourceExhausted as i32;
+        pub const FAILED_PRECONDITION: i32 = Code::FailedPrecondition as i32;
+        pub const ABORTED: i32 = Code::Aborted as i32;
+        pub const OUT_OF_RANGE: i32 = Code::OutOfRange as i32;
+        pub const UNIMPLEMENTED: i32 = Code::Unimplemented as i32;
+        pub const INTERNAL: i32 = Code::Internal as i32;
+        pub const UNAVAILABLE: i32 = Code::Unavailable as i32;
+        pub const UNAUTHENTICATED: i32 = Code::Unauthenticated as i32;
+    }
+
     /// Maps a numeric gRPC status code (`tonic::Code as i32`) to an HTTP status code.
     pub const fn grpc_code_to_http_status(code: i32) -> u16 {
         match code {
-            3 | 11 => 400, // InvalidArgument | OutOfRange
-            16 => 401,     // Unauthenticated
-            7 => 403,      // PermissionDenied
-            5 => 404,      // NotFound
-            6 | 10 => 409, // AlreadyExists | Aborted
-            9 => 412,      // FailedPrecondition
-            8 => 429,      // ResourceExhausted
-            12 => 501,     // Unimplemented
-            14 => 503,     // Unavailable
-            4 => 504,      // DeadlineExceeded
-            _ => 500,      // Internal / other
+            grpc_code::INVALID_ARGUMENT | grpc_code::OUT_OF_RANGE => 400,
+            grpc_code::UNAUTHENTICATED => 401,
+            grpc_code::PERMISSION_DENIED => 403,
+            grpc_code::NOT_FOUND => 404,
+            grpc_code::ALREADY_EXISTS | grpc_code::ABORTED => 409,
+            grpc_code::FAILED_PRECONDITION => 412,
+            grpc_code::RESOURCE_EXHAUSTED => 429,
+            grpc_code::UNIMPLEMENTED => 501,
+            grpc_code::UNAVAILABLE => 503,
+            grpc_code::DEADLINE_EXCEEDED => 504,
+            _ => 500,
         }
     }
 
@@ -48,17 +66,17 @@ pub mod wire {
     /// when `x-anyserve-grpc-code` is absent.
     pub const fn http_status_to_grpc_code(status: u16) -> i32 {
         match status {
-            400 => 3,        // InvalidArgument
-            401 => 16,       // Unauthenticated
-            403 => 7,        // PermissionDenied
-            404 => 5,        // NotFound
-            409 => 6,        // AlreadyExists
-            412 => 9,        // FailedPrecondition
-            413 | 429 => 8,  // ResourceExhausted
-            501 => 12,       // Unimplemented
-            502 | 503 => 14, // Unavailable
-            504 => 4,        // DeadlineExceeded
-            _ => 13,         // Internal
+            400 => grpc_code::INVALID_ARGUMENT,
+            401 => grpc_code::UNAUTHENTICATED,
+            403 => grpc_code::PERMISSION_DENIED,
+            404 => grpc_code::NOT_FOUND,
+            409 => grpc_code::ALREADY_EXISTS,
+            412 => grpc_code::FAILED_PRECONDITION,
+            413 | 429 => grpc_code::RESOURCE_EXHAUSTED,
+            501 => grpc_code::UNIMPLEMENTED,
+            502 | 503 => grpc_code::UNAVAILABLE,
+            504 => grpc_code::DEADLINE_EXCEEDED,
+            _ => grpc_code::INTERNAL,
         }
     }
 }

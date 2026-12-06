@@ -2941,7 +2941,6 @@ async fn console_routes_multi_shard_state_and_tracks_replaced_shard_zero() {
         handle,
     };
 
-    // Connect a worker belonging to shard 1 via WS.
     let mut worker = WorkerSession::connect(
         &format!("ws://{addr}"),
         Some("s1-wrk"),
@@ -2963,7 +2962,6 @@ async fn console_routes_multi_shard_state_and_tracks_replaced_shard_zero() {
     assert_eq!(rt0.list_workers().len(), 0);
     assert_eq!(rt1.list_workers().len(), 1);
 
-    // Operator /api/workers, /api/overview, and /metrics all see shard 1's worker.
     let workers = c.json(Method::GET, "/api/workers", Some("op-cli")).await;
     assert_eq!(workers["total"], 1);
     assert_eq!(workers["workers"][0]["worker_id"], "w-shard-1");
@@ -2974,7 +2972,6 @@ async fn console_routes_multi_shard_state_and_tracks_replaced_shard_zero() {
     let metrics_text = c.text("/metrics", Some("op-cli")).await;
     assert!(metrics_text.contains("anyserve_live_workers 1\n"));
 
-    // Operator drain routes across shards and succeeds on shard 1.
     let drained = c
         .json(
             Method::POST,
@@ -2986,7 +2983,6 @@ async fn console_routes_multi_shard_state_and_tracks_replaced_shard_zero() {
     drop(worker);
     wait_until(|| rt1.list_workers().iter().all(|w| !w.connected)).await;
 
-    // Operator forget routes to shard 1 by namespace.
     let forgotten = c
         .json(
             Method::POST,
@@ -2996,7 +2992,6 @@ async fn console_routes_multi_shard_state_and_tracks_replaced_shard_zero() {
         .await;
     assert_eq!(forgotten["forgotten"], true);
 
-    // Replace shard 0 with a fresh Runtime and verify console tracks the new primary.
     let rt0_new = test_runtime().await;
     let mut updated_live = rt0_new.live_settings();
     updated_live.default_max_attempts = 9;

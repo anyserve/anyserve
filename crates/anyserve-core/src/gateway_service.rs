@@ -426,7 +426,6 @@ mod tests {
             .into_inner();
         assert_eq!(fetched.job_id, "gw-job-1");
 
-        // Verify direct `InboundForwardStream` over a real tonic gRPC gateway server.
         let single_gw = GatewayService::new(vec![endpoint]).unwrap();
         let gw_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let gw_endpoint = format!("http://{}", gw_listener.local_addr().unwrap());

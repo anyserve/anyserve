@@ -19,12 +19,12 @@ use super::api::{
     Durability, ErrorInfo, EventKind, InterfacePolicy, JobSpec, JobState, JournalHealth, PoolTier,
     codes,
 };
-use super::events::{JobLog, LogSubscription, Permit};
+use super::events::{FinishedData, JobLog, LogSubscription, Permit};
 use super::identity::{decode_scoped_id, hex};
 use super::input::InputLog;
 use super::state::{
     Attempt, AttemptStream, DeferredAssign, DeferredControlMsg, DeferredSend, FinishStatus, Job,
-    JobMeta, JobPayload, JobWaiter, Lease, Phase, QueueKey, Session, State, TerminalPlan,
+    JobInit, JobMeta, JobPayload, JobWaiter, Lease, Phase, QueueKey, Session, State, TerminalPlan,
 };
 use super::{Inner, JournalStatus, TimerKey};
 use crate::error::RuntimeError;
@@ -46,9 +46,6 @@ pub(crate) fn ms(duration: Duration) -> u64 {
     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
 }
 
-/// Thread-local `xoshiro256++` PRNG seeded once per thread from the OS CSPRNG
-/// (`Uuid::new_v4`), formatting RFC-4122 UUIDv4 strings on the stack with zero
-/// syscalls on the hot path.
 struct FastUuidRng {
     s: [u64; 4],
 }
@@ -554,56 +551,41 @@ impl Inner {
         let log = self.new_log(st, Arc::clone(&raw_id));
         self.insert_job_parts(
             st,
-            job_id,
-            raw_id,
-            namespace,
-            meta,
-            payload,
-            durability,
-            spec_hash,
-            max_attempts,
+            JobInit {
+                id: job_id,
+                raw_id,
+                namespace,
+                meta,
+                payload,
+                durability,
+                spec_hash,
+                max_attempts,
+                phase: Phase::Accepting,
+                created_at_ms: now,
+                updated_at_ms: now,
+                log,
+            },
             input,
             input_permit,
-            log,
             now,
         );
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn insert_job_parts(
         &self,
         st: &mut State,
-        job_id: Arc<str>,
-        raw_id: Arc<str>,
-        namespace: String,
-        meta: Arc<JobMeta>,
-        payload: Option<Arc<JobPayload>>,
-        durability: Durability,
-        spec_hash: String,
-        max_attempts: u32,
+        init: JobInit,
         input: Option<Arc<InputLog>>,
         input_permit: Permit,
-        log: Arc<JobLog>,
         now: u64,
     ) {
+        let job_id = Arc::clone(&init.id);
+        let durability = init.durability;
         st.unfinished_jobs += 1;
         if durability == Durability::Durable {
-            st.inc_accepting(&namespace, &meta.demand.interface);
+            st.inc_accepting(&init.namespace, &init.meta.demand.interface);
         }
-        let mut job = Job::new(
-            Arc::clone(&job_id),
-            raw_id,
-            namespace,
-            meta,
-            payload,
-            durability,
-            spec_hash,
-            max_attempts,
-            Phase::Accepting,
-            now,
-            now,
-            log,
-        );
+        let mut job = Job::new(init);
         job.input = input;
         job.input_permit = Some(input_permit);
         st.insert_job(job);
@@ -613,7 +595,6 @@ impl Inner {
         }
     }
 
-    /// Marks an accepted job's metadata/events/total-deadline without queueing.
     fn record_accepted_locked(&self, st: &mut State, job_id: &str, now: u64) {
         let jobs = &mut st.jobs;
         let accepting = &mut st.accepting;
@@ -655,7 +636,6 @@ impl Inner {
         }
     }
 
-    /// Makes an accepted job schedulable.
     pub(crate) fn accepted_locked(&self, st: &mut State, job_id: &str, now: u64) {
         self.record_accepted_locked(st, job_id, now);
         self.enqueue_locked(st, job_id, now);
@@ -679,8 +659,6 @@ impl Inner {
         }
     }
 
-    /// Reserves an idle worker session eagerly so `Accept` + first `AttemptStart`
-    /// commit in one atomic journal write when the backend supports it.
     fn try_reserve_initial_attempt_locked(
         &self,
         st: &mut State,
@@ -1275,11 +1253,6 @@ impl Inner {
         rotation_pending
     }
 
-    /// Direct zero-queue ephemeral dispatch path: when no queued backlog exists for
-    /// `(namespace, interface)` and a ready worker matches immediately, transitions
-    /// straight to `Phase::Assigned`, populates the pre-allocated `JobLog` and
-    /// `AttemptStream`, and defers `build_assign` + `try_send` + timers until
-    /// `Inner::state` is released.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn invoke_ephemeral_direct_locked(
         &self,
@@ -1400,20 +1373,20 @@ impl Inner {
                 "ephemeral invoke dispatched"
             );
         }
-        let mut job = Job::new(
-            Arc::clone(&scoped_id),
+        let mut job = Job::new(JobInit {
+            id: Arc::clone(&scoped_id),
             raw_id,
-            namespace.to_string(),
-            Arc::clone(&meta),
+            namespace: namespace.to_string(),
+            meta: Arc::clone(&meta),
             payload,
-            Durability::Ephemeral,
-            String::new(),
+            durability: Durability::Ephemeral,
+            spec_hash: String::new(),
             max_attempts,
-            Phase::Assigned,
-            now,
-            now,
-            Arc::clone(&log),
-        );
+            phase: Phase::Assigned,
+            created_at_ms: now,
+            updated_at_ms: now,
+            log: Arc::clone(&log),
+        });
         job.attempt_count = 1;
         job.attempt = Some(Attempt {
             attempt_id: Arc::clone(&attempt_id),
@@ -1721,9 +1694,6 @@ impl Inner {
         );
     }
 
-    /// Queues a control message to be sent once `Inner::state` is released.
-    /// A worker whose bounded control queue is full is disconnected on the
-    /// cold path in `flush_deferred_sends`.
     pub(crate) fn send_locked(
         &self,
         st: &mut State,
@@ -1759,8 +1729,6 @@ impl Inner {
         }
     }
 
-    /// Delivers queued worker control messages outside `Inner::state`, building
-    /// `pb::Assign` off-lock and disconnecting stalled sessions on backpressure.
     pub(crate) fn flush_deferred_sends(&self, sends: Vec<DeferredSend>) {
         for send in sends {
             let msg = match send.msg {
@@ -2307,7 +2275,6 @@ impl Inner {
                 job.last_attempt_id = Some(attempt.attempt_id);
                 job.last_worker_id = Some(attempt.worker_id);
             }
-            // Drop input payload outside `Inner::state` without cloning `JobMeta`.
             if let Some(payload) = job.payload.take() {
                 released.payloads.push(payload);
             }
@@ -2316,10 +2283,12 @@ impl Inner {
             }
             let (wakers, compacted, notify_consumed) = job.log.append_finished_deferred(
                 job.last_attempt_id.clone(),
-                plan.state,
-                outputs_arc,
-                plan.error,
-                plan.handler_duration_ms,
+                FinishedData {
+                    state: plan.state,
+                    outputs: outputs_arc,
+                    error: plan.error,
+                    handler_duration_ms: plan.handler_duration_ms,
+                },
                 now,
                 job.durability == Durability::Ephemeral,
             );
@@ -2448,20 +2417,20 @@ impl Inner {
         let log = self.new_log(st, Arc::clone(&raw_id));
         log.mark_lost_before_base();
         let updated_at_ms = stored.updated_at_ms;
-        let mut job = Job::new(
-            Arc::clone(&job_id),
+        let mut job = Job::new(JobInit {
+            id: Arc::clone(&job_id),
             raw_id,
             namespace,
-            JobMeta::from_spec_without_payload(stored.spec),
-            None,
-            Durability::Durable,
-            stored.spec_hash,
-            stored.max_attempts,
-            Phase::Terminal(stored.state),
-            stored.created_at_ms,
+            meta: JobMeta::from_spec_without_payload(stored.spec),
+            payload: None,
+            durability: Durability::Durable,
+            spec_hash: stored.spec_hash,
+            max_attempts: stored.max_attempts,
+            phase: Phase::Terminal(stored.state),
+            created_at_ms: stored.created_at_ms,
             updated_at_ms,
             log,
-        );
+        });
         job.attempt_count = stored.attempt_count;
         job.last_attempt_id = stored.last_attempt_id.map(Arc::<str>::from);
         job.last_worker_id = stored.last_worker_id.map(Arc::<str>::from);
@@ -2471,7 +2440,6 @@ impl Inner {
         st.terminal_order.push_back((updated_at_ms, job_id));
     }
 
-    /// Evicts oldest terminal jobs until `terminal_order.len() <= max_terminal`.
     pub(crate) fn evict_excess_terminal_locked(&self, st: &mut State, max_terminal: usize) {
         while st.terminal_order.len() > max_terminal {
             let Some(evicted) = self.evict_oldest_terminal_locked(st) else {
@@ -2607,10 +2575,6 @@ fn session_rank(
         .then_some((tier_rank, matches))
 }
 
-/// O(1)-space session selector unifying queued dispatch and direct ephemeral
-/// dispatch: tracks the highest rank, bounded-load Rendezvous Hashing for
-/// `affinity_key`, and uniform reservoir sampling of size 2 without replacement
-/// for power-of-two-choices load balancing (zero allocations, zero `unsafe`).
 struct SessionSelector<'a> {
     affinity_key: &'a str,
     best_rank: (bool, bool, Reverse<usize>, usize),

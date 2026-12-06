@@ -1,11 +1,3 @@
-//! Read indexes maintained alongside job transitions under the runtime lock.
-//!
-//! O(1) per-state, per-namespace, and per-interface counts are always updated
-//! in place. The B-tree pagination/scan/oldest-queued structures are built
-//! lazily on the first query that needs them and decay back to empty after
-//! `INDEX_IDLE_TTL_MS` without B-tree reads, so steady-state invoke/submit
-//! traffic pays zero B-tree CPU and zero B-tree RAM.
-
 use std::borrow::Borrow;
 use std::cmp::{Ordering, Reverse};
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
@@ -73,8 +65,6 @@ type TimeIdKeyLookup<'a> = dyn IndexedKeyRef<u64> + 'a;
 type ByState = [BTreeSet<OrderKey>; 5];
 type Position = (JobState, u64, u64);
 
-/// Cleared lazy B-trees moved into `Released` so deallocation happens outside
-/// `Inner::state`.
 #[derive(Default)]
 pub(crate) struct DroppedIndexTrees {
     created: Vec<BTreeMap<TimeIdKey, Arc<str>>>,
@@ -108,9 +98,7 @@ fn slot(state: JobState) -> usize {
 
 #[derive(Default)]
 struct InterfaceIndex {
-    /// Always-maintained O(1) job counts per `JobState`.
     counts: [usize; 5],
-    /// Populated only while `JobIndex::index_active` is `true`.
     jobs: ByState,
     queued_since: BTreeSet<TimeIdKey>,
 }
@@ -119,8 +107,6 @@ struct InterfaceIndex {
 struct NamespaceIndex {
     counts: [usize; 5],
     interfaces: AHashMap<String, InterfaceIndex>,
-    /// Keyed by `(created_at_ms, raw_job_id)` -> `scoped_job_id`.
-    /// Populated only while `JobIndex::index_active` is `true`.
     created: BTreeMap<TimeIdKey, Arc<str>>,
 }
 
@@ -135,7 +121,6 @@ pub(crate) struct JobIndex {
     /// `O(log N_active + K_active)` instead of scanning jobs or terminal namespaces.
     pending_namespaces: BTreeMap<String, usize>,
     counts: [usize; 5],
-    /// Whether B-tree pagination/scan/oldest-queued structures are materialized.
     index_active: bool,
     last_index_read_ms: u64,
     mutations_since_check: u32,
@@ -183,8 +168,6 @@ impl JobIndex {
         (job.state(), job.updated_at_ms, job.queued_since_ms)
     }
 
-    /// Populates the lazy B-trees in one pass over `jobs` if they are not
-    /// currently materialized, and refreshes the idle-decay timestamp.
     pub(crate) fn ensure_built(&mut self, jobs: &AHashMap<Arc<str>, Job>, now: u64) {
         self.last_index_read_ms = now;
         self.mutations_since_check = 0;
@@ -304,10 +287,6 @@ impl JobIndex {
         }
     }
 
-    /// Moves a job whose public state or ordering timestamp changed. Skips
-    /// B-tree updates when the lazy index is inactive and skips
-    /// `pending_namespaces` updates when the job stays unfinished (e.g.
-    /// `Queued -> Running`) or stays terminal.
     pub(crate) fn move_position(&mut self, job: &Job, previous: Position, released: &mut Released) {
         self.maybe_decay(released);
         let (previous_state, prev_updated_at_ms, prev_queued_since_ms) = previous;
@@ -1095,7 +1074,6 @@ mod tests {
         .await
         .unwrap();
 
-        // Submit and cancel jobs without any B-tree query: index stays inactive.
         for i in 0..10 {
             let mut spec = JobSpec::default();
             spec.demand.interface = "lazy.v1".into();
@@ -1111,13 +1089,11 @@ mod tests {
                 .unwrap();
             runtime.cancel(&id, "done".into()).await.unwrap();
         }
-        // stats() with 0 queued jobs must NOT materialize the B-trees.
         let stats = runtime.stats();
         assert_eq!((stats.queued, stats.cancelled), (0, 8));
         assert_eq!(stats.interfaces["lazy.v1"].queued, 0);
         assert!(!runtime.inner.lock().job_index.is_index_active());
 
-        // list_jobs() materializes the B-trees on demand and returns exact results.
         let listed = runtime
             .list_jobs(super::super::api::JobFilter::default())
             .await
@@ -1125,7 +1101,6 @@ mod tests {
         assert_eq!(listed.jobs.len(), 8);
         assert!(runtime.inner.lock().job_index.is_index_active());
 
-        // Simulate >5s idle and 1,024 mutations: B-trees decay back to inactive.
         {
             let mut st = runtime.inner.lock();
             st.job_index.last_index_read_ms = 0;

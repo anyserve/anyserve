@@ -3199,7 +3199,6 @@ async fn accept_and_start_coalesces_commits_and_recovers_across_restart() {
         "full durable submit-to-finish with idle worker must take exactly 2 journal ops"
     );
 
-    // Submit two more jobs while w1 is idle, then crash/restart before either finishes.
     let mut once_spec = spec(b"once");
     once_spec.policy.max_attempts = Some(1);
     let mut retry_spec = spec(b"retry");
@@ -3235,7 +3234,6 @@ async fn accept_and_start_coalesces_commits_and_recovers_across_restart() {
     drop(worker);
     drop(server);
 
-    // After restart, aas-once has exhausted its 1-attempt budget and aas-retry resumes on attempt 2.
     let server = serve(durable_config()).await;
     let exhausted = wait_state(&server.runtime, "aas-once", JobState::Failed).await;
     assert_eq!(exhausted.error.unwrap().code, codes::ATTEMPTS_EXHAUSTED);
@@ -3265,8 +3263,6 @@ async fn accept_and_start_coalesces_commits_and_recovers_across_restart() {
 
 #[tokio::test]
 async fn accept_and_start_handles_worker_disconnect_cancel_and_rollback_during_accept() {
-    // 1. Worker disconnects while AcceptAndStart is blocked on the journal lock:
-    //    once Accept commits, the runtime immediately retries attempt 2 on another worker.
     let path = journal_path("aas-disconnect");
     let server = serve(RuntimeConfig {
         journal: Some(JournalConfig::new(&path)),
@@ -3316,8 +3312,6 @@ async fn accept_and_start_handles_worker_disconnect_cancel_and_rollback_during_a
     wait_state(&server.runtime, "aas-away-job", JobState::Succeeded).await;
     drop(other);
 
-    // 2. Cancel requested while AcceptAndStart is blocked on the journal lock:
-    //    Assign is never sent to the worker, cancel commits, and the worker slot is freed.
     let mut cancel_worker = TestWorker::connect(&server.url, "w-cancel", &[]).await;
     let lock = lock_journal(&path).await;
     let rt_submit = server.runtime.clone();
@@ -3376,7 +3370,6 @@ async fn accept_and_start_handles_worker_disconnect_cancel_and_rollback_during_a
     drop(cancel_worker);
     drop(server);
 
-    // 3. AcceptAndStart rollback (journal full) returns both the worker slot and concurrency key.
     let full_path = journal_path("aas-rollback");
     let mut full_journal = JournalConfig::new(&full_path);
     full_journal.max_bytes = Some(256 * 1024);
@@ -3408,8 +3401,6 @@ async fn accept_and_start_handles_worker_disconnect_cancel_and_rollback_during_a
         (w_rb.active_leases, w_rb.free_slots),
         (0, w_rb.max_concurrency)
     );
-    // An ephemeral job with the same concurrency_key dispatches immediately, proving
-    // the concurrency slot was released on rollback.
     let mut eph_spec = spec(b"ok");
     eph_spec.policy.durability = Some(Durability::Ephemeral);
     eph_spec.policy.concurrency_key = "key-1".to_string();

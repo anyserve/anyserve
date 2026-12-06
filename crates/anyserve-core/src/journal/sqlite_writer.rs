@@ -1,16 +1,10 @@
-//! Dedicated OS-thread SQLite journal writer backed directly by `libsqlite3-sys`.
-//!
-//! Eliminates `sqlx-sqlite`'s per-statement async channel hops, pre-prepares all
-//! hot SQL statements once, pre-serializes JSON outside the SQLite write lock,
-//! coalesces concurrent writers using microsecond kernel futex waits (no Tokio
-//! timer-wheel quantization), and disables `wal_autocheckpoint` in favor of
-//! non-blocking asynchronous `PASSIVE` checkpoints so `COMMIT` never stalls.
-
 use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::ffi::{CStr, CString, c_int};
 use std::fs::File;
+use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -28,29 +22,16 @@ use super::{
 use crate::error::RuntimeError;
 use crate::runtime::api::{Object, WorkerRecord};
 
-/// Terminal jobs deleted per retention purge transaction.
 pub(super) const PURGE_BATCH: usize = 500;
-/// Terminal jobs deleted per `max_bytes` eviction batch.
 const MAX_BYTES_PURGE_BATCH: usize = 32;
-/// Target utilization percentage of `max_bytes` after eviction.
 pub(super) const MAX_BYTES_TARGET_PCT: u64 = 85;
-/// Cap emergency batches per `SQLITE_FULL` event so live commits are not starved.
 const EMERGENCY_PURGE_MAX_BATCHES: usize = 64;
 
-/// Short tail gap once a batch has reached `prev_batch_size`, allowing smooth
-/// ramp-up when concurrency increases without adding dead air in steady state.
 const COALESCE_TAIL_GAP: Duration = Duration::from_micros(60);
-/// Maximum coalesce window when waiting for woken peers (`ops.len() < prev_batch_size`)
-/// so out-of-phase closed-loop waves merge back into one full batch per fsync.
 const COALESCE_MAX_WINDOW: Duration = Duration::from_micros(1_600);
-/// Only coalesce when the previous batch completed recently, so an isolated
-/// request arriving after an idle gap pays zero coalescing wait.
 const COALESCE_ACTIVE_WINDOW: Duration = Duration::from_millis(20);
 
-/// Trigger an asynchronous `PRAGMA wal_checkpoint(PASSIVE)` after this many
-/// committed write operations.
 const CHECKPOINT_OP_THRESHOLD: u64 = 2_000;
-/// Also trigger a passive checkpoint if the WAL file grows past 16 MiB.
 const CHECKPOINT_WAL_BYTES_THRESHOLD: u64 = 16 * 1024 * 1024;
 const CHECKPOINT_WAL_CHECK_BATCHES: u64 = 32;
 
@@ -157,17 +138,12 @@ impl SqliteWriter {
                         return;
                     }
                 };
-                let mut wal_path = config.path.into_os_string();
-                wal_path.push("-wal");
                 writer_loop(
                     conn,
+                    config,
                     thread_queue,
-                    config.max_batch.max(1),
-                    config.max_bytes,
-                    config.page_size,
                     thread_metrics,
                     checkpoint_notify,
-                    PathBuf::from(wal_path),
                     lock,
                 );
             })
@@ -255,8 +231,6 @@ impl SqliteWriter {
     }
 }
 
-// ------------------------------------------------------------ RAII SQLite FFI
-
 struct RawDb {
     ptr: *mut ffi::sqlite3,
 }
@@ -264,8 +238,6 @@ struct RawDb {
 impl Drop for RawDb {
     fn drop(&mut self) {
         if !self.ptr.is_null() {
-            // SAFETY: `self.ptr` is exclusively owned by this thread and all
-            // prepared statements are dropped before `RawDb`.
             let code = unsafe { ffi::sqlite3_close(self.ptr) };
             debug_assert_eq!(code, ffi::SQLITE_OK, "sqlite3_close failed: {code}");
         }
@@ -284,12 +256,10 @@ fn path_to_cstring(path: &Path) -> Result<CString> {
 }
 
 impl RawDb {
-    fn open(path: &Path) -> Result<Self> {
+    fn open(path: &Path) -> Result<Rc<Self>> {
         let c_path = path_to_cstring(path)?;
         let mut ptr = std::ptr::null_mut();
         let flags = ffi::SQLITE_OPEN_READWRITE | ffi::SQLITE_OPEN_CREATE | ffi::SQLITE_OPEN_NOMUTEX;
-        // SAFETY: `c_path` is a valid NUL-terminated path and `ptr` receives
-        // the newly opened handle (closed below on error).
         let code =
             unsafe { ffi::sqlite3_open_v2(c_path.as_ptr(), &mut ptr, flags, std::ptr::null()) };
         if code != ffi::SQLITE_OK {
@@ -304,13 +274,11 @@ impl RawDb {
             };
             return Err(anyhow!("open SQLite writer {}: {msg}", path.display()));
         }
-        Ok(Self { ptr })
+        Ok(Rc::new(Self { ptr }))
     }
 
     fn exec(&self, sql: &CStr) -> std::result::Result<(), String> {
         let mut errmsg = std::ptr::null_mut();
-        // SAFETY: `self.ptr` is live and exclusively owned by this thread;
-        // `sql` is a valid NUL-terminated UTF-8 string.
         let code = unsafe {
             ffi::sqlite3_exec(
                 self.ptr,
@@ -324,7 +292,6 @@ impl RawDb {
             return Ok(());
         }
         let msg = if !errmsg.is_null() {
-            // SAFETY: SQLite allocated `errmsg` as a NUL-terminated UTF-8 string.
             let text = unsafe { CStr::from_ptr(errmsg).to_string_lossy().into_owned() };
             unsafe {
                 ffi::sqlite3_free(errmsg.cast());
@@ -336,9 +303,8 @@ impl RawDb {
         Err(msg)
     }
 
-    fn prepare(&self, sql: &'static CStr) -> Result<PreparedStmt> {
+    fn prepare(self: &Rc<Self>, sql: &'static CStr) -> Result<PreparedStmt> {
         let mut stmt = std::ptr::null_mut();
-        // SAFETY: `self.ptr` is live and `sql` is NUL-terminated.
         let code = unsafe {
             ffi::sqlite3_prepare_v2(self.ptr, sql.as_ptr(), -1, &mut stmt, std::ptr::null_mut())
         };
@@ -349,21 +315,21 @@ impl RawDb {
                 self.last_error(code)
             ));
         }
-        Ok(PreparedStmt { ptr: stmt })
+        Ok(PreparedStmt {
+            ptr: stmt,
+            db: Rc::clone(self),
+        })
     }
 
     fn changes(&self) -> i32 {
-        // SAFETY: `self.ptr` is live and exclusively owned by this thread.
         unsafe { ffi::sqlite3_changes(self.ptr) }
     }
 
     fn in_autocommit(&self) -> bool {
-        // SAFETY: `self.ptr` is live and exclusively owned by this thread.
         unsafe { ffi::sqlite3_get_autocommit(self.ptr) != 0 }
     }
 
     fn last_error(&self, code: i32) -> String {
-        // SAFETY: `self.ptr` is live and exclusively owned by this thread.
         unsafe { sqlite_errmsg(self.ptr, code) }
     }
 }
@@ -382,13 +348,12 @@ unsafe fn sqlite_errmsg(db: *mut ffi::sqlite3, code: i32) -> String {
 
 struct PreparedStmt {
     ptr: *mut ffi::sqlite3_stmt,
+    db: Rc<RawDb>,
 }
 
 impl Drop for PreparedStmt {
     fn drop(&mut self) {
         if !self.ptr.is_null() {
-            // SAFETY: `self.ptr` is exclusively owned by this thread and dropped
-            // before `RawDb`.
             unsafe {
                 ffi::sqlite3_finalize(self.ptr);
             }
@@ -396,16 +361,13 @@ impl Drop for PreparedStmt {
     }
 }
 
-/// Resets and clears all bindings on drop so `SQLITE_STATIC` borrows never
-/// outlive the statement execution scope.
-struct BoundStmt<'stmt, 'db> {
+struct BoundStmt<'stmt, 'bind> {
     stmt: &'stmt mut PreparedStmt,
-    db: &'db RawDb,
+    _bound: PhantomData<&'bind [u8]>,
 }
 
 impl Drop for BoundStmt<'_, '_> {
     fn drop(&mut self) {
-        // SAFETY: `self.stmt.ptr` is live and exclusively owned by this thread.
         unsafe {
             ffi::sqlite3_reset(self.stmt.ptr);
             ffi::sqlite3_clear_bindings(self.stmt.ptr);
@@ -413,132 +375,16 @@ impl Drop for BoundStmt<'_, '_> {
     }
 }
 
-impl PreparedStmt {
-    fn bind<'stmt, 'db>(&'stmt mut self, db: &'db RawDb) -> BoundStmt<'stmt, 'db> {
-        BoundStmt { stmt: self, db }
-    }
-
-    fn exec_done(&mut self, db: &RawDb) -> std::result::Result<(), String> {
-        self.bind(db).step_done()
-    }
+struct StepRow<'a> {
+    stmt: &'a PreparedStmt,
 }
 
-impl BoundStmt<'_, '_> {
-    fn check(&self, code: c_int) -> std::result::Result<(), String> {
-        if code == ffi::SQLITE_OK {
-            Ok(())
-        } else {
-            Err(self.db.last_error(code))
-        }
-    }
-
-    fn bind_i64(&mut self, idx: c_int, value: i64) -> std::result::Result<(), String> {
-        let code = unsafe { ffi::sqlite3_bind_int64(self.stmt.ptr, idx, value) };
-        self.check(code)
-    }
-
-    fn bind_text(&mut self, idx: c_int, value: &str) -> std::result::Result<(), String> {
-        let (ptr, len) = if value.is_empty() {
-            (c"".as_ptr(), 0)
-        } else {
-            let len = c_int::try_from(value.len())
-                .map_err(|_| "text parameter exceeds SQLite length limit".to_string())?;
-            (value.as_ptr().cast(), len)
-        };
-        // SAFETY: `Drop` clears all bindings before `value` can be dropped.
-        let code =
-            unsafe { ffi::sqlite3_bind_text(self.stmt.ptr, idx, ptr, len, ffi::SQLITE_STATIC()) };
-        self.check(code)
-    }
-
-    fn bind_opt_text(
-        &mut self,
-        idx: c_int,
-        value: Option<&str>,
-    ) -> std::result::Result<(), String> {
-        match value {
-            Some(s) => self.bind_text(idx, s),
-            None => {
-                let code = unsafe { ffi::sqlite3_bind_null(self.stmt.ptr, idx) };
-                self.check(code)
-            }
-        }
-    }
-
-    fn bind_blob(&mut self, idx: c_int, value: &[u8]) -> std::result::Result<(), String> {
-        let (ptr, len) = if value.is_empty() {
-            (EMPTY_BLOB.as_ptr().cast(), 0)
-        } else {
-            let len = c_int::try_from(value.len())
-                .map_err(|_| "blob parameter exceeds SQLite length limit".to_string())?;
-            (value.as_ptr().cast(), len)
-        };
-        // SAFETY: `Drop` clears all bindings before `value` can be dropped.
-        let code =
-            unsafe { ffi::sqlite3_bind_blob(self.stmt.ptr, idx, ptr, len, ffi::SQLITE_STATIC()) };
-        self.check(code)
-    }
-
-    fn bind_opt_blob(
-        &mut self,
-        idx: c_int,
-        value: Option<&[u8]>,
-    ) -> std::result::Result<(), String> {
-        match value {
-            Some(b) => self.bind_blob(idx, b),
-            None => {
-                let code = unsafe { ffi::sqlite3_bind_null(self.stmt.ptr, idx) };
-                self.check(code)
-            }
-        }
-    }
-
-    fn step_done(&mut self) -> std::result::Result<(), String> {
-        // SAFETY: `self.stmt.ptr` is live and exclusively owned by this thread.
-        loop {
-            match unsafe { ffi::sqlite3_step(self.stmt.ptr) } {
-                ffi::SQLITE_DONE => return Ok(()),
-                ffi::SQLITE_ROW => continue,
-                code => return Err(self.db.last_error(code)),
-            }
-        }
-    }
-
-    fn step_opt_i64(&mut self) -> std::result::Result<Option<i64>, String> {
-        // SAFETY: `self.stmt.ptr` is live and exclusively owned by this thread.
-        match unsafe { ffi::sqlite3_step(self.stmt.ptr) } {
-            ffi::SQLITE_ROW => Ok(Some(unsafe { ffi::sqlite3_column_int64(self.stmt.ptr, 0) })),
-            ffi::SQLITE_DONE => Ok(None),
-            code => Err(self.db.last_error(code)),
-        }
-    }
-
-    fn step_opt_string(&mut self) -> std::result::Result<Option<String>, String> {
-        // SAFETY: `self.stmt.ptr` is live and exclusively owned by this thread.
-        match unsafe { ffi::sqlite3_step(self.stmt.ptr) } {
-            ffi::SQLITE_ROW => Ok(self.read_text_col(0)),
-            ffi::SQLITE_DONE => Ok(None),
-            code => Err(self.db.last_error(code)),
-        }
-    }
-
-    fn query_strings(&mut self) -> std::result::Result<Vec<String>, String> {
-        let mut out = Vec::new();
-        loop {
-            match unsafe { ffi::sqlite3_step(self.stmt.ptr) } {
-                ffi::SQLITE_ROW => {
-                    if let Some(s) = self.read_text_col(0) {
-                        out.push(s);
-                    }
-                }
-                ffi::SQLITE_DONE => return Ok(out),
-                code => return Err(self.db.last_error(code)),
-            }
-        }
+impl StepRow<'_> {
+    fn read_i64_col(&self, col: c_int) -> i64 {
+        unsafe { ffi::sqlite3_column_int64(self.stmt.ptr, col) }
     }
 
     fn read_text_col(&self, col: c_int) -> Option<String> {
-        // SAFETY: Caller only invokes this immediately after `SQLITE_ROW`.
         unsafe {
             if ffi::sqlite3_column_type(self.stmt.ptr, col) == ffi::SQLITE_NULL {
                 return None;
@@ -551,6 +397,119 @@ impl BoundStmt<'_, '_> {
             let bytes = std::slice::from_raw_parts(ptr, len as usize);
             Some(String::from_utf8_lossy(bytes).into_owned())
         }
+    }
+}
+
+impl PreparedStmt {
+    fn bind<'stmt, 'bind>(&'stmt mut self) -> BoundStmt<'stmt, 'bind> {
+        BoundStmt {
+            stmt: self,
+            _bound: PhantomData,
+        }
+    }
+
+    fn exec_done(&mut self) -> std::result::Result<(), String> {
+        self.bind().step_done()
+    }
+}
+
+impl<'bind> BoundStmt<'_, 'bind> {
+    fn check(&self, code: c_int) -> std::result::Result<(), String> {
+        if code == ffi::SQLITE_OK {
+            Ok(())
+        } else {
+            Err(self.stmt.db.last_error(code))
+        }
+    }
+
+    fn bind_i64(&mut self, idx: c_int, value: i64) -> std::result::Result<(), String> {
+        let code = unsafe { ffi::sqlite3_bind_int64(self.stmt.ptr, idx, value) };
+        self.check(code)
+    }
+
+    fn bind_text(&mut self, idx: c_int, value: &'bind str) -> std::result::Result<(), String> {
+        let (ptr, len) = if value.is_empty() {
+            (c"".as_ptr(), 0)
+        } else {
+            let len = c_int::try_from(value.len())
+                .map_err(|_| "text parameter exceeds SQLite length limit".to_string())?;
+            (value.as_ptr().cast(), len)
+        };
+        let code =
+            unsafe { ffi::sqlite3_bind_text(self.stmt.ptr, idx, ptr, len, ffi::SQLITE_STATIC()) };
+        self.check(code)
+    }
+
+    fn bind_opt_text(
+        &mut self,
+        idx: c_int,
+        value: Option<&'bind str>,
+    ) -> std::result::Result<(), String> {
+        match value {
+            Some(s) => self.bind_text(idx, s),
+            None => {
+                let code = unsafe { ffi::sqlite3_bind_null(self.stmt.ptr, idx) };
+                self.check(code)
+            }
+        }
+    }
+
+    fn bind_blob(&mut self, idx: c_int, value: &'bind [u8]) -> std::result::Result<(), String> {
+        let (ptr, len) = if value.is_empty() {
+            (EMPTY_BLOB.as_ptr().cast(), 0)
+        } else {
+            let len = c_int::try_from(value.len())
+                .map_err(|_| "blob parameter exceeds SQLite length limit".to_string())?;
+            (value.as_ptr().cast(), len)
+        };
+        let code =
+            unsafe { ffi::sqlite3_bind_blob(self.stmt.ptr, idx, ptr, len, ffi::SQLITE_STATIC()) };
+        self.check(code)
+    }
+
+    fn bind_opt_blob(
+        &mut self,
+        idx: c_int,
+        value: Option<&'bind [u8]>,
+    ) -> std::result::Result<(), String> {
+        match value {
+            Some(b) => self.bind_blob(idx, b),
+            None => {
+                let code = unsafe { ffi::sqlite3_bind_null(self.stmt.ptr, idx) };
+                self.check(code)
+            }
+        }
+    }
+
+    fn step_row(&mut self) -> std::result::Result<Option<StepRow<'_>>, String> {
+        match unsafe { ffi::sqlite3_step(self.stmt.ptr) } {
+            ffi::SQLITE_ROW => Ok(Some(StepRow { stmt: self.stmt })),
+            ffi::SQLITE_DONE => Ok(None),
+            code => Err(self.stmt.db.last_error(code)),
+        }
+    }
+
+    fn step_done(&mut self) -> std::result::Result<(), String> {
+        while self.step_row()?.is_some() {}
+        Ok(())
+    }
+
+    fn step_opt_i64(&mut self) -> std::result::Result<Option<i64>, String> {
+        Ok(self.step_row()?.map(|row| row.read_i64_col(0)))
+    }
+
+    fn step_opt_string(&mut self) -> std::result::Result<Option<String>, String> {
+        Ok(self.step_row()?.and_then(|row| row.read_text_col(0)))
+    }
+
+    fn query_strings(&mut self) -> std::result::Result<Vec<String>, String> {
+        let mut out = Vec::new();
+        while let Some(row) = self.step_row()? {
+            if let Some(s) = row.read_text_col(0) {
+                out.push(s);
+            }
+        }
+        Ok(out)
     }
 }
 
@@ -579,7 +538,7 @@ struct PreparedStmts {
 }
 
 impl PreparedStmts {
-    fn prepare(db: &RawDb) -> Result<Self> {
+    fn prepare(db: &Rc<RawDb>) -> Result<Self> {
         Ok(Self {
             begin_immediate: db.prepare(c"BEGIN IMMEDIATE")?,
             commit: db.prepare(c"COMMIT")?,
@@ -653,9 +612,8 @@ impl PreparedStmts {
 }
 
 struct WriterConn {
-    // Field drop order matters: finalize every statement before closing `db`.
+    db: Rc<RawDb>,
     stmts: PreparedStmts,
-    db: RawDb,
 }
 
 impl WriterConn {
@@ -687,7 +645,7 @@ impl WriterConn {
                 .map_err(|e| anyhow!("configure SQLite max_page_count: {e}"))?;
         }
         let stmts = PreparedStmts::prepare(&db)?;
-        Ok(Self { stmts, db })
+        Ok(Self { db, stmts })
     }
 
     fn wal_checkpoint_passive(&self) {
@@ -698,8 +656,6 @@ impl WriterConn {
         let _ = self.db.exec(c"PRAGMA wal_checkpoint(TRUNCATE);");
     }
 }
-
-// ------------------------------------------------------ Pre-serialized batches
 
 enum PreparedOp {
     Accept {
@@ -800,7 +756,7 @@ fn insert_objects(
             Object::Inline { data, .. } => (None, Some(&data[..])),
             Object::Uri { uri, .. } => (Some(uri.as_str()), None),
         };
-        let mut bound = conn.stmts.insert_object.bind(&conn.db);
+        let mut bound = conn.stmts.insert_object.bind();
         bound.bind_text(1, job_id)?;
         bound.bind_text(2, role)?;
         bound.bind_i64(3, idx as i64)?;
@@ -829,7 +785,7 @@ fn apply_prepared_op(conn: &mut WriterConn, op: &PreparedOp) -> std::result::Res
                 None => (0i64, None, None),
             };
             {
-                let mut bound = conn.stmts.insert_job.bind(&conn.db);
+                let mut bound = conn.stmts.insert_job.bind();
                 bound.bind_text(1, &record.job_id)?;
                 bound.bind_text(2, namespace)?;
                 bound.bind_text(3, &record.spec_hash)?;
@@ -850,7 +806,7 @@ fn apply_prepared_op(conn: &mut WriterConn, op: &PreparedOp) -> std::result::Res
                 input_meta_jsons,
             )?;
             if !record.spec.params.is_empty() {
-                let mut bound = conn.stmts.insert_object.bind(&conn.db);
+                let mut bound = conn.stmts.insert_object.bind();
                 bound.bind_text(1, &record.job_id)?;
                 bound.bind_text(2, ROLE_PARAMS)?;
                 bound.bind_i64(3, 0)?;
@@ -862,7 +818,7 @@ fn apply_prepared_op(conn: &mut WriterConn, op: &PreparedOp) -> std::result::Res
         }
         PreparedOp::AttemptStart(record) => {
             {
-                let mut bound = conn.stmts.update_attempt_start.bind(&conn.db);
+                let mut bound = conn.stmts.update_attempt_start.bind();
                 bound.bind_i64(1, record.at_ms as i64)?;
                 bound.bind_opt_text(2, record.attempt_id.as_deref())?;
                 bound.bind_opt_text(3, record.worker_id.as_deref())?;
@@ -882,7 +838,7 @@ fn apply_prepared_op(conn: &mut WriterConn, op: &PreparedOp) -> std::result::Res
             output_meta_jsons,
         } => {
             {
-                let mut bound = conn.stmts.update_terminal.bind(&conn.db);
+                let mut bound = conn.stmts.update_terminal.bind();
                 bound.bind_text(1, state_text(record.state))?;
                 bound.bind_i64(2, record.at_ms as i64)?;
                 bound.bind_opt_text(3, error_json.as_deref())?;
@@ -908,13 +864,13 @@ fn apply_prepared_op(conn: &mut WriterConn, op: &PreparedOp) -> std::result::Res
             )?;
         }
         PreparedOp::Probe => {
-            conn.stmts.probe.exec_done(&conn.db)?;
+            conn.stmts.probe.exec_done()?;
         }
         PreparedOp::WorkerUpsert {
             record,
             record_json,
         } => {
-            let mut bound = conn.stmts.upsert_worker.bind(&conn.db);
+            let mut bound = conn.stmts.upsert_worker.bind();
             bound.bind_text(1, &record.namespace)?;
             bound.bind_text(2, &record.worker_id)?;
             bound.bind_text(3, record_json)?;
@@ -925,7 +881,7 @@ fn apply_prepared_op(conn: &mut WriterConn, op: &PreparedOp) -> std::result::Res
             namespace,
             worker_id,
         } => {
-            let mut bound = conn.stmts.delete_worker.bind(&conn.db);
+            let mut bound = conn.stmts.delete_worker.bind();
             bound.bind_text(1, namespace)?;
             bound.bind_text(2, worker_id)?;
             bound.step_done()?;
@@ -937,19 +893,19 @@ fn apply_prepared_op(conn: &mut WriterConn, op: &PreparedOp) -> std::result::Res
 fn verify_prepared(conn: &mut WriterConn, op: &PreparedOp) -> std::result::Result<bool, String> {
     Ok(match op {
         PreparedOp::Accept { record, .. } => {
-            let mut bound = conn.stmts.verify_accept.bind(&conn.db);
+            let mut bound = conn.stmts.verify_accept.bind();
             bound.bind_text(1, &record.job_id)?;
             bound.step_opt_i64()?.unwrap_or(0) > 0
         }
         PreparedOp::AttemptStart(record) => {
-            let mut bound = conn.stmts.verify_start.bind(&conn.db);
+            let mut bound = conn.stmts.verify_start.bind();
             bound.bind_text(1, &record.job_id)?;
             bound
                 .step_opt_i64()?
                 .is_some_and(|count| count >= i64::from(record.attempt_number))
         }
         PreparedOp::Terminal { record, .. } => {
-            let mut bound = conn.stmts.verify_terminal.bind(&conn.db);
+            let mut bound = conn.stmts.verify_terminal.bind();
             bound.bind_text(1, &record.job_id)?;
             bound
                 .step_opt_string()?
@@ -960,7 +916,7 @@ fn verify_prepared(conn: &mut WriterConn, op: &PreparedOp) -> std::result::Resul
             record,
             record_json,
         } => {
-            let mut bound = conn.stmts.verify_worker_upsert.bind(&conn.db);
+            let mut bound = conn.stmts.verify_worker_upsert.bind();
             bound.bind_text(1, &record.namespace)?;
             bound.bind_text(2, &record.worker_id)?;
             bound
@@ -971,7 +927,7 @@ fn verify_prepared(conn: &mut WriterConn, op: &PreparedOp) -> std::result::Resul
             namespace,
             worker_id,
         } => {
-            let mut bound = conn.stmts.verify_worker_forget.bind(&conn.db);
+            let mut bound = conn.stmts.verify_worker_forget.bind();
             bound.bind_text(1, namespace)?;
             bound.bind_text(2, worker_id)?;
             bound.step_opt_i64()?.unwrap_or(1) == 0
@@ -980,30 +936,27 @@ fn verify_prepared(conn: &mut WriterConn, op: &PreparedOp) -> std::result::Resul
 }
 
 enum Failure {
-    /// `BEGIN IMMEDIATE` failed before any op ran; do not amplify timeouts by splitting.
     Begin(String),
-    /// A statement inside the transaction failed; the transaction was rolled back.
     Statement(String),
-    /// `COMMIT` itself failed; the outcome of each op must be verified.
     Commit(String),
 }
 
 fn apply_batch(conn: &mut WriterConn, ops: &[PreparedOp]) -> std::result::Result<(), Failure> {
     conn.stmts
         .begin_immediate
-        .exec_done(&conn.db)
+        .exec_done()
         .map_err(Failure::Begin)?;
     for op in ops {
         if let Err(err) = apply_prepared_op(conn, op) {
             if !conn.db.in_autocommit() {
-                let _ = conn.stmts.rollback.exec_done(&conn.db);
+                let _ = conn.stmts.rollback.exec_done();
             }
             return Err(Failure::Statement(err));
         }
     }
-    if let Err(err) = conn.stmts.commit.exec_done(&conn.db) {
+    if let Err(err) = conn.stmts.commit.exec_done() {
         if !conn.db.in_autocommit() {
-            let _ = conn.stmts.rollback.exec_done(&conn.db);
+            let _ = conn.stmts.rollback.exec_done();
         }
         return Err(Failure::Commit(err));
     }
@@ -1036,7 +989,6 @@ fn commit_prepared_batch(conn: &mut WriterConn, ops: &[PreparedOp]) -> Option<Ve
         Err(Failure::Statement(error)) if ops.len() == 1 => {
             Some(vec![CommitOutcome::RolledBack(error)])
         }
-        // Isolate the failing operation so it cannot sink the others.
         Err(Failure::Statement(_)) => {
             let mut outcomes = Vec::with_capacity(ops.len());
             for op in ops {
@@ -1066,14 +1018,14 @@ fn db_used_bytes(conn: &mut WriterConn, page_size: u64) -> Result<u64> {
     let page_count = conn
         .stmts
         .pragma_page_count
-        .bind(&conn.db)
+        .bind()
         .step_opt_i64()
         .map_err(|e| anyhow!("PRAGMA page_count: {e}"))?
         .unwrap_or(0);
     let freelist_count = conn
         .stmts
         .pragma_freelist_count
-        .bind(&conn.db)
+        .bind()
         .step_opt_i64()
         .map_err(|e| anyhow!("PRAGMA freelist_count: {e}"))?
         .unwrap_or(0);
@@ -1086,12 +1038,12 @@ fn delete_job_ids_in_tx(
     removed: &[String],
 ) -> std::result::Result<(), String> {
     for job_id in removed {
-        let mut del_objs = conn.stmts.delete_job_objects.bind(&conn.db);
+        let mut del_objs = conn.stmts.delete_job_objects.bind();
         del_objs.bind_text(1, job_id)?;
         del_objs.step_done()?;
     }
     for job_id in removed {
-        let mut del_job = conn.stmts.delete_job.bind(&conn.db);
+        let mut del_job = conn.stmts.delete_job.bind();
         del_job.bind_text(1, job_id)?;
         del_job.step_done()?;
     }
@@ -1101,11 +1053,11 @@ fn delete_job_ids_in_tx(
 fn purge_age(conn: &mut WriterConn, before_ms: u64) -> Result<usize> {
     conn.stmts
         .begin_immediate
-        .exec_done(&conn.db)
+        .exec_done()
         .map_err(|e| anyhow!("begin purge tx: {e}"))?;
     let res = (|| -> std::result::Result<usize, String> {
         let removed = {
-            let mut bound = conn.stmts.select_purge_age.bind(&conn.db);
+            let mut bound = conn.stmts.select_purge_age.bind();
             bound.bind_i64(1, before_ms as i64)?;
             bound.bind_i64(2, PURGE_BATCH as i64)?;
             bound.query_strings()?
@@ -1119,21 +1071,21 @@ fn purge_age(conn: &mut WriterConn, before_ms: u64) -> Result<usize> {
     match res {
         Ok(0) => {
             if !conn.db.in_autocommit() {
-                let _ = conn.stmts.rollback.exec_done(&conn.db);
+                let _ = conn.stmts.rollback.exec_done();
             }
             Ok(0)
         }
         Ok(count) => {
             conn.stmts
                 .commit
-                .exec_done(&conn.db)
+                .exec_done()
                 .map_err(|e| anyhow!("commit purge tx: {e}"))?;
             conn.wal_checkpoint_passive();
             Ok(count)
         }
         Err(err) => {
             if !conn.db.in_autocommit() {
-                let _ = conn.stmts.rollback.exec_done(&conn.db);
+                let _ = conn.stmts.rollback.exec_done();
             }
             Err(anyhow!("purge journal: {err}"))
         }
@@ -1152,11 +1104,11 @@ fn purge_over_cap_batch(
     }
     conn.stmts
         .begin_immediate
-        .exec_done(&conn.db)
+        .exec_done()
         .map_err(|e| anyhow!("begin over-cap purge tx: {e}"))?;
     let res = (|| -> std::result::Result<usize, String> {
         let removed = {
-            let mut bound = conn.stmts.select_purge_oldest.bind(&conn.db);
+            let mut bound = conn.stmts.select_purge_oldest.bind();
             bound.bind_i64(1, MAX_BYTES_PURGE_BATCH as i64)?;
             bound.query_strings()?
         };
@@ -1169,21 +1121,21 @@ fn purge_over_cap_batch(
     match res {
         Ok(0) => {
             if !conn.db.in_autocommit() {
-                let _ = conn.stmts.rollback.exec_done(&conn.db);
+                let _ = conn.stmts.rollback.exec_done();
             }
             Ok(0)
         }
         Ok(count) => {
             conn.stmts
                 .commit
-                .exec_done(&conn.db)
+                .exec_done()
                 .map_err(|e| anyhow!("commit over-cap purge tx: {e}"))?;
             conn.wal_checkpoint_passive();
             Ok(count)
         }
         Err(err) => {
             if !conn.db.in_autocommit() {
-                let _ = conn.stmts.rollback.exec_done(&conn.db);
+                let _ = conn.stmts.rollback.exec_done();
             }
             Err(anyhow!("purge journal over cap: {err}"))
         }
@@ -1222,7 +1174,6 @@ fn flush_batch(
     prepared_buf: &mut Vec<PreparedOp>,
     metrics: &BatchMetrics,
 ) -> FlushResult {
-    // Pre-serialize JSON BEFORE starting the SQLite transaction.
     prepared_buf.clear();
     let mut prep_errors: Option<Vec<(usize, String)>> = None;
     for (idx, op) in raw_ops.drain(..).enumerate() {
@@ -1286,9 +1237,6 @@ fn flush_batch(
     }
 }
 
-/// Pops compatible `Op` items from the front of `items`, enforcing unique
-/// `OpBatchKey` per batch and `max_batch`. Returns `true` if draining stopped
-/// early due to a non-`Op` command or duplicate key at the head of the queue.
 fn pop_compatible_ops(
     items: &mut VecDeque<WriterCommand>,
     ops: &mut Vec<JournalOp>,
@@ -1318,18 +1266,20 @@ fn pop_compatible_ops(
     false
 }
 
-#[allow(clippy::too_many_arguments)]
 fn writer_loop(
     mut conn: WriterConn,
+    config: SqliteWriterConfig,
     queue: Arc<SharedQueue>,
-    max_batch: usize,
-    max_bytes: Option<u64>,
-    page_size: u64,
     metrics: Arc<BatchMetrics>,
     checkpoint_notify: Arc<Notify>,
-    wal_path: PathBuf,
     lock: File,
 ) {
+    let max_batch = config.max_batch.max(1);
+    let max_bytes = config.max_bytes;
+    let page_size = config.page_size;
+    let mut wal_path = config.path.into_os_string();
+    wal_path.push("-wal");
+    let wal_path = PathBuf::from(wal_path);
     let mut ops: Vec<JournalOp> = Vec::with_capacity(max_batch);
     let mut replies: Vec<oneshot::Sender<CommitOutcome>> = Vec::with_capacity(max_batch);
     let mut prepared_buf: Vec<PreparedOp> = Vec::with_capacity(max_batch);
@@ -1421,7 +1371,6 @@ fn writer_loop(
                 }
                 WriterCommand::Close { reply } => {
                     close_replies.push(reply);
-                    // Drain everything queued before Close in compatible batches.
                     let remaining: VecDeque<WriterCommand> = {
                         let mut state = queue.inner.lock();
                         std::mem::take(&mut state.items)
@@ -1500,7 +1449,6 @@ fn writer_loop(
         }
     }
 
-    // Run a clean TRUNCATE checkpoint and close DB + lock BEFORE waking close waiters.
     conn.wal_checkpoint_truncate();
     drop(conn);
     drop(lock);

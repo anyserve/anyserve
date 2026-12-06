@@ -2,8 +2,6 @@
     clippy::result_large_err,
     reason = "tonic::Status is the transport error type"
 )]
-//! Shared persistent gRPC channel pool and forwarding helpers for standby
-//! leader routing and stateless gateway peer forwarding.
 
 use std::pin::Pin;
 use std::sync::Arc;
@@ -25,8 +23,6 @@ use crate::runtime::Runtime;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(20);
 
-/// Caches persistent HTTP/2 `Channel` handles per target endpoint so forwarded
-/// RPCs and gateway peer calls reuse connections instead of re-dialing per RPC.
 #[derive(Clone, Default)]
 pub(crate) struct ChannelPool {
     channels: Arc<Mutex<AHashMap<String, Channel>>>,
@@ -71,7 +67,6 @@ impl ChannelPool {
         self.channels.lock().remove(endpoint);
     }
 
-    /// Evicts the cached channel if the RPC failed with a transport error.
     pub(crate) fn finish<T>(&self, endpoint: &str, result: Result<T, Status>) -> Result<T, Status> {
         if let Err(ref status) = result
             && is_transport_error(status)
@@ -108,8 +103,6 @@ fn insert_forward_hop(metadata: &mut MetadataMap) {
     metadata.insert(FORWARD_HOP_HEADER, MetadataValue::from_static("1"));
 }
 
-/// Forwards a unary request in place without cloning its payload, clearing
-/// server-side extensions and marking the hop header.
 pub(crate) fn forwarded_request<T>(request: Request<T>) -> Request<T> {
     let (mut metadata, _, inner) = request.into_parts();
     insert_forward_hop(&mut metadata);
@@ -127,8 +120,6 @@ pub(crate) fn strip_extensions<T>(request: Request<T>) -> Request<T> {
     Request::from_parts(metadata, Extensions::new(), inner)
 }
 
-/// Returns `Ok(None)` when `runtime` is the active leader; otherwise resolves
-/// and connects (or reuses) the shard leader's channel, rejecting second hops.
 pub(crate) async fn standby_leader_channel(
     pool: &ChannelPool,
     runtime: &Runtime,
@@ -149,8 +140,6 @@ pub(crate) async fn standby_leader_channel(
 }
 
 pin_project! {
-    /// Adapts `tonic::Streaming<T>` directly into a `Stream<Item = T>` for
-    /// outbound client-streaming RPCs without spawning a relay task or channel.
     pub(crate) struct InboundForwardStream<T> {
         #[pin]
         inner: Streaming<T>,

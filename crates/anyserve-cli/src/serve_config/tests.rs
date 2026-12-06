@@ -1087,8 +1087,6 @@ mod postgres_tests {
         assert_eq!(cf.poll_interval, Duration::from_millis(350));
         assert_eq!(cf.r2_spill_threshold_bytes, 2048);
 
-        // Env var ANYSERVE_CLOUDFLARE_JOURNAL_URL overrides TOML endpoint and
-        // ANYSERVE_CLOUDFLARE_JOURNAL_TOKEN provides optional auth_token.
         let cfg = file
             .resolve_with_env(None, |name| match name {
                 "ANYSERVE_CLOUDFLARE_JOURNAL_URL" => Some("https://cf-override.test".into()),
@@ -1104,7 +1102,6 @@ mod postgres_tests {
         assert!(!debug.contains("secret-token"));
         assert!(debug.contains("[redacted]"));
 
-        // Explicit token_env fails clearly when missing/empty; defaults endpoint to http://journal.internal.
         let file: JournalConfigFile =
             toml::from_str("backend='cloudflare'\ntoken_env='CF_SECRET'").unwrap();
         assert!(
@@ -1124,7 +1121,6 @@ mod postgres_tests {
         assert_eq!(cf.endpoint, "http://journal.internal");
         assert_eq!(cf.auth_token.as_deref(), Some("tok-123"));
 
-        // Reject path or full_sync=false on cloudflare.
         for bad in [
             "backend='cloudflare'\npath='a.sqlite'",
             "backend='cloudflare'\nfull_sync=false",
@@ -1197,7 +1193,6 @@ mod postgres_tests {
         assert!(!disabled.is_enabled());
         assert!(rev.is_none());
 
-        // Automatic fallback to ANYSERVE_CLIENT_TOKENS / ANYSERVE_WORKER_TOKENS when unset in TOML.
         let (env_only, rev) = AuthConfigFile::default()
             .resolve_with_env(&[], &[], |name| match name {
                 "ANYSERVE_CLIENT_TOKENS" => Some(" c1 , c2 ,, ".into()),
@@ -1213,7 +1208,6 @@ mod postgres_tests {
         assert_eq!(env_only.role_for_token("w2"), Some(Role::Worker));
         assert_eq!(env_only.role_for_token("other"), None);
 
-        // Explicit TOML client_tokens_env / worker_tokens_env overrides the default env var name.
         let explicit_toml: AuthConfigFile =
             toml::from_str("client_tokens_env='CUSTOM_C'\nworker_tokens_env='CUSTOM_W'").unwrap();
         let err = explicit_toml

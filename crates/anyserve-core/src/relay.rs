@@ -9,7 +9,6 @@ use serde_json;
 
 const DEFAULT_MAX_STREAM_KEYS: usize = 4096;
 
-/// Fixed-capacity FIFO map keeping bounded per-key soft state in memory.
 struct BoundedCache<V> {
     entries: HashMap<String, V>,
     order: VecDeque<String>,

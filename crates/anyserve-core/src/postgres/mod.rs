@@ -428,10 +428,7 @@ fn pool_cache() -> &'static AsyncMutex<HashMap<String, Weak<SharedPools>>> {
 }
 
 pub(crate) struct PgJournal {
-    _pools: Arc<SharedPools>,
-    read_pool: PgPool,
-    write_pool: PgPool,
-    lease_pool: PgPool,
+    shared_pools: Arc<SharedPools>,
     config: PostgresConfig,
     terminal_recovery: TerminalRecovery,
     holder_id: String,
@@ -608,24 +605,20 @@ impl PgJournal {
                 shared
             }
         };
-        let read_pool = shared_pools.read.clone();
-        let write_pool = shared_pools.write.clone();
-        let lease_pool = shared_pools.lease.clone();
-        let existing_schema_version = read_schema_version(&write_pool).await?;
+        let existing_schema_version = read_schema_version(&shared_pools.write).await?;
         let uses_v6 =
             config.shard_count > 1 || existing_schema_version == Some(SHARDED_SCHEMA_VERSION);
         if uses_v6 {
-            ensure_schema_v6(&write_pool, &config.schema, config.shard_count).await?;
+            ensure_schema_v6(&shared_pools.write, &config.schema, config.shard_count).await?;
         } else {
-            ensure_schema_v5(&write_pool, &config.schema).await?;
+            ensure_schema_v5(&shared_pools.write, &config.schema).await?;
         }
 
         let shard_id = uses_v6.then_some(config.shard_id);
         let active_term = Arc::new(ActiveTermSlot::new());
         let leader_endpoint_cache = Arc::new(Mutex::new(None));
 
-        let queue_write_pool = write_pool.clone();
-        let queue_read_pool = read_pool.clone();
+        let queue_pools = Arc::clone(&shared_pools);
         let queue_holder_id = holder_id.clone();
         let queue_active_term = Arc::clone(&active_term);
         let queue = JournalQueue::spawn(
@@ -633,30 +626,25 @@ impl PgJournal {
             journal.queue_capacity,
             journal.max_batch,
             move |term, ops| {
-                let write_pool = queue_write_pool.clone();
-                let read_pool = queue_read_pool.clone();
+                let pools = Arc::clone(&queue_pools);
                 let holder_id = queue_holder_id.clone();
                 let active_term = Arc::clone(&queue_active_term);
                 Box::pin(async move {
-                    commit_batch(
-                        &write_pool,
-                        &read_pool,
-                        &holder_id,
+                    let ctx = PgBatchContext {
+                        write_pool: &pools.write,
+                        read_pool: &pools.read,
+                        holder_id: &holder_id,
                         term,
-                        &ops,
-                        &active_term,
+                        active_term: &active_term,
                         shard_id,
-                    )
-                    .await
+                    };
+                    commit_batch(&ctx, &ops).await
                 })
             },
         );
 
         Ok(Arc::new(Self {
-            _pools: shared_pools,
-            read_pool,
-            write_pool,
-            lease_pool,
+            shared_pools,
             config: config.clone(),
             terminal_recovery,
             holder_id,
@@ -682,7 +670,7 @@ impl JournalBackend for PgJournal {
     fn try_acquire_leadership(&self) -> BoxFuture<'_, Result<Option<Leadership>>> {
         Box::pin(async move {
             let lease_ms = self.config.lease_duration.as_millis() as i64;
-            let mut conn = match self.lease_pool.acquire().await {
+            let mut conn = match self.shared_pools.lease.acquire().await {
                 Ok(conn) => conn,
                 Err(err) => {
                     tracing::debug!(%err, "scheduler_lease acquire pool busy or unreachable");
@@ -714,9 +702,9 @@ impl JournalBackend for PgJournal {
             // Start renewal BEFORE load_recovery so large queues cannot cause
             // lease expiry livelock during recovery, and wrap the lease handle
             // immediately so any recovery failure relinquishes cleanly.
-            let renew_pool = self.lease_pool.clone();
+            let renew_pool = self.shared_pools.lease.clone();
             let renew_holder_id = self.holder_id.clone();
-            let rel_pool = self.lease_pool.clone();
+            let rel_pool = self.shared_pools.lease.clone();
             let rel_holder_id = self.holder_id.clone();
             let shard_id = self.shard_id;
             let lease = self.active_term.spawn_lease_renewal(
@@ -763,16 +751,20 @@ impl JournalBackend for PgJournal {
                 },
             );
 
-            let recovery =
-                match load_recovery(&self.read_pool, term, self.terminal_recovery, self.shard_id)
-                    .await
-                {
-                    Ok(recovery) => recovery,
-                    Err(err) => {
-                        lease.relinquish().await;
-                        return Err(err);
-                    }
-                };
+            let recovery = match load_recovery(
+                &self.shared_pools.read,
+                term,
+                self.terminal_recovery,
+                self.shard_id,
+            )
+            .await
+            {
+                Ok(recovery) => recovery,
+                Err(err) => {
+                    lease.relinquish().await;
+                    return Err(err);
+                }
+            };
 
             // Confirm lease is still held (both locally and in database time)
             // after loading the recovery snapshot.
@@ -781,7 +773,7 @@ impl JournalBackend for PgJournal {
                 return Ok(None);
             }
             let still_valid: Option<i32> = match lease_is_valid(
-                &self.lease_pool,
+                &self.shared_pools.lease,
                 self.shard_id,
                 &self.holder_id,
                 term,
@@ -821,7 +813,7 @@ impl JournalBackend for PgJournal {
 
     fn spec_hash<'a>(&'a self, job_id: &'a str) -> BoxFuture<'a, Result<Option<String>>> {
         Box::pin(async move {
-            fetch_spec_hash(&self.read_pool, job_id, self.shard_id)
+            fetch_spec_hash(&self.shared_pools.read, job_id, self.shard_id)
                 .await
                 .context("look up PostgreSQL job spec_hash")
         })
@@ -837,7 +829,7 @@ impl JournalBackend for PgJournal {
             push_shard_filter(&mut qb, self.shard_id);
             let row = qb
                 .build()
-                .fetch_optional(&self.read_pool)
+                .fetch_optional(&self.shared_pools.read)
                 .await
                 .context("look up PostgreSQL completion receipt")?;
             row.map(|r| Ok((r.try_get("job_id")?, r.try_get("result_digest")?)))
@@ -853,13 +845,14 @@ impl JournalBackend for PgJournal {
     ) -> BoxFuture<'a, Result<Option<StoredJob>>> {
         Box::pin(async move {
             if !include_outputs {
-                let row = fetch_job_by_id(&self.read_pool, job_id, self.shard_id)
+                let row = fetch_job_by_id(&self.shared_pools.read, job_id, self.shard_id)
                     .await
                     .context("load PostgreSQL job metadata")?;
                 return row.as_ref().map(job_from_row).transpose();
             }
             let mut tx = self
-                .read_pool
+                .shared_pools
+                .read
                 .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
                 .await
                 .context("begin PostgreSQL job read")?;
@@ -899,7 +892,8 @@ impl JournalBackend for PgJournal {
     ) -> BoxFuture<'a, Result<Option<StoredJobPreview>>> {
         Box::pin(async move {
             let mut tx = self
-                .read_pool
+                .shared_pools
+                .read
                 .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
                 .await
                 .context("begin PostgreSQL preview read")?;
@@ -967,7 +961,7 @@ impl JournalBackend for PgJournal {
                 .push_bind(limit.clamp(1, 251) as i64);
             query
                 .build()
-                .fetch_all(&self.read_pool)
+                .fetch_all(&self.shared_pools.read)
                 .await?
                 .iter()
                 .map(job_from_row)
@@ -990,7 +984,7 @@ impl JournalBackend for PgJournal {
                 if let Some(shard_id) = self.shard_id {
                     query = query.bind(shard_id as i32);
                 }
-                let row = query.fetch_one(&self.write_pool).await?;
+                let row = query.fetch_one(&self.shared_pools.write).await?;
                 let lease_ok: bool = row.try_get("lease_ok")?;
                 if !lease_ok {
                     self.active_term.signal_lost(term);
@@ -1040,7 +1034,7 @@ impl JournalBackend for PgJournal {
                             .bind(now)
                             .bind(shard_id as i32)
                             .bind(expected)
-                            .fetch_one(&self.write_pool)
+                            .fetch_one(&self.shared_pools.write)
                             .await
                             .context("persist PostgreSQL cluster_settings")?,
                         None => sqlx::query(CLEAR_CLUSTER_SETTINGS_CAS_SQL)
@@ -1049,7 +1043,7 @@ impl JournalBackend for PgJournal {
                             .bind(shard_id as i32)
                             .bind(now)
                             .bind(expected)
-                            .fetch_one(&self.write_pool)
+                            .fetch_one(&self.shared_pools.write)
                             .await
                             .context("clear PostgreSQL cluster_settings")?,
                     };
@@ -1070,13 +1064,13 @@ impl JournalBackend for PgJournal {
                             .bind(term as i64)
                             .bind(json)
                             .bind(now)
-                            .fetch_one(&self.write_pool)
+                            .fetch_one(&self.shared_pools.write)
                             .await
                             .context("persist PostgreSQL cluster_settings")?,
                         None => sqlx::query_scalar(DELETE_CLUSTER_SETTINGS_SQL)
                             .bind(&self.holder_id)
                             .bind(term as i64)
-                            .fetch_one(&self.write_pool)
+                            .fetch_one(&self.shared_pools.write)
                             .await
                             .context("delete PostgreSQL cluster_settings")?,
                     };
@@ -1105,7 +1099,7 @@ impl JournalBackend for PgJournal {
             }
             let version: Option<i64> =
                 sqlx::query_scalar("SELECT version FROM cluster_settings WHERE id = 1")
-                    .fetch_optional(&self.read_pool)
+                    .fetch_optional(&self.shared_pools.read)
                     .await?;
             version
                 .map(|value| u64::try_from(value).context("cluster settings version"))
@@ -1118,7 +1112,7 @@ impl JournalBackend for PgJournal {
             let value = sqlx::query_scalar::<_, Option<String>>(
                 "SELECT settings_json FROM cluster_settings WHERE id = 1",
             )
-            .fetch_optional(&self.read_pool)
+            .fetch_optional(&self.shared_pools.read)
             .await?
             .flatten();
             Ok(value)
@@ -1141,7 +1135,7 @@ impl JournalBackend for PgJournal {
             .bind(shard_id as i32)
             .bind(&self.holder_id)
             .bind(term as i64)
-            .execute(&self.write_pool)
+            .execute(&self.shared_pools.write)
             .await?;
             Ok(updated.rows_affected() == 1)
         })
@@ -1167,7 +1161,7 @@ impl JournalBackend for PgJournal {
             let fetched = tokio::time::timeout(
                 Duration::from_millis(500),
                 qb.build_query_scalar::<Option<String>>()
-                    .fetch_optional(&self.read_pool),
+                    .fetch_optional(&self.shared_pools.read),
             )
             .await
             .ok()
@@ -1184,8 +1178,6 @@ impl JournalBackend for PgJournal {
     }
 
     fn close(&self) -> BoxFuture<'_, ()> {
-        // Pools are shared by all shard journals in this process. They are
-        // closed when the last shared pool owner is dropped.
         Box::pin(
             self.queue
                 .close(Some(Duration::from_secs(1)), Duration::from_secs(3)),
@@ -2051,42 +2043,28 @@ fn op_committed(
     }
 }
 
-async fn commit_batch(
-    write_pool: &PgPool,
-    read_pool: &PgPool,
-    holder_id: &str,
+struct PgBatchContext<'a> {
+    write_pool: &'a PgPool,
+    read_pool: &'a PgPool,
+    holder_id: &'a str,
     term: u64,
-    ops: &[JournalOp],
-    active_term: &ActiveTermSlot,
+    active_term: &'a ActiveTermSlot,
     shard_id: Option<u32>,
-) -> Option<Vec<CommitOutcome>> {
-    commit_batch_inner(
-        write_pool,
-        read_pool,
-        holder_id,
-        term,
-        ops,
-        active_term,
-        shard_id,
-        true,
-    )
-    .await
 }
 
-#[allow(clippy::too_many_arguments)]
+async fn commit_batch(ctx: &PgBatchContext<'_>, ops: &[JournalOp]) -> Option<Vec<CommitOutcome>> {
+    commit_batch_inner(ctx, ops, true).await
+}
+
 async fn commit_batch_inner(
-    write_pool: &PgPool,
-    read_pool: &PgPool,
-    holder_id: &str,
-    term: u64,
+    ctx: &PgBatchContext<'_>,
     ops: &[JournalOp],
-    active_term: &ActiveTermSlot,
-    shard_id: Option<u32>,
     allow_split: bool,
 ) -> Option<Vec<CommitOutcome>> {
-    match execute_single_statement(write_pool, holder_id, term, ops, shard_id).await {
+    match execute_single_statement(ctx.write_pool, ctx.holder_id, ctx.term, ops, ctx.shard_id).await
+    {
         Ok((false, _, _, _)) => {
-            active_term.signal_lost(term);
+            ctx.active_term.signal_lost(ctx.term);
             Some(vec![
                 CommitOutcome::Fenced(
                     "PostgreSQL scheduler lease expired or superseded".into()
@@ -2113,7 +2091,8 @@ async fn commit_batch_inner(
                 // in PostgreSQL right after client disconnect). Treating that as
                 // Committed prevents an infinite RetryTerminal degradation loop.
                 if matches!(op, JournalOp::Terminal(_)) {
-                    match verify_op(read_pool, holder_id, term, op, shard_id).await {
+                    match verify_op(ctx.read_pool, ctx.holder_id, ctx.term, op, ctx.shard_id).await
+                    {
                         Ok(VerifyOutcome::Committed) => {
                             out.push(CommitOutcome::Committed);
                             continue;
@@ -2133,22 +2112,13 @@ async fn commit_batch_inner(
                 ));
             }
             if fenced {
-                active_term.signal_lost(term);
+                ctx.active_term.signal_lost(ctx.term);
             }
             Some(out)
         }
         Err(SingleStmtError::Sql(err)) => Some(
             isolate_failed_batch(ops, allow_split, err, |op| {
-                Box::pin(commit_batch_inner(
-                    write_pool,
-                    read_pool,
-                    holder_id,
-                    term,
-                    std::slice::from_ref(op),
-                    active_term,
-                    shard_id,
-                    false,
-                ))
+                Box::pin(commit_batch_inner(ctx, std::slice::from_ref(op), false))
             })
             .await,
         ),
@@ -2156,7 +2126,9 @@ async fn commit_batch_inner(
             let mut out = Vec::with_capacity(ops.len());
             let mut must_fence = false;
             for op in ops {
-                match verify_op_with_retry(read_pool, holder_id, term, op, shard_id).await {
+                match verify_op_with_retry(ctx.read_pool, ctx.holder_id, ctx.term, op, ctx.shard_id)
+                    .await
+                {
                     Ok(VerifyOutcome::Committed) => out.push(CommitOutcome::Committed),
                     Ok(VerifyOutcome::NotCommitted) => {
                         out.push(CommitOutcome::RolledBack(err.clone()))
@@ -2177,7 +2149,7 @@ async fn commit_batch_inner(
             }
             if must_fence {
                 // Lease lost or database connectivity unrecoverable; exit so standby takes over cleanly.
-                active_term.signal_lost(term);
+                ctx.active_term.signal_lost(ctx.term);
             }
             Some(out)
         }

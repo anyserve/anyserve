@@ -211,8 +211,6 @@ struct ActiveTerm {
     stop_renew_tx: watch::Sender<bool>,
 }
 
-/// Tracks the active leader term so fenced writes/purges notify only the
-/// matching lease-loss watcher, and owns the shared lease-renewal loop.
 pub(crate) struct ActiveTermSlot {
     inner: Mutex<Option<ActiveTerm>>,
     #[cfg(test)]
@@ -348,25 +346,23 @@ impl ActiveTermSlot {
                     };
 
                     match outcome {
-                        RenewOutcome::Renewed
-                            if !loop_deadline.is_expired()
+                        RenewOutcome::Renewed => {
+                            let within_local_deadline = !loop_deadline.is_expired()
                                 && lease_clock_nanos()
                                     < started_ns.saturating_add(effective_lease_ns)
-                                && Instant::now() < confirmed_until =>
-                        {
-                            confirmed_until = attempt_started + effective_lease;
-                            loop_deadline.extend_from_nanos(started_ns, effective_lease);
-                            consecutive_failures = 0;
-                            break;
-                        }
-                        RenewOutcome::Renewed => {
-                            // Reply arrived past our local deadline even though the backend extended
-                            // the lease; best-effort relinquish so standbys do not wait out a leak.
-                            loop_deadline.expire_now();
-                            let _ =
-                                tokio::time::timeout(Duration::from_millis(500), loop_relinquish())
-                                    .await;
-                            lost_tx.send_replace(true);
+                                && Instant::now() < confirmed_until;
+                            if within_local_deadline {
+                                confirmed_until = attempt_started + effective_lease;
+                                loop_deadline.extend_from_nanos(started_ns, effective_lease);
+                                consecutive_failures = 0;
+                                break;
+                            }
+                            relinquish_late_renewal(
+                                &loop_deadline,
+                                loop_relinquish.as_ref(),
+                                &lost_tx,
+                            )
+                            .await;
                             return;
                         }
                         RenewOutcome::Lost => {
@@ -594,7 +590,18 @@ fn drain_term_op_batch(
     (ops, replies, deferred)
 }
 
-/// Group-commit queue shared by term-fenced backends (PostgreSQL, Cloudflare).
+async fn relinquish_late_renewal<Q>(
+    deadline: &LeaseDeadline,
+    relinquish: &Q,
+    lost_tx: &watch::Sender<bool>,
+) where
+    Q: Fn() -> BoxFuture<'static, ()>,
+{
+    deadline.expire_now();
+    let _ = tokio::time::timeout(Duration::from_millis(500), relinquish()).await;
+    lost_tx.send_replace(true);
+}
+
 pub(crate) struct JournalQueue {
     tx: mpsc::Sender<WriteRequest>,
     metrics: Arc<BatchMetrics>,
@@ -910,8 +917,6 @@ pub(crate) trait JournalBackend: Send + Sync {
         JournalStats::default()
     }
 
-    /// Whether `AcceptRecord::initial_attempt` is persisted atomically with
-    /// job acceptance, eliminating the separate `AttemptStart` commit.
     fn supports_accept_and_start(&self) -> bool {
         false
     }
@@ -2732,7 +2737,6 @@ mod tests {
     async fn active_term_slot_expires_deadline_on_loss_and_relinquishes_late_renewal() {
         use std::sync::atomic::AtomicBool;
 
-        // 1. RenewOutcome::Lost must immediately expire the local LeaseDeadline and signal loss.
         let slot = Arc::new(ActiveTermSlot::new());
         let lease = slot.spawn_lease_renewal(
             1,
@@ -2749,7 +2753,6 @@ mod tests {
         assert!(*lost_rx.borrow());
         assert!(lease.deadline().unwrap().is_expired());
 
-        // 2. A Renewed reply arriving after local deadline expiry must trigger best-effort relinquish.
         let slot2 = Arc::new(ActiveTermSlot::new());
         let relinquished = Arc::new(AtomicBool::new(false));
         let rel_flag = Arc::clone(&relinquished);
@@ -2782,7 +2785,6 @@ mod tests {
             },
         );
         let mut lost_rx2 = lease2.lost();
-        // Wait until renewal is in flight, expire local deadline, then let renewal return Renewed.
         tokio::time::timeout(Duration::from_secs(2), renew_started_rx)
             .await
             .expect("renewal must start")
@@ -2826,7 +2828,6 @@ mod tests {
             worker_id: "w1".into(),
             ..Default::default()
         };
-        // Wait until the writer task has pulled r0 and blocked on gate before queueing r1..r3.
         let r0 = queue.enqueue(1, JournalOp::Probe).unwrap();
         tokio::time::timeout(Duration::from_secs(2), first_started_rx)
             .await
@@ -2852,9 +2853,6 @@ mod tests {
         }
         queue.close(None, Duration::from_secs(2)).await;
 
-        // Batch 1 is [Probe];
-        // Batch 2 is [WorkerUpsert(ns,w1)] (stopped before duplicate WorkerForget(ns,w1));
-        // Batch 3 is [WorkerForget(ns,w1), AttemptStart(job-1)].
         let recorded = batches.lock().unwrap().clone();
         assert_eq!(recorded, vec![1, 1, 2]);
         assert_eq!(queue.stats().committed_ops, 4);
@@ -2891,14 +2889,12 @@ mod tests {
         assert!(!sqlite_writer::verify_on_path(&cfg.path, start("j-aas", 2)).unwrap());
         journal.close().await;
 
-        // Closing runs PRAGMA wal_checkpoint(TRUNCATE) so WAL is empty or removed.
         let mut wal_path = cfg.path.as_os_str().to_os_string();
         wal_path.push("-wal");
         if let Ok(meta) = std::fs::metadata(&wal_path) {
             assert_eq!(meta.len(), 0, "expected truncated WAL on clean close");
         }
 
-        // Reopen and confirm recovery restores attempt_count=1, attempt/worker IDs, and payloads.
         let (reopened, recovery) = Journal::open(&cfg).await.unwrap();
         assert_eq!(recovery.active.len(), 1);
         let recovered = &recovery.active[0];

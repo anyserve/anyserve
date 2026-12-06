@@ -207,8 +207,6 @@ pub(crate) fn spec_hash(spec: &JobSpec, durability: Durability) -> String {
     hash.finish()
 }
 
-/// Compact 32-byte digest of an attempt's reported outcome, used to recognise a
-/// repeated completion of the same lease without allocating a hex string.
 pub(crate) fn outcome_digest_bytes(outputs: &[Object], error: Option<&ErrorInfo>) -> [u8; 32] {
     match error {
         None => {

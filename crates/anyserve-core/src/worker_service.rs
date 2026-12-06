@@ -96,8 +96,6 @@ impl Stream for AttemptResponseStream {
     }
 }
 
-/// Reads the next message from a gRPC `Streaming` body, checking for an
-/// immediately-ready message before registering a `tokio::time::timeout`.
 pub(crate) async fn next_message_with_timeout<T>(
     stream: &mut Streaming<T>,
     timeout: Duration,
@@ -442,8 +440,6 @@ impl Worker for WorkerGrpcService {
     }
 }
 
-/// Drains immediately-ready messages from `inbound`. Returns `true` when the
-/// stream has already ended (EOF or error), `false` if it returned `Pending`.
 async fn poll_drain_ready<S: Stream<Item = Result<pb::AttemptUp, Status>> + Unpin>(
     inbound: &mut S,
 ) -> bool {
@@ -1066,7 +1062,6 @@ mod tests {
             true,
         ));
 
-        // 1. A single frame followed by idle inbound flushes an Ack immediately.
         up_tx
             .send(Ok(pb::AttemptUp {
                 msg: Some(pb::attempt_up::Msg::Frame(pb::Frame {
@@ -1090,8 +1085,6 @@ mod tests {
             }))
         ));
 
-        // 2. A ready burst of 63 frames + Result + Finish coalesces into <= 2 Acks
-        //    and omits any redundant Ack right before AttemptFinished.
         for sequence in 2..=64 {
             up_tx
                 .try_send(Ok(pb::AttemptUp {

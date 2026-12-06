@@ -283,9 +283,6 @@ pub(crate) struct State {
     /// sessions end so operators can inspect offline workers and historical jobs.
     pub workers: AHashMap<(Arc<str>, Arc<str>), WorkerRecord>,
     pub leases: AHashMap<Arc<str>, Lease>,
-    /// Completion receipts of jobs held in memory: lease id -> (scoped job id,
-    /// 32-byte SHA-256 outcome digest). Receipts of evicted durable jobs are
-    /// read from the journal.
     pub finished_leases: AHashMap<Arc<str>, (Arc<str>, [u8; 32])>,
     pub terminal_order: VecDeque<(u64, Arc<str>)>,
     pub rng: u64,
@@ -293,7 +290,6 @@ pub(crate) struct State {
     pub timer_batch_seq: u64,
     pub shutting_down: bool,
     pub counters: LifecycleCounters,
-    /// Taken out under the lock, executed/freed once it is released.
     pub released: Released,
 }
 
@@ -606,8 +602,6 @@ pub(crate) fn offline_worker_view(record: &WorkerRecord) -> WorkerView {
     }
 }
 
-/// Immutable scheduling/routing/metadata portion of a `JobSpec`, shared across
-/// `Job`, `Lease`, and deferred `Assign` builders without cloning on transitions.
 #[derive(Clone, Debug)]
 pub(crate) struct JobMeta {
     pub demand: Demand,
@@ -615,8 +609,6 @@ pub(crate) struct JobMeta {
     pub metadata: Metadata,
 }
 
-/// Input payload portion of a `JobSpec`, dropped cleanly via `Option::take()` on
-/// terminal transition without cloning `JobMeta`.
 #[derive(Clone, Debug)]
 pub(crate) struct JobPayload {
     pub inputs: Vec<Object>,
@@ -703,14 +695,10 @@ pub(crate) struct DeferredSend {
     pub now: u64,
 }
 
-/// Side effects and deallocations deferred until `StateGuard` releases
-/// `Inner::state`: dropping evicted jobs/payloads, updating `Timers`, building
-/// and sending worker control frames, and waking `JobLog` followers.
 #[derive(Default)]
 pub(crate) struct Released {
     pub jobs: Vec<Job>,
     pub events: Vec<VecDeque<LogEntry>>,
-    /// Input payloads of jobs that just ended; freed after the lock.
     pub payloads: Vec<Arc<JobPayload>>,
     pub outputs: Vec<Vec<Object>>,
     pub index_trees: Vec<DroppedIndexTrees>,
@@ -763,7 +751,6 @@ pub(crate) struct TerminalPlan {
     pub release_lease: Option<Arc<str>>,
     /// Lease to cancel at the worker; its reservation ends on acknowledgement.
     pub cancel_lease: Option<(Arc<str>, String)>,
-    /// Lease and 32-byte digest of the completion that produced this outcome.
     pub finished: Option<(Arc<str>, [u8; 32])>,
     /// Worker-measured monotonic handler execution time, when reported.
     pub handler_duration_ms: Option<u64>,
@@ -831,8 +818,6 @@ impl AttemptStream {
         }
     }
 
-    /// Pre-allocates an `AttemptStream` outside `Inner::state`; `attach_log_unique`
-    /// populates `log` without taking `self.state` while uniquely owned.
     pub(crate) fn new_unattached(job_id: Arc<str>, attempt_id: Arc<str>, streamed: bool) -> Self {
         Self {
             job_id,
@@ -917,7 +902,6 @@ pub(crate) struct Attempt {
 pub(crate) struct Job {
     /// Internal scoped storage ID (`encode_scoped_id(namespace, raw_id)`).
     pub id: Arc<str>,
-    /// Unscoped caller job ID; shares `Arc::clone(&id)` in the default namespace.
     pub raw_id: Arc<str>,
     pub namespace: String,
     pub meta: Arc<JobMeta>,
@@ -971,40 +955,41 @@ pub(crate) struct Job {
     pub finished_leases: Vec<Arc<str>>,
 }
 
+pub(crate) struct JobInit {
+    pub id: Arc<str>,
+    pub raw_id: Arc<str>,
+    pub namespace: String,
+    pub meta: Arc<JobMeta>,
+    pub payload: Option<Arc<JobPayload>>,
+    pub durability: Durability,
+    pub spec_hash: String,
+    pub max_attempts: u32,
+    pub phase: Phase,
+    pub created_at_ms: u64,
+    pub updated_at_ms: u64,
+    pub log: Arc<JobLog>,
+}
+
 impl Job {
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn new(
-        id: Arc<str>,
-        raw_id: Arc<str>,
-        namespace: String,
-        meta: Arc<JobMeta>,
-        payload: Option<Arc<JobPayload>>,
-        durability: Durability,
-        spec_hash: String,
-        max_attempts: u32,
-        phase: Phase,
-        created_at_ms: u64,
-        updated_at_ms: u64,
-        log: Arc<JobLog>,
-    ) -> Self {
+    pub(crate) fn new(init: JobInit) -> Self {
         Self {
-            id,
-            raw_id,
-            namespace,
-            meta,
-            payload,
-            durability,
-            spec_hash,
-            max_attempts,
-            phase,
-            created_at_ms,
-            updated_at_ms,
+            id: init.id,
+            raw_id: init.raw_id,
+            namespace: init.namespace,
+            meta: init.meta,
+            payload: init.payload,
+            durability: init.durability,
+            spec_hash: init.spec_hash,
+            max_attempts: init.max_attempts,
+            phase: init.phase,
+            created_at_ms: init.created_at_ms,
+            updated_at_ms: init.updated_at_ms,
             attempt_count: 0,
             attempt: None,
             last_attempt_id: None,
             last_worker_id: None,
             queue_key: None,
-            queued_since_ms: created_at_ms,
+            queued_since_ms: init.created_at_ms,
             not_before_ms: 0,
             timers: Vec::new(),
             total_timer: None,
@@ -1015,7 +1000,7 @@ impl Job {
             cold_terminal: false,
             outputs: None,
             error: None,
-            log,
+            log: init.log,
             streamed: false,
             input: None,
             input_permit: None,
@@ -1050,6 +1035,14 @@ impl Job {
                 _ => JobState::Queued,
             },
             Phase::Terminal(state) => *state,
+        }
+    }
+
+    pub(crate) fn mark_running_if_assigned(&mut self) {
+        if matches!(self.phase, Phase::Assigned) {
+            let before = self.state();
+            self.phase = Phase::Running;
+            debug_assert_eq!(before, self.state());
         }
     }
 
@@ -1120,8 +1113,6 @@ impl Lease {
 
 pub(crate) struct Session {
     pub id: Arc<str>,
-    /// Shared `(namespace, worker_id)` key matching `State::workers` so
-    /// `session_message` updates `last_seen_ms` with zero heap allocations.
     pub worker_key: (Arc<str>, Arc<str>),
     pub pool: String,
     pub forced_pool: Option<String>,

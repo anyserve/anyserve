@@ -654,7 +654,7 @@ fn http_status_and_grpc_code_header_decoding() {
     let mut headers = http::HeaderMap::new();
     headers.insert(
         GRPC_CODE_HEADER,
-        http::HeaderValue::from_static("14"), // Unavailable
+        http::HeaderValue::from(Code::Unavailable as i32),
     );
     let status = status_from_http_parts(
         http::StatusCode::BAD_GATEWAY,
@@ -740,7 +740,6 @@ async fn ws_invoke_invoke_stream_and_watch_streaming_and_trailer_errors() {
 
     let mut client = ExecutionClient::connect(&server.ws_url).await.unwrap();
 
-    // Non-streaming invoke
     let mut events = client.invoke(v2::JobSpec::default()).await.unwrap();
     assert!(matches!(
         events.message().await.unwrap().unwrap().event,
@@ -756,7 +755,6 @@ async fn ws_invoke_invoke_stream_and_watch_streaming_and_trailer_errors() {
     ));
     assert!(events.message().await.unwrap().is_none());
 
-    // Duplex invoke_stream: drop input after InputEnd and verify WS stays open for Finished.
     let invocation = client.invoke_stream(v2::JobSpec::default()).await.unwrap();
     invocation.send(b"part-1".as_slice()).await.unwrap();
     invocation.send(b"part-2".as_slice()).await.unwrap();
@@ -779,7 +777,6 @@ async fn ws_invoke_invoke_stream_and_watch_streaming_and_trailer_errors() {
         vec![b"part-1".to_vec(), b"part-2".to_vec()]
     );
 
-    // Watch
     let mut watched = client.watch("job-w", 0).await.unwrap();
     assert!(matches!(
         watched.message().await.unwrap().unwrap().event,
@@ -790,7 +787,6 @@ async fn ws_invoke_invoke_stream_and_watch_streaming_and_trailer_errors() {
         Some(v2::execution_event::Event::Finished(_))
     ));
 
-    // 0x01 error frame after Finished replaces Finished (matching trailer error semantics).
     let mut err_state = MockState::new("late-err");
     err_state.trailer_error_after_finished = true;
     let err_server = spawn_mock(err_state).await;
@@ -816,7 +812,6 @@ async fn ws_early_drop_cancels_server_stream_immediately() {
     let server = spawn_mock(state.clone()).await;
     let mut client = ExecutionClient::connect(&server.ws_url).await.unwrap();
 
-    // invoke() early drop
     let mut events = client.invoke(v2::JobSpec::default()).await.unwrap();
     assert!(events.message().await.unwrap().is_some());
     drop(events);
@@ -824,7 +819,6 @@ async fn ws_early_drop_cancels_server_stream_immediately() {
         .await
         .expect("invoke WS not closed on early drop");
 
-    // invoke_stream() early drop
     let mut inv = client.invoke_stream(v2::JobSpec::default()).await.unwrap();
     assert!(inv.events.message().await.unwrap().is_some());
     drop(inv.input);
@@ -833,7 +827,6 @@ async fn ws_early_drop_cancels_server_stream_immediately() {
         .await
         .expect("invoke_stream WS not closed on early drop");
 
-    // watch() early drop
     let mut watched = client.watch("live-job", 0).await.unwrap();
     assert!(watched.message().await.unwrap().is_some());
     drop(watched);
@@ -844,7 +837,6 @@ async fn ws_early_drop_cancels_server_stream_immediately() {
 
 #[tokio::test]
 async fn ws_0x01_error_frames_and_worker_attempt_round_trip() {
-    // 1. Immediate 0x01 error frames on invoke, worker session, and worker attempt
     let mut err_state = MockState::new("err");
     err_state.error_frame = Some((Code::PermissionDenied as u8, "quota exhausted".into()));
     let err_server = spawn_mock(err_state).await;
@@ -870,7 +862,6 @@ async fn ws_0x01_error_frames_and_worker_attempt_round_trip() {
     assert_eq!(att_err.code(), Code::PermissionDenied);
     assert_eq!(att_err.message(), "quota exhausted");
 
-    // 2. Full WorkerSession + Attempt round-trip over ws:// with Ping
     let mut state = MockState::new("worker-ok");
     state.require_worker_token = Some("worker-tok".into());
     state.expected_namespace = Some("ns-w".into());
@@ -960,7 +951,6 @@ async fn ws_auth_401_and_403_do_not_failover() {
 
     let endpoints = format!("{}, {}", auth_server.ws_url, backup_server.ws_url);
 
-    // Missing token -> 401 Unauthenticated, never fails over to backup
     let mut unauth = ExecutionClient::connect(&endpoints).await.unwrap();
     assert_eq!(
         unauth
@@ -980,7 +970,6 @@ async fn ws_auth_401_and_403_do_not_failover() {
     );
     assert_eq!(backup_state.calls.load(Ordering::SeqCst), 0);
 
-    // Worker token on client endpoint -> 403 PermissionDenied, never fails over
     let mut wrong_role = ExecutionClient::connect_with_token(&endpoints, Some("worker-tok"))
         .await
         .unwrap();
@@ -1002,7 +991,6 @@ async fn ws_auth_401_and_403_do_not_failover() {
     );
     assert_eq!(backup_state.calls.load(Ordering::SeqCst), 0);
 
-    // Client token on WorkerSession WS handshake -> 403 PermissionDenied, preserves tonic::Status
     let err = WorkerSession::connect(&endpoints, Some("client-tok"), v2::Hello::default())
         .await
         .err()
@@ -1040,7 +1028,6 @@ async fn ws_multi_endpoint_503_and_closed_port_failover() {
     );
 
     let mut client = ExecutionClient::connect(&endpoints).await.unwrap();
-    // Probing skips closed_ws + standby (503) and sticks to leader1.
     for i in 0..3 {
         let res = client
             .submit(Some(format!("j-{i}")), v2::JobSpec::default())
@@ -1051,14 +1038,12 @@ async fn ws_multi_endpoint_503_and_closed_port_failover() {
     assert_eq!(leader1_state.calls.load(Ordering::SeqCst), 3);
     assert_eq!(leader2_state.calls.load(Ordering::SeqCst), 0);
 
-    // Non-Unavailable error stays pinned to leader1.
     assert_eq!(
         client.get("missing", false).await.unwrap_err().code(),
         Code::NotFound
     );
     assert_eq!(leader2_state.calls.load(Ordering::SeqCst), 0);
 
-    // Leader1 steps down (503) -> next WS + Unary RPCs fail over and stick to leader2.
     leader1_state.unavailable.store(true, Ordering::SeqCst);
     let mut events = client.invoke(v2::JobSpec::default()).await.unwrap();
     let first = events.message().await.unwrap().unwrap();
@@ -1070,7 +1055,6 @@ async fn ws_multi_endpoint_503_and_closed_port_failover() {
         .unwrap();
     assert_eq!(after.job.unwrap().namespace, "leader2");
 
-    // WorkerSession skips closed port + 503 WS handshake and connects to leader2.
     let mut worker = WorkerSession::connect(&endpoints, None, v2::Hello::default())
         .await
         .unwrap();
@@ -1079,7 +1063,6 @@ async fn ws_multi_endpoint_503_and_closed_port_failover() {
         Some(v2::server_message::Msg::Welcome(_))
     ));
 
-    // Mixed dead gRPC + standby WS + live gRPC failover check
     #[derive(Clone)]
     struct DummyGrpc;
     #[tonic::async_trait]
@@ -1148,7 +1131,6 @@ async fn ws_multi_endpoint_503_and_closed_port_failover() {
     assert_eq!(resp.job.unwrap().namespace, "grpc-leader");
     grpc_task.abort();
 
-    // Mixed closed gRPC -> live WS
     let mixed_to_ws = format!("{closed_http}, {}", leader2.ws_url);
     let mut mixed_ws_client = ExecutionClient::connect(&mixed_to_ws).await.unwrap();
     let resp = mixed_ws_client
@@ -1270,14 +1252,12 @@ async fn execute_pooled_http_ws_fallback_validation_and_failover_safety() {
         )
     }
 
-    // 1. Pooled HTTP execute success.
     let (ok_srv, ok_calls) = spawn_exec_mock(ExecMode::OkFinished, "ok").await;
     let mut client = ExecutionClient::connect(&ok_srv.ws_url).await.unwrap();
     let ev = client.execute(v2::JobSpec::default()).await.unwrap();
     assert_eq!(ev.job_id, "exec-ok");
     assert_eq!(ok_calls.load(Ordering::SeqCst), 1);
 
-    // 2. 501 and 404 fall back cleanly to WS invoke.
     for (mode, name) in [
         (ExecMode::NotImplemented, "fb501"),
         (ExecMode::NotFound, "fb404"),
@@ -1292,7 +1272,6 @@ async fn execute_pooled_http_ws_fallback_validation_and_failover_safety() {
         ));
     }
 
-    // 3. Empty 200, HTML 200, and non-terminal 200 rejected with Code::Internal.
     for mode in [
         ExecMode::Empty200,
         ExecMode::Html200,
@@ -1306,7 +1285,6 @@ async fn execute_pooled_http_ws_fallback_validation_and_failover_safety() {
         );
     }
 
-    // 4. Standby 503 + x-anyserve-grpc-code: 14 fails over to healthy leader2.
     let (standby, _) = spawn_exec_mock(ExecMode::Standby503WithHeader, "standby").await;
     let (leader2, l2_calls) = spawn_exec_mock(ExecMode::OkFinished, "leader2").await;
     let mut c = ExecutionClient::connect(&format!("{},{}", standby.ws_url, leader2.ws_url))
@@ -1316,8 +1294,6 @@ async fn execute_pooled_http_ws_fallback_validation_and_failover_safety() {
     assert_eq!(ev.job_id, "exec-leader2");
     assert_eq!(l2_calls.load(Ordering::SeqCst), 1);
 
-    // 5. 504 => DeadlineExceeded, raw proxy 503 (no grpc code header), and mid-flight TCP drop
-    //    must NEVER retry on leader2!
     for (mode, expected_code) in [
         (ExecMode::GatewayTimeout, Code::DeadlineExceeded),
         (ExecMode::RawProxy503NoHeader, Code::Unavailable),

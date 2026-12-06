@@ -2,9 +2,11 @@
 //! bytes per job and by a byte budget shared by all jobs.
 
 use std::collections::VecDeque;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::task::Waker;
+use std::task::{Context, Poll, Waker};
 
 use anyserve_proto::v2 as pb;
 use bytes::Bytes;
@@ -149,10 +151,10 @@ pub(crate) struct AttemptRestartedData {
 
 #[derive(Clone)]
 pub(crate) struct FinishedData {
-    state: JobState,
-    outputs: Arc<Vec<Object>>,
-    error: Option<ErrorInfo>,
-    handler_duration_ms: Option<u64>,
+    pub(crate) state: JobState,
+    pub(crate) outputs: Arc<Vec<Object>>,
+    pub(crate) error: Option<ErrorInfo>,
+    pub(crate) handler_duration_ms: Option<u64>,
 }
 
 #[derive(Clone)]
@@ -225,7 +227,6 @@ impl CompactEventKind {
     }
 }
 
-/// Compact internal event entry stored inside `JobLog`.
 #[derive(Clone)]
 pub(crate) struct LogEntry {
     pub(crate) sequence: u64,
@@ -363,7 +364,6 @@ impl LogEntry {
     }
 }
 
-/// Follower wakers extracted under `JobLog::inner` to wake after locks drop.
 #[must_use]
 pub(crate) struct PendingWakers {
     first: Option<Waker>,
@@ -423,8 +423,7 @@ impl Drop for LogSubscription {
     }
 }
 
-/// Counts one back-pressured writer awaiting consumer progress on a `JobLog`.
-pub(crate) struct ConsumedWaiter<'a> {
+struct ConsumedWaiter<'a> {
     log: &'a JobLog,
 }
 
@@ -434,10 +433,21 @@ impl Drop for ConsumedWaiter<'_> {
     }
 }
 
+pub(crate) struct ArmedConsumedWaiter<'a> {
+    notified: Pin<Box<Notified<'a>>>,
+    _waiter: ConsumedWaiter<'a>,
+}
+
+impl Future for ArmedConsumedWaiter<'_> {
+    type Output = ();
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        self.notified.as_mut().poll(cx)
+    }
+}
+
 struct LogInner {
     events: VecDeque<LogEntry>,
-    /// Single retained terminal `Finished` entry after full compaction, so
-    /// compacted logs hold zero `VecDeque` heap capacity.
     terminal: Option<LogEntry>,
     /// Pre-`Finished` lifecycle events (`Accepted`, `Assigned`, `AttemptRestarted`),
     /// retained separately from the compactable output stream so management inspection
@@ -446,9 +456,6 @@ struct LogInner {
     /// `<= 2 * max_attempts_limit + 1` tiny structs with zero payload bytes.
     lifecycle: Vec<LogEntry>,
     bytes: usize,
-    /// Chunked global budget credit held locally by this live log to avoid
-    /// per-frame atomic contention; always returned on finish, compaction,
-    /// failed reservation, or drop.
     local_budget_credit: usize,
     last_sequence: u64,
     /// Highest sequence no longer readable; 0 when nothing was dropped.
@@ -459,11 +466,8 @@ struct LogInner {
     aborted: Option<String>,
     /// Set while a streamed consumer must see every output event.
     primary: Option<u64>,
-    /// Cached `attempt_id` shared across frames of the same attempt.
     last_attempt_id: Option<Arc<str>>,
-    /// Waiting follower waker (fast path for a single follower).
     waker: Option<Waker>,
-    /// Overflow follower wakers when more than one follower waits concurrently.
     extra_wakers: Vec<Waker>,
 }
 
@@ -571,9 +575,6 @@ impl JobLog {
         Self::new_with_capacity(job_id, base_sequence, max_events, max_bytes, budget, 0, 0)
     }
 
-    /// Allocates `JobLog` and its initial event/lifecycle buffers outside
-    /// `Inner::state` so the direct ephemeral `Invoke` path does zero heap
-    /// allocation for the log under the runtime lock.
     pub(crate) fn new_prealloc(
         job_id: Arc<str>,
         base_sequence: u64,
@@ -584,8 +585,6 @@ impl JobLog {
         Self::new_with_capacity(job_id, base_sequence, max_events, max_bytes, budget, 4, 2)
     }
 
-    /// Populates a uniquely-owned pre-allocated `JobLog` with `Accepted` and
-    /// `Assigned` without locking `JobLog::inner` or heap-allocating buffers.
     pub(crate) fn finish_direct_prealloc(
         mut log: Arc<Self>,
         base_sequence: u64,
@@ -733,21 +732,6 @@ impl JobLog {
         inner.events.push_back(entry);
     }
 
-    /// Appends a lifecycle event (Accepted, Assigned, AttemptRestarted,
-    /// Finished). These are never refused and may take the shared budget past
-    /// its limit. Each costs `EVENT_OVERHEAD`, and a job with N attempts logs
-    /// at most 2N + 1 of them: Accepted, Finished, one Assigned per attempt
-    /// and one AttemptRestarted per retried attempt. Only unfinished and
-    /// retained terminal jobs have logs, so with M = `max_attempts_limit` the
-    /// `event_bytes` allowance stays below `(max_pending_jobs + max_terminal_jobs)
-    /// × (2M + 1) × EVENT_OVERHEAD`: 110 000 × 41 × 96 B ≈ 433 MB with the
-    /// defaults, under the default `max_event_bytes`. Pre-`Finished` events are
-    /// also cloned into `inner.lifecycle` (kept outside `event_bytes` compaction
-    /// so inspection still reconstructs attempts after `compact_finished`), which
-    /// adds at most `2M` tiny zero-payload `LogEntry` structs per retained
-    /// job (`<= (max_pending_jobs + max_terminal_jobs) × 2M` structs total).
-    /// Outputs carried by `Finished` share their buffers with the job's result,
-    /// which the result budget covers.
     #[cfg(test)]
     pub(crate) fn append(&self, attempt_id: Option<String>, kind: EventKind, at_ms: u64) -> u64 {
         let (sequence, wakers) =
@@ -756,8 +740,6 @@ impl JobLog {
         sequence
     }
 
-    /// Appends a lifecycle event and returns follower wakers for the caller to
-    /// wake after releasing outer locks (such as `Inner::state`).
     pub(crate) fn append_deferred(
         &self,
         attempt_id: Option<Arc<str>>,
@@ -805,17 +787,10 @@ impl JobLog {
         (sequence, inner.take_wakers())
     }
 
-    /// Appends `Finished` and applies ephemeral compaction / durable primary
-    /// release under one `JobLog::inner` lock, deferring all waker wakes and
-    /// dropped event buffers until `Inner::state` is released.
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn append_finished_deferred(
         &self,
         attempt_id: Option<Arc<str>>,
-        state: JobState,
-        outputs: Arc<Vec<Object>>,
-        error: Option<ErrorInfo>,
-        handler_duration_ms: Option<u64>,
+        finished: FinishedData,
         at_ms: u64,
         ephemeral: bool,
     ) -> (PendingWakers, VecDeque<LogEntry>, bool) {
@@ -830,12 +805,7 @@ impl JobLog {
                 sequence,
                 at_ms,
                 attempt_id,
-                kind: CompactEventKind::Finished(Box::new(FinishedData {
-                    state,
-                    outputs,
-                    error,
-                    handler_duration_ms,
-                })),
+                kind: CompactEventKind::Finished(Box::new(finished)),
             };
             if inner.lifecycle.capacity() > inner.lifecycle.len() {
                 inner.lifecycle.shrink_to_fit();
@@ -866,17 +836,6 @@ impl JobLog {
         (wakers, compacted, notify_consumed)
     }
 
-    /// Appends attempt output without ever reserving beyond the shared
-    /// budget. A primary consumer's unread output is never dropped: when it
-    /// is in the way the result is `ConsumerBehind`. Otherwise a full budget
-    /// gives `BudgetFull`, except on the `last_try` of a log without a primary
-    /// consumer, where the event is dropped and followers see a cursor gap.
-    /// Followers are not woken here: on `Ok` the caller wakes the returned
-    /// `PendingWakers` once it has let go of its own locks.
-    ///
-    /// Takes `data` and `metadata` by mutable reference so the fast path moves
-    /// them into the event without cloning, while leaving them intact on `Err`
-    /// for retries.
     pub(crate) fn append_output_owned(
         &self,
         attempt_id: &str,
@@ -960,9 +919,6 @@ impl JobLog {
         Ok(seq)
     }
 
-    /// Terminates active followers with an `Unavailable` error when the
-    /// control plane loses its leadership lease, deferring waker wakeups so
-    /// callers can wake them after releasing `Inner::state`.
     pub(crate) fn abort_deferred(&self, reason: &str) -> (PendingWakers, bool) {
         let mut inner = self.lock();
         if inner.finished || inner.aborted.is_some() {
@@ -1029,11 +985,6 @@ impl JobLog {
         }
     }
 
-    /// Appends compact entries after `after` into `out` (reusing its allocation).
-    /// When `track_primary` is true and entries are read, updates the primary
-    /// consumed sequence once for the whole batch under the same lock. When no
-    /// entries are ready and the log is still open, registers `waker` under the
-    /// same lock so callers never double-lock. Returns whether the log is finished.
     pub(crate) fn read_after_entries_into(
         &self,
         after: u64,
@@ -1117,13 +1068,15 @@ impl JobLog {
         }
     }
 
-    pub(crate) fn register_consumed_waiter(&self) -> ConsumedWaiter<'_> {
+    pub(crate) fn arm_consumed_waiter(&self) -> ArmedConsumedWaiter<'_> {
         self.consumed_waiters.fetch_add(1, Ordering::AcqRel);
-        ConsumedWaiter { log: self }
-    }
-
-    pub(crate) fn notified_consumed(&self) -> Notified<'_> {
-        self.consumed.notified()
+        let waiter = ConsumedWaiter { log: self };
+        let mut notified = Box::pin(self.consumed.notified());
+        notified.as_mut().enable();
+        ArmedConsumedWaiter {
+            notified,
+            _waiter: waiter,
+        }
     }
 
     pub(crate) fn set_primary(&self, enabled: bool) {
@@ -1205,11 +1158,6 @@ impl JobLog {
         dropped
     }
 
-    /// Removes what a finished log no longer needs to serve: every event
-    /// before `Finished`, except those a primary consumer has not read yet.
-    /// Only a prefix goes, so a later reader with an older cursor gets
-    /// `CursorExpired`, never a silent gap. The removed entries are returned
-    /// for the caller to free outside its locks.
     pub(crate) fn compact_finished(&self) -> VecDeque<LogEntry> {
         let mut inner = self.lock();
         self.compact_locked(&mut inner)
@@ -1375,9 +1323,7 @@ mod tests {
         // Nobody waits for this consumer: waiter count stays zero.
         log.mark_consumed(5);
         assert_eq!(log.consumed_waiters.load(Ordering::Acquire), 0);
-        let _waiter = log.register_consumed_waiter();
-        let mut notified = std::pin::pin!(log.notified_consumed());
-        notified.as_mut().enable();
+        let notified = log.arm_consumed_waiter();
         log.mark_consumed(6);
         notified.await;
     }
@@ -1628,7 +1574,6 @@ mod tests {
             },
             3,
         );
-        // Finishing immediately flushes any unused local budget credit.
         assert_eq!(log.lock().local_budget_credit, 0);
         let dropped = log.compact_finished();
         assert_eq!(dropped.len(), 66);
@@ -1661,7 +1606,6 @@ mod tests {
         for _ in 0..64 {
             output(&log, 64).unwrap();
         }
-        // Mark first 60 consumed and evict via new frames, or keep 65 events in cap 128.
         let finished = log.append(
             None,
             EventKind::Finished {
@@ -1692,7 +1636,6 @@ mod tests {
     fn batched_budget_falls_back_to_exact_reservation_near_limit() {
         let limit = 256 * 1024 + 512;
         let budget = Arc::new(ByteBudget::new(limit));
-        // Reserve almost everything, leaving only 2 KiB (< 16 KiB chunk).
         assert!(budget.try_reserve((limit - 2048) as usize));
         let log = JobLog::new("tight".into(), 0, 16, 64 * 1024, budget.clone());
         assert!(output(&log, 1024).is_ok());

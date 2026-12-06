@@ -37,7 +37,7 @@ use self::api::{
 use self::events::{ByteBudget, JobLog, LogEntry, LogReadError, LogSubscription, Permit};
 use self::input::InputLog;
 use self::machine::{LeaseEnd, ms};
-use self::state::{Phase, State, TerminalPlan};
+use self::state::{JobInit, Phase, State, TerminalPlan};
 use crate::auth::{DEFAULT_NAMESPACE, validate_namespace};
 use crate::error::RuntimeError;
 use crate::journal::{
@@ -87,27 +87,18 @@ pub(crate) enum TimerKey {
     },
 }
 
-/// Minimum dead heap entries before compaction triggers (when dead entries also
-/// make up at least half of the heap).
 const TIMER_COMPACT_MIN: usize = 1_024;
 
 #[derive(Default)]
 struct TimerHeap {
     /// Due time and id; an id missing from `keys` was cancelled or fired.
     heap: BinaryHeap<Reverse<(u64, u64)>>,
-    /// Live timers: id -> (due timestamp, key).
     keys: AHashMap<u64, (u64, TimerKey)>,
-    /// Number of cancelled entries still sitting in `heap`.
     dead: usize,
-    /// Last applied causal batch sequence from `State`.
     applied_seq: u64,
-    /// Out-of-order batches awaiting an earlier `State` batch sequence.
     pending_batches: BTreeMap<u64, Vec<state::TimerOp>>,
 }
 
-/// Timers are scheduled and cancelled outside `Inner::state` (via atomic IDs
-/// and causal `StateGuard::drop` batches) so `Inner::state` never nests on
-/// `Timers::inner`. Compaction rebuilds the heap in O(live) from `keys`.
 pub(crate) struct Timers {
     next_id: AtomicU64,
     inner: Mutex<TimerHeap>,
@@ -127,13 +118,10 @@ impl Timers {
         self.inner.lock()
     }
 
-    /// Allocates a globally unique timer ID without acquiring `Timers::inner`.
     pub(crate) fn alloc_id(&self) -> u64 {
         self.next_id.fetch_add(1, Ordering::Relaxed)
     }
 
-    /// Schedules `key` directly (for callers not holding `Inner::state`) and
-    /// returns the id that `cancel` takes.
     pub(crate) fn schedule(&self, at_ms: u64, key: TimerKey) -> u64 {
         let id = self.alloc_id();
         let mut inner = self.lock();
@@ -178,10 +166,6 @@ impl Timers {
         }
     }
 
-    /// Applies a deferred batch of timer schedule/cancel operations from a
-    /// released `StateGuard` in exact `State` commit order (`seq`), guaranteeing
-    /// that a concurrent cancel from a later lock holder never overtakes an
-    /// earlier schedule.
     pub(crate) fn apply_batch(&self, seq: u64, ops: Vec<state::TimerOp>) {
         let should_notify = {
             let mut inner = self.lock();
@@ -231,10 +215,6 @@ impl Timers {
         let _ = self.compact_and_next_due();
     }
 
-    /// Skips dead entries at the top of the heap, rebuilds the heap in O(live)
-    /// from `keys` once dead entries reach `TIMER_COMPACT_MIN` and at least half
-    /// the heap, frees the old heap allocation outside the lock, and returns the
-    /// next live due timestamp.
     fn compact_and_next_due(&self) -> Option<u64> {
         let (next, old_heap) = {
             let mut inner = self.lock();
@@ -282,8 +262,6 @@ pub(crate) enum LeaseStatus {
     Expired,
 }
 
-/// Consolidates leadership activation, local monotonic lease expiry, lease-loss
-/// fencing, and shutdown signalling behind one source of truth.
 pub(crate) struct LeadershipGate {
     leader_active: AtomicBool,
     lease_lost: AtomicBool,
@@ -424,8 +402,6 @@ pub(crate) struct Inner {
     pub(crate) me: Weak<Inner>,
 }
 
-/// The runtime lock. Deferred timers, control-stream sends, follower wakers,
-/// and released allocations in `State::released` run after the lock is let go.
 pub(crate) struct StateGuard<'a> {
     inner: &'a Inner,
     state: Option<MutexGuard<'a, State>>,
@@ -1118,9 +1094,6 @@ pub struct Runtime {
     pub(crate) inner: Arc<Inner>,
 }
 
-/// Direct `Stream` reader over a `JobLog`, reusing a single `VecDeque<LogEntry>`
-/// buffer across polls with single-lock read-or-register and batched primary
-/// consumption tracking.
 pub(crate) struct LogFollowStream {
     sub: LogSubscription,
     after: u64,
@@ -1870,17 +1843,22 @@ impl Runtime {
                 None => {
                     self.inner.insert_job_parts(
                         &mut st,
-                        Arc::clone(&scoped_id),
-                        Arc::clone(&raw_id),
-                        namespace.to_string(),
-                        meta_slot.expect("meta"),
-                        payload_slot,
-                        Durability::Ephemeral,
-                        String::new(),
-                        max_attempts,
+                        JobInit {
+                            id: Arc::clone(&scoped_id),
+                            raw_id: Arc::clone(&raw_id),
+                            namespace: namespace.to_string(),
+                            meta: meta_slot.expect("meta"),
+                            payload: payload_slot,
+                            durability: Durability::Ephemeral,
+                            spec_hash: String::new(),
+                            max_attempts,
+                            phase: Phase::Accepting,
+                            created_at_ms: now,
+                            updated_at_ms: now,
+                            log: log_slot.expect("log"),
+                        },
                         input.clone(),
                         permit_slot.expect("permit"),
-                        log_slot.expect("log"),
                         now,
                     );
                     let job = st.jobs.get_mut(&scoped_id).expect("job");
