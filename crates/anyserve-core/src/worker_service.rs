@@ -6,13 +6,14 @@
 
 use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use anyserve_proto::v2::{self as pb, worker_client::WorkerClient, worker_server::Worker};
 use bytes::{Bytes, BytesMut};
 use futures::{Stream, StreamExt};
+use pin_project_lite::pin_project;
 use tokio::sync::mpsc;
-use tokio_stream::wrappers::ReceiverStream;
 use tonic::transport::Channel;
 use tonic::{Request, Response, Status, Streaming};
 
@@ -30,6 +31,89 @@ use crate::runtime::state::FinishStatus;
 use crate::runtime::worker::{AttemptLink, AttemptOutcome, InputPlan, WorkerOpenError};
 
 type ResponseStream<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send>>;
+
+pin_project! {
+    #[project = AttemptResponseProj]
+    enum AttemptResponseInner {
+        Channel {
+            first: Option<pb::AttemptDown>,
+            rx: mpsc::Receiver<Result<pb::AttemptDown, Status>>,
+        },
+        Once {
+            item: Option<pb::AttemptDown>,
+        },
+        Forwarded {
+            #[pin]
+            stream: Streaming<pb::AttemptDown>,
+        },
+    }
+}
+
+pin_project! {
+    pub struct AttemptResponseStream {
+        #[pin]
+        inner: AttemptResponseInner,
+    }
+}
+
+impl AttemptResponseStream {
+    fn channel(
+        first: Option<pb::AttemptDown>,
+        rx: mpsc::Receiver<Result<pb::AttemptDown, Status>>,
+    ) -> Self {
+        Self {
+            inner: AttemptResponseInner::Channel { first, rx },
+        }
+    }
+
+    fn once(item: pb::AttemptDown) -> Self {
+        Self {
+            inner: AttemptResponseInner::Once { item: Some(item) },
+        }
+    }
+
+    fn forwarded(stream: Streaming<pb::AttemptDown>) -> Self {
+        Self {
+            inner: AttemptResponseInner::Forwarded { stream },
+        }
+    }
+}
+
+impl Stream for AttemptResponseStream {
+    type Item = Result<pb::AttemptDown, Status>;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        match self.project().inner.project() {
+            AttemptResponseProj::Channel { first, rx } => {
+                if let Some(msg) = first.take() {
+                    return Poll::Ready(Some(Ok(msg)));
+                }
+                rx.poll_recv(cx)
+            }
+            AttemptResponseProj::Once { item } => Poll::Ready(item.take().map(Ok)),
+            AttemptResponseProj::Forwarded { stream } => stream.poll_next(cx),
+        }
+    }
+}
+
+/// Reads the next message from a gRPC `Streaming` body, checking for an
+/// immediately-ready message before registering a `tokio::time::timeout`.
+pub(crate) async fn next_message_with_timeout<T>(
+    stream: &mut Streaming<T>,
+    timeout: Duration,
+) -> Result<Result<Option<T>, Status>, tokio::time::error::Elapsed> {
+    let immediate = std::future::poll_fn(|cx| {
+        Poll::Ready(match Pin::new(&mut *stream).poll_next(cx) {
+            Poll::Ready(item) => Some(item.transpose()),
+            Poll::Pending => None,
+        })
+    })
+    .await;
+    match immediate {
+        Some(res) => Ok(res),
+        None => tokio::time::timeout(timeout, stream.message()).await,
+    }
+}
 
 pub struct WorkerGrpcService {
     router: RuntimeRouter,
@@ -56,7 +140,7 @@ impl WorkerGrpcService {
         request: Request<Streaming<Req>>,
         missing_msg: &'static str,
         rpc: F,
-    ) -> Result<Result<Response<ResponseStream<Resp>>, Request<Streaming<Req>>>, Status>
+    ) -> Result<Result<Response<Streaming<Resp>>, Request<Streaming<Req>>>, Status>
     where
         Req: Send + 'static,
         Resp: Send + 'static,
@@ -79,7 +163,7 @@ impl WorkerGrpcService {
             &endpoint,
             rpc(grpc_forward::worker_client(channel), forwarded).await,
         )?;
-        Ok(Ok(Response::new(Box::pin(response.into_inner()))))
+        Ok(Ok(response))
     }
 
     /// The tonic server with message limits matching the runtime's budgets.
@@ -151,7 +235,7 @@ fn worker_principal<T>(request: &Request<T>) -> Result<Principal, Status> {
 #[tonic::async_trait]
 impl Worker for WorkerGrpcService {
     type SessionStream = ResponseStream<pb::ServerMessage>;
-    type AttemptStream = ResponseStream<pb::AttemptDown>;
+    type AttemptStream = AttemptResponseStream;
 
     async fn session(
         &self,
@@ -168,13 +252,13 @@ impl Worker for WorkerGrpcService {
             )
             .await?
         {
-            Ok(response) => return Ok(response),
+            Ok(response) => return Ok(Response::new(Box::pin(response.into_inner()))),
             Err(request) => request,
         };
         let auth = request.extensions().get::<Arc<AuthPolicy>>().cloned();
         let mut inbound = request.into_inner();
         let timeout = runtime.config().heartbeat_timeout;
-        let hello = match tokio::time::timeout(timeout, inbound.message()).await {
+        let hello = match next_message_with_timeout(&mut inbound, timeout).await {
             Ok(Ok(Some(pb::WorkerMessage {
                 msg: Some(pb::worker_message::Msg::Hello(hello)),
             }))) => hello,
@@ -262,13 +346,17 @@ impl Worker for WorkerGrpcService {
             )
             .await?
         {
-            Ok(response) => return Ok(response),
+            Ok(response) => {
+                return Ok(Response::new(AttemptResponseStream::forwarded(
+                    response.into_inner(),
+                )));
+            }
             Err(request) => request,
         };
         let auth = request.extensions().get::<Arc<AuthPolicy>>().cloned();
         let mut inbound = request.into_inner();
         let timeout = runtime.config().heartbeat_timeout;
-        let open = match tokio::time::timeout(timeout, inbound.message()).await {
+        let open = match next_message_with_timeout(&mut inbound, timeout).await {
             Ok(Ok(Some(pb::AttemptUp {
                 msg: Some(pb::attempt_up::Msg::Open(open)),
             }))) => open,
@@ -280,7 +368,6 @@ impl Worker for WorkerGrpcService {
             Ok(Err(status)) => return Err(status),
             Err(_) => return Err(Status::deadline_exceeded("no Open received")),
         };
-        let (tx, rx) = mpsc::channel::<Result<pb::AttemptDown, Status>>(64);
         let (link, resume_from) = match runtime
             .open_attempt_for(
                 &principal,
@@ -291,26 +378,30 @@ impl Worker for WorkerGrpcService {
         {
             Ok(opened) => opened,
             Err(WorkerOpenError::Runtime(error)) if error.kind == ErrorKind::StaleLease => {
-                let _ = tx
-                    .send(Ok(finished(
-                        pb::attempt_finished::Status::Fenced,
-                        error.message(),
-                    )))
-                    .await;
-                tokio::spawn(drain(inbound, timeout));
-                return Ok(Response::new(Box::pin(ReceiverStream::new(rx))));
+                spawn_drain_if_open(inbound, timeout).await;
+                return Ok(Response::new(AttemptResponseStream::once(finished(
+                    pb::attempt_finished::Status::Fenced,
+                    error.message(),
+                ))));
             }
             Err(error) => {
-                tokio::spawn(drain(inbound, timeout));
+                spawn_drain_if_open(inbound, timeout).await;
                 return Err(error.into());
             }
         };
-        let _ = tx
-            .send(Ok(down(pb::attempt_down::Msg::Opened(pb::AttemptOpened {
-                resume_from_sequence: resume_from,
-                terminal_replay: matches!(link, AttemptLink::Replay { .. }),
-            }))))
-            .await;
+        let opened = down(pb::attempt_down::Msg::Opened(pb::AttemptOpened {
+            resume_from_sequence: resume_from,
+            terminal_replay: matches!(link, AttemptLink::Replay { .. }),
+        }));
+        let has_inputs = matches!(
+            &link,
+            AttemptLink::Live {
+                inputs: Some(_),
+                ..
+            }
+        );
+        let (tx, rx) =
+            mpsc::channel::<Result<pb::AttemptDown, Status>>(if has_inputs { 16 } else { 4 });
         let limits = runtime.config().limits;
         let link = match link {
             AttemptLink::Live {
@@ -344,7 +435,38 @@ impl Worker for WorkerGrpcService {
             timeout,
             true,
         ));
-        Ok(Response::new(Box::pin(ReceiverStream::new(rx))))
+        Ok(Response::new(AttemptResponseStream::channel(
+            Some(opened),
+            rx,
+        )))
+    }
+}
+
+/// Drains immediately-ready messages from `inbound`. Returns `true` when the
+/// stream has already ended (EOF or error), `false` if it returned `Pending`.
+async fn poll_drain_ready<S: Stream<Item = Result<pb::AttemptUp, Status>> + Unpin>(
+    inbound: &mut S,
+) -> bool {
+    std::future::poll_fn(|cx| {
+        loop {
+            match Pin::new(&mut *inbound).poll_next(cx) {
+                Poll::Ready(Some(Ok(_))) => continue,
+                Poll::Ready(Some(Err(_)) | None) => return Poll::Ready(true),
+                Poll::Pending => return Poll::Ready(false),
+            }
+        }
+    })
+    .await
+}
+
+async fn spawn_drain_if_open<
+    S: Stream<Item = Result<pb::AttemptUp, Status>> + Unpin + Send + 'static,
+>(
+    mut inbound: S,
+    limit: Duration,
+) {
+    if !poll_drain_ready(&mut inbound).await {
+        tokio::spawn(drain(inbound, limit));
     }
 }
 
@@ -358,6 +480,9 @@ async fn drain<S: Stream<Item = Result<pb::AttemptUp, Status>> + Unpin>(
     mut inbound: S,
     limit: Duration,
 ) {
+    if poll_drain_ready(&mut inbound).await {
+        return;
+    }
     let _ = tokio::time::timeout(limit, async {
         while let Some(Ok(_)) = inbound.next().await {}
     })
@@ -704,6 +829,67 @@ impl ResultAssembler {
     }
 }
 
+const ACK_FRAME_THRESHOLD: usize = 32;
+
+struct AckState {
+    last_frame: u64,
+    pending: bool,
+    unacked_bytes: usize,
+    unacked_frames: usize,
+    byte_threshold: usize,
+}
+
+impl AckState {
+    fn new(last_frame: u64, window_bytes: u32) -> Self {
+        Self {
+            last_frame,
+            pending: false,
+            unacked_bytes: 0,
+            unacked_frames: 0,
+            byte_threshold: (window_bytes as usize / 4).max(1),
+        }
+    }
+
+    fn record_frame(&mut self, sequence: u64, bytes: usize) {
+        self.last_frame = sequence;
+        self.pending = true;
+        self.unacked_bytes = self.unacked_bytes.saturating_add(bytes);
+        self.unacked_frames += 1;
+    }
+
+    fn record_result(&mut self, bytes: usize) {
+        self.pending = true;
+        self.unacked_bytes = self.unacked_bytes.saturating_add(bytes);
+        self.unacked_frames += 1;
+    }
+
+    fn threshold_reached(&self) -> bool {
+        self.pending
+            && (self.unacked_bytes >= self.byte_threshold
+                || self.unacked_frames >= ACK_FRAME_THRESHOLD)
+    }
+
+    fn take_ack(&mut self, result_bytes: u64) -> Option<pb::AttemptDown> {
+        if !self.pending {
+            return None;
+        }
+        self.pending = false;
+        self.unacked_bytes = 0;
+        self.unacked_frames = 0;
+        Some(down(pb::attempt_down::Msg::Ack(pb::Ack {
+            up_to_sequence: self.last_frame,
+            result_bytes,
+        })))
+    }
+}
+
+enum ImmediateInbound {
+    Message(pb::attempt_up::Msg),
+    Empty,
+    Pending,
+    Closed,
+}
+
 pub(crate) async fn receive_uploads<S>(
     runtime: Runtime,
     link: AttemptLink,
@@ -717,64 +903,91 @@ pub(crate) async fn receive_uploads<S>(
 {
     let budget = runtime.result_budget();
     let mut results = ResultAssembler::new(limits, Arc::clone(&budget), runtime.clone());
-    let mut last_frame = match &link {
+    let initial_frame = match &link {
         AttemptLink::Live { resume_from, .. } => *resume_from,
         AttemptLink::Replay { .. } => 0,
     };
+    let mut acks = AckState::new(initial_frame, limits.attempt_window_bytes);
     let mut pending_finish = None;
     loop {
-        let message = match inbound.next().await {
-            Some(Ok(pb::AttemptUp { msg: Some(msg) })) => msg,
-            Some(Ok(_)) => continue,
-            None | Some(Err(_)) => return,
-        };
-        let reply = match message {
-            pb::attempt_up::Msg::Open(_) => {
-                Err(Status::invalid_argument("Open was already received"))
-            }
-            pb::attempt_up::Msg::Frame(frame) => match &link {
-                AttemptLink::Replay { .. } => {
-                    last_frame = last_frame.max(frame.sequence);
-                    Ok(down(pb::attempt_down::Msg::Ack(pb::Ack {
-                        up_to_sequence: last_frame,
-                        result_bytes: results.total,
-                    })))
+        let ready = std::future::poll_fn(|cx| {
+            Poll::Ready(match Pin::new(&mut inbound).poll_next(cx) {
+                Poll::Ready(Some(Ok(pb::AttemptUp { msg: Some(msg) }))) => {
+                    ImmediateInbound::Message(msg)
                 }
-                AttemptLink::Live {
-                    lease_id, stream, ..
-                } => match runtime.push_frame_live(lease_id, stream, frame).await {
-                    Ok(sequence) => {
-                        last_frame = sequence;
-                        Ok(down(pb::attempt_down::Msg::Ack(pb::Ack {
-                            up_to_sequence: sequence,
-                            result_bytes: results.total,
-                        })))
+                Poll::Ready(Some(Ok(_))) => ImmediateInbound::Empty,
+                Poll::Ready(None | Some(Err(_))) => ImmediateInbound::Closed,
+                Poll::Pending => ImmediateInbound::Pending,
+            })
+        })
+        .await;
+        let message = match ready {
+            ImmediateInbound::Message(msg) => msg,
+            ImmediateInbound::Empty => continue,
+            ImmediateInbound::Closed => return,
+            ImmediateInbound::Pending => {
+                if let Some(ack) = acks.take_ack(results.total)
+                    && tx.send(Ok(ack)).await.is_err()
+                {
+                    break;
+                }
+                match inbound.next().await {
+                    Some(Ok(pb::AttemptUp { msg: Some(msg) })) => msg,
+                    Some(Ok(_)) => continue,
+                    None | Some(Err(_)) => return,
+                }
+            }
+        };
+        match message {
+            pb::attempt_up::Msg::Open(_) => {
+                let _ = tx
+                    .send(Err(Status::invalid_argument("Open was already received")))
+                    .await;
+                break;
+            }
+            pb::attempt_up::Msg::Frame(frame) => {
+                let charged = frame.data.len() + 64;
+                match &link {
+                    AttemptLink::Replay { .. } => {
+                        acks.record_frame(acks.last_frame.max(frame.sequence), charged);
                     }
-                    Err(error) if error.kind == ErrorKind::StaleLease => {
-                        let _ = tx
-                            .send(Ok(finished(
-                                pb::attempt_finished::Status::Fenced,
-                                error.message(),
-                            )))
-                            .await;
-                        break;
-                    }
-                    Err(error) => Err(error.into()),
-                },
-            },
-            pb::attempt_up::Msg::Result(chunk) => results.push(chunk).map(|()| {
-                down(pb::attempt_down::Msg::Ack(pb::Ack {
-                    up_to_sequence: last_frame,
-                    result_bytes: results.total,
-                }))
-            }),
+                    AttemptLink::Live {
+                        lease_id, stream, ..
+                    } => match runtime.push_frame_live(lease_id, stream, frame).await {
+                        Ok(sequence) => acks.record_frame(sequence, charged),
+                        Err(error) if error.kind == ErrorKind::StaleLease => {
+                            let _ = tx
+                                .send(Ok(finished(
+                                    pb::attempt_finished::Status::Fenced,
+                                    error.message(),
+                                )))
+                                .await;
+                            break;
+                        }
+                        Err(error) => {
+                            let _ = tx.send(Err(error.into())).await;
+                            break;
+                        }
+                    },
+                }
+            }
+            pb::attempt_up::Msg::Result(chunk) => {
+                let charged = chunk.data.len() + 64;
+                if let Err(status) = results.push(chunk) {
+                    let _ = tx.send(Err(status)).await;
+                    break;
+                }
+                acks.record_result(charged);
+            }
             pb::attempt_up::Msg::Finish(finish) => {
                 pending_finish = Some(finish);
                 break;
             }
-        };
-        let failed = reply.is_err();
-        if tx.send(reply).await.is_err() || failed {
+        }
+        if acks.threshold_reached()
+            && let Some(ack) = acks.take_ack(results.total)
+            && tx.send(Ok(ack)).await.is_err()
+        {
             break;
         }
     }
@@ -795,5 +1008,139 @@ pub(crate) async fn receive_uploads<S>(
     drop(tx);
     if drain_on_exit {
         drain(inbound, idle).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runtime::api::{Durability, JobSpec, RuntimeConfig, SubmitRequest};
+
+    #[tokio::test]
+    async fn receive_uploads_coalesces_burst_acks_and_flushes_when_idle() {
+        let runtime = Runtime::start(RuntimeConfig::default()).await.unwrap();
+        let mut session = runtime
+            .open_session(pb::Hello {
+                worker_id: "w-ack".into(),
+                interfaces: vec!["stream".into()],
+                max_concurrency: 2,
+                ..Default::default()
+            })
+            .unwrap();
+        let mut spec = JobSpec::default();
+        spec.demand.interface = "stream".into();
+        spec.policy.durability = Some(Durability::Ephemeral);
+        runtime
+            .submit(SubmitRequest {
+                spec,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let assign = loop {
+            if let pb::server_message::Msg::Assign(assign) =
+                session.messages.recv().await.unwrap().msg.unwrap()
+            {
+                break assign;
+            }
+        };
+        let (link, _) = runtime
+            .open_attempt(&pb::AttemptOpen {
+                lease_id: assign.lease_id,
+                generation: runtime.generation(),
+                resume_after_sequence: 0,
+            })
+            .await
+            .unwrap();
+
+        let (up_tx, up_rx) = mpsc::channel::<Result<pb::AttemptUp, Status>>(128);
+        let (down_tx, mut down_rx) = mpsc::channel::<Result<pb::AttemptDown, Status>>(16);
+        let limits = runtime.config().limits;
+        let task = tokio::spawn(receive_uploads(
+            runtime.clone(),
+            link,
+            tokio_stream::wrappers::ReceiverStream::new(up_rx),
+            down_tx,
+            limits,
+            Duration::from_secs(5),
+            true,
+        ));
+
+        // 1. A single frame followed by idle inbound flushes an Ack immediately.
+        up_tx
+            .send(Ok(pb::AttemptUp {
+                msg: Some(pb::attempt_up::Msg::Frame(pb::Frame {
+                    sequence: 1,
+                    data: Bytes::from(vec![1u8; 1024]),
+                    ..Default::default()
+                })),
+            }))
+            .await
+            .unwrap();
+        let first_ack = tokio::time::timeout(Duration::from_secs(2), down_rx.recv())
+            .await
+            .expect("idle ack in time")
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            first_ack.msg,
+            Some(pb::attempt_down::Msg::Ack(pb::Ack {
+                up_to_sequence: 1,
+                ..
+            }))
+        ));
+
+        // 2. A ready burst of 63 frames + Result + Finish coalesces into <= 2 Acks
+        //    and omits any redundant Ack right before AttemptFinished.
+        for sequence in 2..=64 {
+            up_tx
+                .try_send(Ok(pb::AttemptUp {
+                    msg: Some(pb::attempt_up::Msg::Frame(pb::Frame {
+                        sequence,
+                        data: Bytes::from(vec![2u8; 1024]),
+                        ..Default::default()
+                    })),
+                }))
+                .unwrap();
+        }
+        up_tx
+            .try_send(Ok(pb::AttemptUp {
+                msg: Some(pb::attempt_up::Msg::Result(pb::ResultChunk {
+                    index: 0,
+                    data: Bytes::from_static(b"ok"),
+                    last: true,
+                    ..Default::default()
+                })),
+            }))
+            .unwrap();
+        up_tx
+            .try_send(Ok(pb::AttemptUp {
+                msg: Some(pb::attempt_up::Msg::Finish(pb::Finish {
+                    outcome: Some(pb::finish::Outcome::Succeeded(pb::Succeeded {})),
+                    handler_duration_ms: Some(1),
+                })),
+            }))
+            .unwrap();
+        drop(up_tx);
+
+        let mut acks = Vec::new();
+        let mut saw_finished = false;
+        while let Some(msg) = down_rx.recv().await {
+            match msg.unwrap().msg {
+                Some(pb::attempt_down::Msg::Ack(ack)) => acks.push(ack.up_to_sequence),
+                Some(pb::attempt_down::Msg::Finished(fin)) => {
+                    assert_eq!(fin.status, pb::attempt_finished::Status::Committed as i32);
+                    saw_finished = true;
+                }
+                other => panic!("unexpected down message: {other:?}"),
+            }
+        }
+        assert!(saw_finished);
+        assert!(
+            acks.len() <= 2,
+            "expected 63-frame burst to coalesce to <=2 Acks, got {acks:?}"
+        );
+        task.await.unwrap();
+        runtime.shutdown().await;
     }
 }

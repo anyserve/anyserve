@@ -4,6 +4,7 @@
 )]
 //! Protocol adapter for native clients. State transitions belong to Runtime.
 
+use std::borrow::Cow;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -23,9 +24,9 @@ use crate::grpc_forward::{self, ChannelPool};
 use crate::router::RuntimeRouter;
 use crate::runtime::{Runtime, api};
 
-fn request_namespace<T>(request: &Request<T>) -> Result<String, Status> {
+fn request_namespace<T>(request: &Request<T>) -> Result<Cow<'_, str>, Status> {
     if let Some(principal) = request.extensions().get::<Principal>() {
-        return Ok(principal.namespace.clone());
+        return Ok(Cow::Borrowed(principal.namespace.as_str()));
     }
     match request
         .metadata()
@@ -34,8 +35,8 @@ fn request_namespace<T>(request: &Request<T>) -> Result<String, Status> {
         .map(str::trim)
         .filter(|value| !value.is_empty())
     {
-        Some(ns) => validate_namespace(ns).map(str::to_string),
-        None => Ok(DEFAULT_NAMESPACE.to_string()),
+        Some(ns) => validate_namespace(ns).map(Cow::Borrowed),
+        None => Ok(Cow::Borrowed(DEFAULT_NAMESPACE)),
     }
 }
 
@@ -52,7 +53,7 @@ fn merge_grpc_trace_headers(
 
 enum RouteTarget {
     Local {
-        namespace: String,
+        namespace: Cow<'static, str>,
         runtime: Runtime,
     },
     Forward {
@@ -82,7 +83,13 @@ impl ClientGrpcService {
         &self,
         request: &Request<T>,
     ) -> impl std::future::Future<Output = Result<RouteTarget, Status>> + Send + '_ {
-        let namespace = request_namespace(request);
+        let namespace = request_namespace(request).map(|ns| {
+            if ns == DEFAULT_NAMESPACE {
+                Cow::Borrowed(DEFAULT_NAMESPACE)
+            } else {
+                Cow::Owned(ns.into_owned())
+            }
+        });
         let has_hop = grpc_forward::has_forward_hop(request.metadata());
         async move {
             let namespace = namespace?;
@@ -105,7 +112,7 @@ impl ClientGrpcService {
     where
         Fwd: FnOnce(ClientClient<Channel>, Request<Req>) -> FwdFut,
         FwdFut: std::future::Future<Output = Result<Response<Resp>, Status>>,
-        Loc: FnOnce(Runtime, String, Request<Req>) -> LocFut,
+        Loc: FnOnce(Runtime, Cow<'static, str>, Request<Req>) -> LocFut,
         LocFut: std::future::Future<Output = Result<Resp, Status>>,
     {
         match self.route(&request).await? {
@@ -120,14 +127,13 @@ impl ClientGrpcService {
     }
 }
 
-type EventStream = Pin<Box<dyn Stream<Item = Result<pb::ExecutionEvent, Status>> + Send>>;
+type BoxedEventStream = Pin<Box<dyn Stream<Item = Result<pb::ExecutionEvent, Status>> + Send>>;
 
 pin_project! {
     /// Direct `Stream` for non-streaming-input invocations without expiring
     /// bearer credentials: avoids `async_stream` and `tokio::select!` overhead
     /// per output frame while preserving `CancelOnDrop` and unexpected-input checks.
     struct DirectInvokeStream {
-        #[pin]
         execution: api::Execution,
         incoming: Option<Streaming<pb::InvokeRequest>>,
         done: bool,
@@ -160,13 +166,13 @@ impl Stream for DirectInvokeStream {
                 Poll::Pending => {}
             }
         }
-        match this.execution.poll_next(cx) {
+        match this.execution.poll_next_proto(cx) {
             Poll::Pending => Poll::Pending,
             Poll::Ready(Some(Ok(event))) => {
-                if matches!(event.kind, api::EventKind::Finished { .. }) {
+                if matches!(event.event, Some(pb::execution_event::Event::Finished(_))) {
                     *this.done = true;
                 }
-                Poll::Ready(Some(Ok(event_to_proto(event))))
+                Poll::Ready(Some(Ok(event)))
             }
             Poll::Ready(Some(Err(err))) => {
                 *this.done = true;
@@ -178,6 +184,81 @@ impl Stream for DirectInvokeStream {
                     "execution ended without a terminal event",
                 ))))
             }
+        }
+    }
+}
+
+pin_project! {
+    #[project = InvokeResponseProj]
+    enum InvokeResponseInner {
+        Direct {
+            #[pin]
+            stream: DirectInvokeStream,
+        },
+        Forwarded {
+            #[pin]
+            stream: Streaming<pb::ExecutionEvent>,
+        },
+        Boxed {
+            #[pin]
+            stream: BoxedEventStream,
+        },
+    }
+}
+
+pin_project! {
+    pub struct InvokeResponseStream {
+        #[pin]
+        inner: InvokeResponseInner,
+    }
+}
+
+impl Stream for InvokeResponseStream {
+    type Item = Result<pb::ExecutionEvent, Status>;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        match self.project().inner.project() {
+            InvokeResponseProj::Direct { stream } => stream.poll_next(cx),
+            InvokeResponseProj::Forwarded { stream } => stream.poll_next(cx),
+            InvokeResponseProj::Boxed { stream } => stream.poll_next(cx),
+        }
+    }
+}
+
+pin_project! {
+    #[project = WatchResponseProj]
+    enum WatchResponseInner {
+        Direct {
+            stream: api::EventStream,
+        },
+        Forwarded {
+            #[pin]
+            stream: Streaming<pb::ExecutionEvent>,
+        },
+        Boxed {
+            #[pin]
+            stream: BoxedEventStream,
+        },
+    }
+}
+
+pin_project! {
+    pub struct WatchResponseStream {
+        #[pin]
+        inner: WatchResponseInner,
+    }
+}
+
+impl Stream for WatchResponseStream {
+    type Item = Result<pb::ExecutionEvent, Status>;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        match self.project().inner.project() {
+            WatchResponseProj::Direct { stream } => stream
+                .poll_next_proto(cx)
+                .map(|opt| opt.map(|res| res.map_err(Status::from))),
+            WatchResponseProj::Forwarded { stream } => stream.poll_next(cx),
+            WatchResponseProj::Boxed { stream } => stream.poll_next(cx),
         }
     }
 }
@@ -200,7 +281,7 @@ impl Client for ClientGrpcService {
         .await
     }
 
-    type InvokeStream = EventStream;
+    type InvokeStream = InvokeResponseStream;
     async fn invoke(
         &self,
         request: Request<Streaming<pb::InvokeRequest>>,
@@ -216,7 +297,11 @@ impl Client for ClientGrpcService {
                         .invoke(grpc_forward::forward_stream(request, true))
                         .await,
                 )?;
-                return Ok(Response::new(Box::pin(response.into_inner())));
+                return Ok(Response::new(InvokeResponseStream {
+                    inner: InvokeResponseInner::Forwarded {
+                        stream: response.into_inner(),
+                    },
+                }));
             }
             RouteTarget::Local { namespace, runtime } => (namespace, runtime),
         };
@@ -224,7 +309,7 @@ impl Client for ClientGrpcService {
         let auth = request.extensions().get::<Arc<AuthPolicy>>().cloned();
         let (headers, _, mut incoming) = request.into_parts();
         let timeout = runtime.config().heartbeat_timeout;
-        let first = tokio::time::timeout(timeout, incoming.message())
+        let first = crate::worker_service::next_message_with_timeout(&mut incoming, timeout)
             .await
             .map_err(|_| Status::deadline_exceeded("no invocation Start received"))?;
         let mut start = match first?.and_then(|message| message.msg) {
@@ -246,11 +331,15 @@ impl Client for ClientGrpcService {
                 .as_ref()
                 .is_some_and(|p| p.jti.is_some() || p.exp.is_some());
         if input.is_none() && !has_credential_expiry {
-            return Ok(Response::new(Box::pin(DirectInvokeStream {
-                execution,
-                incoming: Some(incoming),
-                done: false,
-            })));
+            return Ok(Response::new(InvokeResponseStream {
+                inner: InvokeResponseInner::Direct {
+                    stream: DirectInvokeStream {
+                        execution,
+                        incoming: Some(incoming),
+                        done: false,
+                    },
+                },
+            }));
         }
         let stream = async_stream::try_stream! {
             // Execution owns the cancellation guard. Its Drop runs even if the
@@ -289,10 +378,14 @@ impl Client for ClientGrpcService {
                 }
             }
         };
-        Ok(Response::new(Box::pin(stream)))
+        Ok(Response::new(InvokeResponseStream {
+            inner: InvokeResponseInner::Boxed {
+                stream: Box::pin(stream),
+            },
+        }))
     }
 
-    type WatchStream = EventStream;
+    type WatchStream = WatchResponseStream;
     async fn watch(
         &self,
         request: Request<pb::WatchRequest>,
@@ -306,7 +399,11 @@ impl Client for ClientGrpcService {
                     &endpoint,
                     client.watch(grpc_forward::forwarded_request(request)).await,
                 )?;
-                return Ok(Response::new(Box::pin(response.into_inner())));
+                return Ok(Response::new(WatchResponseStream {
+                    inner: WatchResponseInner::Forwarded {
+                        stream: response.into_inner(),
+                    },
+                }));
             }
             RouteTarget::Local { namespace, runtime } => (namespace, runtime),
         };
@@ -342,11 +439,15 @@ impl Client for ClientGrpcService {
                     }
                 }
             };
-            return Ok(Response::new(Box::pin(stream)));
+            return Ok(Response::new(WatchResponseStream {
+                inner: WatchResponseInner::Boxed {
+                    stream: Box::pin(stream),
+                },
+            }));
         }
-        Ok(Response::new(Box::pin(events.map(|event| {
-            event.map(event_to_proto).map_err(Status::from)
-        }))))
+        Ok(Response::new(WatchResponseStream {
+            inner: WatchResponseInner::Direct { stream: events },
+        }))
     }
 
     async fn get_job(
@@ -392,9 +493,11 @@ impl Client for ClientGrpcService {
 
 pub(crate) async fn submit_request(
     runtime: &Runtime,
-    namespace: String,
+    namespace: impl Into<Cow<'static, str>>,
     request: pb::SubmitRequest,
 ) -> Result<pb::SubmitResponse, Status> {
+    let namespace = namespace.into();
+    let namespace = (namespace.as_ref() != DEFAULT_NAMESPACE).then(|| namespace.into_owned());
     let conflict = match pb::ConflictPolicy::try_from(request.conflict_policy) {
         Ok(pb::ConflictPolicy::Fail) => api::ConflictPolicy::Fail,
         Ok(pb::ConflictPolicy::UseExisting | pb::ConflictPolicy::Unspecified) => {
@@ -405,7 +508,7 @@ pub(crate) async fn submit_request(
     let result = runtime
         .submit(api::SubmitRequest {
             job_id: nonempty(request.job_id),
-            namespace: Some(namespace),
+            namespace,
             conflict,
             spec: spec_from_proto(
                 request
@@ -422,12 +525,14 @@ pub(crate) async fn submit_request(
 
 pub(crate) async fn start_invoke(
     runtime: &Runtime,
-    namespace: String,
+    namespace: impl Into<Cow<'static, str>>,
     start: pb::InvokeStart,
 ) -> Result<api::Execution, Status> {
+    let namespace = namespace.into();
+    let namespace = (namespace.as_ref() != DEFAULT_NAMESPACE).then(|| namespace.into_owned());
     Ok(runtime
         .invoke(api::InvokeRequest {
-            namespace: Some(namespace),
+            namespace,
             spec: spec_from_proto(
                 start
                     .spec
@@ -468,7 +573,7 @@ pub(crate) async fn cancel_request(
 
 pub(crate) async fn list_jobs_request(
     runtime: &Runtime,
-    namespace: String,
+    namespace: impl Into<Cow<'static, str>>,
     request: pb::ListJobsRequest,
 ) -> Result<pb::ListJobsResponse, Status> {
     let states = request
@@ -482,7 +587,7 @@ pub(crate) async fn list_jobs_request(
             limit: request.limit as usize,
             page_token: nonempty(request.page_token),
             interface: None,
-            namespace: Some(namespace),
+            namespace: Some(namespace.into().into_owned()),
         })
         .await?;
     Ok(pb::ListJobsResponse {
@@ -668,7 +773,7 @@ pub fn error_to_proto(error: api::ErrorInfo) -> pb::ErrorInfo {
         retryable: error.retryable,
     }
 }
-fn state_to_proto(state: api::JobState) -> i32 {
+pub(crate) fn state_to_proto(state: api::JobState) -> i32 {
     (match state {
         api::JobState::Queued => pb::JobState::Queued,
         api::JobState::Running => pb::JobState::Running,

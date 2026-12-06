@@ -346,17 +346,52 @@ pub enum EventKind {
     },
 }
 
+enum EventStreamInner {
+    Live(super::LogFollowStream),
+    Cold(Pin<Box<dyn Stream<Item = Result<ExecutionEvent, RuntimeError>> + Send>>),
+}
+
 /// A stream of job events that ends after `Finished`.
 pub struct EventStream {
-    inner: Pin<Box<dyn Stream<Item = Result<ExecutionEvent, RuntimeError>> + Send>>,
+    inner: EventStreamInner,
 }
 
 impl EventStream {
-    pub(crate) fn new(
+    pub(crate) fn live(inner: super::LogFollowStream) -> Self {
+        Self {
+            inner: EventStreamInner::Live(inner),
+        }
+    }
+
+    pub(crate) fn cold(
         inner: impl Stream<Item = Result<ExecutionEvent, RuntimeError>> + Send + 'static,
     ) -> Self {
         Self {
-            inner: Box::pin(inner),
+            inner: EventStreamInner::Cold(Box::pin(inner)),
+        }
+    }
+
+    pub(crate) fn poll_next_proto(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<anyserve_proto::v2::ExecutionEvent, RuntimeError>>> {
+        match &mut self.inner {
+            EventStreamInner::Live(live) => match live.poll_next_entry(cx) {
+                Poll::Pending => Poll::Pending,
+                Poll::Ready(None) => Poll::Ready(None),
+                Poll::Ready(Some(Err(err))) => Poll::Ready(Some(Err(err))),
+                Poll::Ready(Some(Ok(entry))) => {
+                    Poll::Ready(Some(Ok(entry.into_proto(live.job_id()))))
+                }
+            },
+            EventStreamInner::Cold(cold) => match cold.as_mut().poll_next(cx) {
+                Poll::Pending => Poll::Pending,
+                Poll::Ready(None) => Poll::Ready(None),
+                Poll::Ready(Some(Err(err))) => Poll::Ready(Some(Err(err))),
+                Poll::Ready(Some(Ok(event))) => {
+                    Poll::Ready(Some(Ok(crate::client_service::event_to_proto(event))))
+                }
+            },
         }
     }
 }
@@ -365,7 +400,10 @@ impl Stream for EventStream {
     type Item = Result<ExecutionEvent, RuntimeError>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        self.inner.as_mut().poll_next(cx)
+        match &mut self.inner {
+            EventStreamInner::Live(live) => Pin::new(live).poll_next(cx),
+            EventStreamInner::Cold(cold) => cold.as_mut().poll_next(cx),
+        }
     }
 }
 
@@ -387,6 +425,13 @@ impl Execution {
     /// was taken.
     pub fn take_input(&mut self) -> Option<InputSink> {
         self.input.take()
+    }
+
+    pub(crate) fn poll_next_proto(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<anyserve_proto::v2::ExecutionEvent, RuntimeError>>> {
+        self.events.poll_next_proto(cx)
     }
 }
 

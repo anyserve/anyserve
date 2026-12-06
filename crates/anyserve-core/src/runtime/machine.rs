@@ -5,7 +5,7 @@
 //! runtime, never through the RPC that caused them.
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -1853,11 +1853,11 @@ impl Inner {
         }
         // A finished ephemeral job keeps only its outcome, as a durable job read
         // back from the journal does, once its current readers are done.
-        let mut compacted = if job.durability == Durability::Ephemeral {
+        let compacted = if job.durability == Durability::Ephemeral {
             job.log.finish_ephemeral()
         } else {
             job.log.set_primary(false);
-            Vec::new()
+            VecDeque::new()
         };
         job.output_bytes = output_bytes;
         let mut waiters = std::mem::take(&mut job.waiters);
@@ -1867,7 +1867,9 @@ impl Inner {
         }
         let job_index_id = Arc::clone(&job.index_id);
         job.input_permit = None;
-        st.released.events.append(&mut compacted);
+        if !compacted.is_empty() {
+            st.released.events.push(compacted);
+        }
         if let Some(full_spec) = full_spec {
             st.released.specs.push(full_spec);
         }

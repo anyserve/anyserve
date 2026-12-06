@@ -11,10 +11,10 @@ use parking_lot::Mutex;
 use tokio::sync::{mpsc, oneshot};
 
 use super::api::{
-    Capacity, Durability, ErrorInfo, ExecutionEvent, JobSpec, JobState, JobView, Metadata, Object,
-    WorkerLoad, WorkerRecord, WorkerView,
+    Capacity, Durability, ErrorInfo, JobSpec, JobState, JobView, Metadata, Object, WorkerLoad,
+    WorkerRecord, WorkerView,
 };
-use super::events::{JobLog, Permit};
+use super::events::{JobLog, LogEntry, Permit};
 use super::index::JobIndex;
 use super::input::InputLog;
 use crate::error::RuntimeError;
@@ -598,7 +598,7 @@ pub(crate) fn offline_worker_view(record: &WorkerRecord) -> WorkerView {
 #[derive(Default)]
 pub(crate) struct Released {
     pub jobs: Vec<Job>,
-    pub events: Vec<ExecutionEvent>,
+    pub events: Vec<VecDeque<LogEntry>>,
     /// Full specifications of jobs that just ended; their inputs go with them.
     pub specs: Vec<Arc<JobSpec>>,
     pub outputs: Vec<Vec<Object>>,

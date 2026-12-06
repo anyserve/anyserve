@@ -3,16 +3,18 @@
 
 use std::collections::VecDeque;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::task::Waker;
 
+use anyserve_proto::v2 as pb;
 use bytes::Bytes;
 use parking_lot::{Mutex, MutexGuard};
 use tokio::sync::Notify;
-use tokio::sync::futures::{Notified, OwnedNotified};
+use tokio::sync::futures::Notified;
 
-use super::api::{EventKind, ExecutionEvent, Metadata, metadata_bytes};
-
-use std::sync::atomic::AtomicU64;
+use super::api::{
+    ErrorInfo, EventKind, ExecutionEvent, JobState, Metadata, Object, metadata_bytes,
+};
 
 /// A byte budget shared by many owners; reservations never exceed the limit
 /// unless forced.
@@ -29,19 +31,31 @@ impl ByteBudget {
         }
     }
 
+    pub(crate) fn limit(&self) -> u64 {
+        self.limit
+    }
+
     pub(crate) fn used(&self) -> u64 {
         self.used.load(Ordering::Relaxed)
     }
 
     /// Reserves `bytes` only if they fit under the limit.
-    #[allow(deprecated, reason = "AtomicU64::try_update is still unstable")]
     pub(crate) fn try_reserve(&self, bytes: usize) -> bool {
-        self.used
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
-                let next = used.checked_add(bytes as u64)?;
-                (next <= self.limit).then_some(next)
-            })
-            .is_ok()
+        let delta = bytes as u64;
+        if delta == 0 {
+            return true;
+        }
+        if delta > self.limit {
+            return false;
+        }
+        let prev = self.used.fetch_add(delta, Ordering::AcqRel);
+        match prev.checked_add(delta) {
+            Some(next) if next <= self.limit => true,
+            _ => {
+                self.used.fetch_sub(delta, Ordering::AcqRel);
+                false
+            }
+        }
     }
 
     /// Reserves `bytes` regardless of the limit.
@@ -117,11 +131,257 @@ pub(crate) fn budgeted_bytes(data: Bytes, permit: Permit) -> Bytes {
     })
 }
 
+#[derive(Clone)]
+pub(crate) struct OutputWithMeta {
+    data: Bytes,
+    metadata: Metadata,
+    meta_bytes: usize,
+    progress: bool,
+}
+
+#[derive(Clone)]
+pub(crate) struct AttemptRestartedData {
+    previous_attempt_id: String,
+    reason: ErrorInfo,
+}
+
+#[derive(Clone)]
+pub(crate) struct FinishedData {
+    state: JobState,
+    outputs: Vec<Object>,
+    error: Option<ErrorInfo>,
+    handler_duration_ms: Option<u64>,
+}
+
+#[derive(Clone)]
+pub(crate) enum CompactEventKind {
+    Accepted,
+    Assigned {
+        worker_id: Arc<str>,
+        attempt_number: u32,
+    },
+    Output(Bytes),
+    Progress(Bytes),
+    OutputWithMeta(Box<OutputWithMeta>),
+    AttemptRestarted(Box<AttemptRestartedData>),
+    Finished(Box<FinishedData>),
+}
+
+impl CompactEventKind {
+    fn from_event_kind(kind: EventKind) -> Self {
+        match kind {
+            EventKind::Accepted => Self::Accepted,
+            EventKind::Assigned {
+                worker_id,
+                attempt_number,
+            } => Self::Assigned {
+                worker_id: Arc::from(worker_id),
+                attempt_number,
+            },
+            EventKind::Output {
+                data,
+                metadata,
+                progress,
+            } => Self::from_output(data, metadata, progress),
+            EventKind::AttemptRestarted {
+                previous_attempt_id,
+                reason,
+            } => Self::AttemptRestarted(Box::new(AttemptRestartedData {
+                previous_attempt_id,
+                reason,
+            })),
+            EventKind::Finished {
+                state,
+                outputs,
+                error,
+                handler_duration_ms,
+            } => Self::Finished(Box::new(FinishedData {
+                state,
+                outputs,
+                error,
+                handler_duration_ms,
+            })),
+        }
+    }
+
+    fn from_output(data: Bytes, metadata: Metadata, progress: bool) -> Self {
+        if metadata.is_empty() {
+            if progress {
+                Self::Progress(data)
+            } else {
+                Self::Output(data)
+            }
+        } else {
+            let meta_bytes = metadata_bytes(&metadata);
+            Self::OutputWithMeta(Box::new(OutputWithMeta {
+                data,
+                metadata,
+                meta_bytes,
+                progress,
+            }))
+        }
+    }
+}
+
+/// Compact internal event entry stored inside `JobLog`.
+#[derive(Clone)]
+pub(crate) struct LogEntry {
+    pub(crate) sequence: u64,
+    pub(crate) at_ms: u64,
+    pub(crate) attempt_id: Option<Arc<str>>,
+    pub(crate) kind: CompactEventKind,
+}
+
+const _: () = assert!(std::mem::size_of::<LogEntry>() <= 72);
+
+impl LogEntry {
+    pub(crate) fn is_finished(&self) -> bool {
+        matches!(self.kind, CompactEventKind::Finished(_))
+    }
+
+    pub(crate) fn accounted_bytes(&self) -> usize {
+        match &self.kind {
+            CompactEventKind::Output(data) | CompactEventKind::Progress(data) => {
+                EVENT_OVERHEAD + data.len()
+            }
+            CompactEventKind::OutputWithMeta(out) => {
+                EVENT_OVERHEAD + out.data.len() + out.meta_bytes
+            }
+            CompactEventKind::Accepted
+            | CompactEventKind::Assigned { .. }
+            | CompactEventKind::AttemptRestarted(_)
+            | CompactEventKind::Finished(_) => EVENT_OVERHEAD,
+        }
+    }
+
+    pub(crate) fn into_execution_event(self, job_id: &str) -> ExecutionEvent {
+        let kind = match self.kind {
+            CompactEventKind::Accepted => EventKind::Accepted,
+            CompactEventKind::Assigned {
+                worker_id,
+                attempt_number,
+            } => EventKind::Assigned {
+                worker_id: worker_id.to_string(),
+                attempt_number,
+            },
+            CompactEventKind::Output(data) => EventKind::Output {
+                data,
+                metadata: Metadata::new(),
+                progress: false,
+            },
+            CompactEventKind::Progress(data) => EventKind::Output {
+                data,
+                metadata: Metadata::new(),
+                progress: true,
+            },
+            CompactEventKind::OutputWithMeta(out) => EventKind::Output {
+                data: out.data,
+                metadata: out.metadata,
+                progress: out.progress,
+            },
+            CompactEventKind::AttemptRestarted(restarted) => EventKind::AttemptRestarted {
+                previous_attempt_id: restarted.previous_attempt_id,
+                reason: restarted.reason,
+            },
+            CompactEventKind::Finished(finished) => EventKind::Finished {
+                state: finished.state,
+                outputs: finished.outputs,
+                error: finished.error,
+                handler_duration_ms: finished.handler_duration_ms,
+            },
+        };
+        ExecutionEvent {
+            job_id: job_id.to_owned(),
+            sequence: self.sequence,
+            attempt_id: self.attempt_id.map(|id| id.to_string()),
+            at_ms: self.at_ms,
+            kind,
+        }
+    }
+
+    pub(crate) fn into_proto(self, job_id: &str) -> pb::ExecutionEvent {
+        let event = match self.kind {
+            CompactEventKind::Accepted => pb::execution_event::Event::Accepted(pb::Accepted {}),
+            CompactEventKind::Assigned {
+                worker_id,
+                attempt_number,
+            } => pb::execution_event::Event::Assigned(pb::Assigned {
+                worker_id: worker_id.to_string(),
+                attempt_number,
+            }),
+            CompactEventKind::Output(data) => pb::execution_event::Event::Output(pb::Output {
+                data,
+                metadata: std::collections::HashMap::new(),
+                progress: false,
+            }),
+            CompactEventKind::Progress(data) => pb::execution_event::Event::Output(pb::Output {
+                data,
+                metadata: std::collections::HashMap::new(),
+                progress: true,
+            }),
+            CompactEventKind::OutputWithMeta(out) => {
+                pb::execution_event::Event::Output(pb::Output {
+                    data: out.data,
+                    metadata: out.metadata.into_iter().collect(),
+                    progress: out.progress,
+                })
+            }
+            CompactEventKind::AttemptRestarted(restarted) => {
+                pb::execution_event::Event::AttemptRestarted(pb::AttemptRestarted {
+                    previous_attempt_id: restarted.previous_attempt_id,
+                    reason: Some(crate::client_service::error_to_proto(restarted.reason)),
+                })
+            }
+            CompactEventKind::Finished(finished) => {
+                pb::execution_event::Event::Finished(pb::ExecutionFinished {
+                    state: crate::client_service::state_to_proto(finished.state),
+                    outputs: finished
+                        .outputs
+                        .into_iter()
+                        .map(crate::client_service::object_to_proto)
+                        .collect(),
+                    error: finished.error.map(crate::client_service::error_to_proto),
+                })
+            }
+        };
+        pb::ExecutionEvent {
+            job_id: job_id.to_owned(),
+            sequence: self.sequence,
+            attempt_id: self.attempt_id.map(|id| id.to_string()).unwrap_or_default(),
+            at_ms: self.at_ms,
+            event: Some(event),
+        }
+    }
+}
+
+/// Follower wakers extracted under `JobLog::inner` to wake after locks drop.
+#[must_use]
+pub(crate) struct PendingWakers {
+    first: Option<Waker>,
+    extra: Vec<Waker>,
+}
+
+impl PendingWakers {
+    fn empty() -> Self {
+        Self {
+            first: None,
+            extra: Vec::new(),
+        }
+    }
+
+    pub(crate) fn wake(self) {
+        if let Some(waker) = self.first {
+            waker.wake();
+        }
+        for waker in self.extra {
+            waker.wake();
+        }
+    }
+}
+
 pub(crate) struct JobLog {
-    job_id: String,
+    job_id: Arc<str>,
     inner: Mutex<LogInner>,
-    /// Wakes followers when new events are appended.
-    changed: Arc<Notify>,
     /// Number of active `LogSubscription` followers.
     followers: AtomicUsize,
     /// Wakes back-pressured writers when the primary consumer makes progress or disconnects.
@@ -142,16 +402,11 @@ pub(crate) struct LogSubscription {
     pub(crate) log: Arc<JobLog>,
 }
 
-impl LogSubscription {
-    pub(crate) fn notified(&self) -> OwnedNotified {
-        Arc::clone(&self.log.changed).notified_owned()
-    }
-}
-
 impl Drop for LogSubscription {
     fn drop(&mut self) {
         self.log.followers.fetch_sub(1, Ordering::AcqRel);
-        self.log.compact_if_unfollowed();
+        let dropped = self.log.compact_if_unfollowed();
+        drop(dropped);
     }
 }
 
@@ -167,14 +422,21 @@ impl Drop for ConsumedWaiter<'_> {
 }
 
 struct LogInner {
-    events: VecDeque<(ExecutionEvent, usize)>,
+    events: VecDeque<LogEntry>,
+    /// Single retained terminal `Finished` entry after full compaction, so
+    /// compacted logs hold zero `VecDeque` heap capacity.
+    terminal: Option<LogEntry>,
     /// Pre-`Finished` lifecycle events (`Accepted`, `Assigned`, `AttemptRestarted`),
     /// retained separately from the compactable output stream so management inspection
     /// (e.g. Console Execution Waterfall) still reconstructs attempts and retry gaps
     /// after `compact_finished` frees streaming output chunks. Bounded to
     /// `<= 2 * max_attempts_limit + 1` tiny structs with zero payload bytes.
-    lifecycle: Vec<ExecutionEvent>,
+    lifecycle: Vec<LogEntry>,
     bytes: usize,
+    /// Chunked global budget credit held locally by this live log to avoid
+    /// per-frame atomic contention; always returned on finish, compaction,
+    /// failed reservation, or drop.
+    local_budget_credit: usize,
     last_sequence: u64,
     /// Highest sequence no longer readable; 0 when nothing was dropped.
     evicted_through: u64,
@@ -184,6 +446,45 @@ struct LogInner {
     aborted: Option<String>,
     /// Set while a streamed consumer must see every output event.
     primary: Option<u64>,
+    /// Cached `attempt_id` shared across frames of the same attempt.
+    last_attempt_id: Option<Arc<str>>,
+    /// Waiting follower waker (fast path for a single follower).
+    waker: Option<Waker>,
+    /// Overflow follower wakers when more than one follower waits concurrently.
+    extra_wakers: Vec<Waker>,
+}
+
+impl LogInner {
+    fn intern_attempt_id(&mut self, attempt_id: &str) -> Arc<str> {
+        if let Some(cached) = &self.last_attempt_id
+            && cached.as_ref() == attempt_id
+        {
+            return Arc::clone(cached);
+        }
+        let arc: Arc<str> = Arc::from(attempt_id);
+        self.last_attempt_id = Some(Arc::clone(&arc));
+        arc
+    }
+
+    fn take_wakers(&mut self) -> PendingWakers {
+        PendingWakers {
+            first: self.waker.take(),
+            extra: std::mem::take(&mut self.extra_wakers),
+        }
+    }
+
+    fn register_waker(&mut self, waker: &Waker, single_follower: bool) {
+        match &mut self.waker {
+            None => self.waker = Some(waker.clone()),
+            Some(existing) if existing.will_wake(waker) => {}
+            Some(existing) if single_follower => existing.clone_from(waker),
+            Some(_) => {
+                if !self.extra_wakers.iter().any(|w| w.will_wake(waker)) {
+                    self.extra_wakers.push(waker.clone());
+                }
+            }
+        }
+    }
 }
 
 /// Error reading events from a `JobLog`.
@@ -207,6 +508,8 @@ pub(crate) enum LogFull {
 }
 
 const EVENT_OVERHEAD: usize = 96;
+const BUDGET_CHUNK_BYTES: usize = 16 * 1024;
+const BUDGET_BATCH_MIN_LIMIT: u64 = 256 * 1024;
 
 impl JobLog {
     pub(crate) fn new(
@@ -217,18 +520,22 @@ impl JobLog {
         budget: Arc<ByteBudget>,
     ) -> Self {
         Self {
-            job_id,
+            job_id: Arc::from(job_id),
             inner: Mutex::new(LogInner {
                 events: VecDeque::new(),
+                terminal: None,
                 lifecycle: Vec::new(),
                 bytes: 0,
+                local_budget_credit: 0,
                 last_sequence: base_sequence,
                 evicted_through: 0,
                 finished: false,
                 aborted: None,
                 primary: None,
+                last_attempt_id: None,
+                waker: None,
+                extra_wakers: Vec::new(),
             }),
-            changed: Arc::new(Notify::new()),
             followers: AtomicUsize::new(0),
             consumed: Notify::new(),
             consumed_waiters: AtomicUsize::new(0),
@@ -257,40 +564,44 @@ impl JobLog {
         if !budget.try_reserve(total) {
             budget.force_reserve(total);
         }
-        let accepted = ExecutionEvent {
-            job_id: job_id.clone(),
+        let attempt_id: Arc<str> = Arc::from(attempt_id);
+        let worker_id: Arc<str> = Arc::from(worker_id);
+        let accepted = LogEntry {
             sequence: base_sequence + 1,
+            at_ms,
             attempt_id: None,
-            at_ms,
-            kind: EventKind::Accepted,
+            kind: CompactEventKind::Accepted,
         };
-        let assigned = ExecutionEvent {
-            job_id: job_id.clone(),
+        let assigned = LogEntry {
             sequence: base_sequence + 2,
-            attempt_id: Some(attempt_id),
             at_ms,
-            kind: EventKind::Assigned {
+            attempt_id: Some(Arc::clone(&attempt_id)),
+            kind: CompactEventKind::Assigned {
                 worker_id,
                 attempt_number: 1,
             },
         };
         let mut events = VecDeque::with_capacity(4);
-        events.push_back((accepted.clone(), EVENT_OVERHEAD));
-        events.push_back((assigned.clone(), EVENT_OVERHEAD));
+        events.push_back(accepted.clone());
+        events.push_back(assigned.clone());
         let lifecycle = vec![accepted, assigned];
         let log = Arc::new(Self {
-            job_id,
+            job_id: Arc::from(job_id),
             inner: Mutex::new(LogInner {
                 events,
+                terminal: None,
                 lifecycle,
                 bytes: total,
+                local_budget_credit: 0,
                 last_sequence: base_sequence + 2,
                 evicted_through: 0,
                 finished: false,
                 aborted: None,
                 primary: Some(0),
+                last_attempt_id: Some(attempt_id),
+                waker: None,
+                extra_wakers: Vec::new(),
             }),
-            changed: Arc::new(Notify::new()),
             followers: AtomicUsize::new(1),
             consumed: Notify::new(),
             consumed_waiters: AtomicUsize::new(0),
@@ -305,6 +616,10 @@ impl JobLog {
         (log, sub)
     }
 
+    pub(crate) fn job_id(&self) -> &str {
+        &self.job_id
+    }
+
     fn notify_consumed(&self) {
         if self.consumed_waiters.load(Ordering::Acquire) > 0 {
             self.consumed.notify_waiters();
@@ -314,7 +629,7 @@ impl JobLog {
     /// Marks every sequence up to the log's base as unreadable.
     pub(crate) fn mark_lost_before_base(&self) {
         let mut inner = self.lock();
-        if inner.events.is_empty() {
+        if inner.events.is_empty() && inner.terminal.is_none() {
             inner.evicted_through = inner.last_sequence;
         }
     }
@@ -323,12 +638,52 @@ impl JobLog {
         self.inner.lock()
     }
 
-    fn evict_front(&self, inner: &mut LogInner) -> ExecutionEvent {
-        let (event, size) = inner.events.pop_front().expect("front exists");
+    fn flush_credit(&self, inner: &mut LogInner) {
+        let credit = std::mem::take(&mut inner.local_budget_credit);
+        if credit > 0 {
+            self.budget.release(credit);
+        }
+    }
+
+    fn try_reserve_budget(&self, inner: &mut LogInner, needed: usize, allow_batch: bool) -> bool {
+        let batching = allow_batch && self.budget.limit() >= BUDGET_BATCH_MIN_LIMIT;
+        if inner.local_budget_credit >= needed {
+            inner.local_budget_credit -= needed;
+            if !batching {
+                self.flush_credit(inner);
+            } else if inner.local_budget_credit > BUDGET_CHUNK_BYTES {
+                let excess = inner.local_budget_credit - BUDGET_CHUNK_BYTES;
+                inner.local_budget_credit = BUDGET_CHUNK_BYTES;
+                self.budget.release(excess);
+            }
+            return true;
+        }
+        let deficit = needed - inner.local_budget_credit;
+        if batching {
+            let max_chunk = (self.budget.limit() / 4).min(self.max_bytes as u64) as usize;
+            let chunk = deficit.max(BUDGET_CHUNK_BYTES).min(max_chunk.max(deficit));
+            if self.budget.try_reserve(chunk) {
+                inner.local_budget_credit = chunk - deficit;
+                return true;
+            }
+            if chunk == deficit {
+                return false;
+            }
+        }
+        if self.budget.try_reserve(deficit) {
+            inner.local_budget_credit = 0;
+            return true;
+        }
+        false
+    }
+
+    fn evict_front_to_credit(inner: &mut LogInner) -> LogEntry {
+        let entry = inner.events.pop_front().expect("front exists");
+        let size = entry.accounted_bytes();
         inner.bytes -= size;
-        self.budget.release(size);
-        inner.evicted_through = event.sequence;
-        event
+        inner.local_budget_credit += size;
+        inner.evicted_through = entry.sequence;
+        entry
     }
 
     /// Whether the front event may be dropped: always without a primary
@@ -337,31 +692,32 @@ impl JobLog {
         match (inner.events.front(), inner.primary) {
             (None, _) => false,
             (Some(_), None) => true,
-            (Some((front, _)), Some(consumed)) => front.sequence <= consumed,
+            (Some(front), Some(consumed)) => front.sequence <= consumed,
         }
     }
 
     /// Drops evictable events until `needed` more bytes fit this log and the
     /// shared budget, then reserves them. Returns false without reserving when
     /// they cannot fit.
-    fn reserve(&self, inner: &mut LogInner, needed: usize) -> bool {
+    fn reserve(&self, inner: &mut LogInner, needed: usize, allow_batch: bool) -> bool {
         loop {
             let over_local = inner.events.len() >= self.max_events
                 || inner.bytes.saturating_add(needed) > self.max_bytes;
-            if !over_local && self.budget.try_reserve(needed) {
+            if !over_local && self.try_reserve_budget(inner, needed, allow_batch) {
                 return true;
             }
             if !Self::front_evictable(inner) {
+                self.flush_credit(inner);
                 return false;
             }
-            self.evict_front(inner);
+            Self::evict_front_to_credit(inner);
         }
     }
 
-    fn push(&self, inner: &mut LogInner, event: ExecutionEvent, size: usize) {
-        inner.last_sequence = event.sequence;
+    fn push(&self, inner: &mut LogInner, entry: LogEntry, size: usize) {
+        inner.last_sequence = entry.sequence;
         inner.bytes += size;
-        inner.events.push_back((event, size));
+        inner.events.push_back(entry);
     }
 
     /// Appends a lifecycle event (Accepted, Assigned, AttemptRestarted,
@@ -375,35 +731,45 @@ impl JobLog {
     /// defaults, under the default `max_event_bytes`. Pre-`Finished` events are
     /// also cloned into `inner.lifecycle` (kept outside `event_bytes` compaction
     /// so inspection still reconstructs attempts after `compact_finished`), which
-    /// adds at most `2M` tiny zero-payload `ExecutionEvent` structs per retained
+    /// adds at most `2M` tiny zero-payload `LogEntry` structs per retained
     /// job (`<= (max_pending_jobs + max_terminal_jobs) × 2M` structs total).
     /// Outputs carried by `Finished` share their buffers with the job's result,
     /// which the result budget covers.
     pub(crate) fn append(&self, attempt_id: Option<String>, kind: EventKind, at_ms: u64) -> u64 {
-        let mut inner = self.lock();
-        if inner.finished {
-            return inner.last_sequence;
-        }
-        let size = EVENT_OVERHEAD;
-        if !self.reserve(&mut inner, size) {
-            self.budget.force_reserve(size);
-        }
-        let sequence = inner.last_sequence + 1;
-        let finished = matches!(kind, EventKind::Finished { .. });
-        let event = ExecutionEvent {
-            job_id: self.job_id.clone(),
-            sequence,
-            attempt_id,
-            at_ms,
-            kind,
+        let (sequence, wakers) = {
+            let mut inner = self.lock();
+            if inner.finished {
+                return inner.last_sequence;
+            }
+            let size = EVENT_OVERHEAD;
+            if !self.reserve(&mut inner, size, false) {
+                self.budget.force_reserve(size);
+            }
+            let sequence = inner.last_sequence + 1;
+            let finished = matches!(kind, EventKind::Finished { .. });
+            let attempt_id = attempt_id.map(|id| inner.intern_attempt_id(&id));
+            let entry = LogEntry {
+                sequence,
+                at_ms,
+                attempt_id,
+                kind: CompactEventKind::from_event_kind(kind),
+            };
+            if !finished {
+                inner.lifecycle.push(entry.clone());
+            } else {
+                if inner.lifecycle.capacity() > inner.lifecycle.len() {
+                    inner.lifecycle.shrink_to_fit();
+                }
+                inner.last_attempt_id = None;
+            }
+            self.push(&mut inner, entry, size);
+            inner.finished = finished;
+            if finished {
+                self.flush_credit(&mut inner);
+            }
+            (sequence, inner.take_wakers())
         };
-        if !finished {
-            inner.lifecycle.push(event.clone());
-        }
-        self.push(&mut inner, event, size);
-        inner.finished = finished;
-        drop(inner);
-        self.changed.notify_waiters();
+        wakers.wake();
         sequence
     }
 
@@ -412,8 +778,8 @@ impl JobLog {
     /// is in the way the result is `ConsumerBehind`. Otherwise a full budget
     /// gives `BudgetFull`, except on the `last_try` of a log without a primary
     /// consumer, where the event is dropped and followers see a cursor gap.
-    /// Followers are not woken here: on `Ok` the caller passes the sequence to
-    /// `notify_appended` once it has let go of its own locks.
+    /// Followers are not woken here: on `Ok` the caller wakes the returned
+    /// `PendingWakers` once it has let go of its own locks.
     ///
     /// Takes `data` and `metadata` by mutable reference so the fast path moves
     /// them into the event without cloning, while leaving them intact on `Err`
@@ -426,26 +792,42 @@ impl JobLog {
         progress: bool,
         at_ms: u64,
         last_try: bool,
-    ) -> Result<u64, LogFull> {
+    ) -> Result<(u64, PendingWakers), LogFull> {
         let mut inner = self.lock();
         if inner.finished {
-            return Ok(inner.last_sequence);
+            return Ok((inner.last_sequence, PendingWakers::empty()));
         }
-        let size = EVENT_OVERHEAD + data.len() + metadata_bytes(metadata);
+        let meta_bytes = if metadata.is_empty() {
+            0
+        } else {
+            metadata_bytes(metadata)
+        };
+        let size = EVENT_OVERHEAD + data.len() + meta_bytes;
         let sequence = inner.last_sequence + 1;
-        if self.reserve(&mut inner, size) {
-            let event = ExecutionEvent {
-                job_id: self.job_id.clone(),
-                sequence,
-                attempt_id: Some(attempt_id.to_owned()),
-                at_ms,
-                kind: EventKind::Output {
-                    data: std::mem::take(data),
+        if self.reserve(&mut inner, size, true) {
+            let attempt_id = inner.intern_attempt_id(attempt_id);
+            let data = std::mem::take(data);
+            let kind = if meta_bytes == 0 {
+                if progress {
+                    CompactEventKind::Progress(data)
+                } else {
+                    CompactEventKind::Output(data)
+                }
+            } else {
+                CompactEventKind::OutputWithMeta(Box::new(OutputWithMeta {
+                    data,
                     metadata: std::mem::take(metadata),
+                    meta_bytes,
                     progress,
-                },
+                }))
             };
-            self.push(&mut inner, event, size);
+            let entry = LogEntry {
+                sequence,
+                at_ms,
+                attempt_id: Some(attempt_id),
+                kind,
+            };
+            self.push(&mut inner, entry, size);
         } else if inner.primary.is_some() && !inner.events.is_empty() {
             // `reserve` already dropped everything evictable: what remains is
             // unread.
@@ -458,7 +840,7 @@ impl JobLog {
             inner.last_sequence = sequence;
             inner.evicted_through = sequence;
         }
-        Ok(sequence)
+        Ok((sequence, inner.take_wakers()))
     }
 
     #[cfg(test)]
@@ -473,32 +855,30 @@ impl JobLog {
     ) -> Result<u64, LogFull> {
         let mut owned_data = data.clone();
         let mut owned_meta = metadata.clone();
-        self.append_output_owned(
+        let (seq, wakers) = self.append_output_owned(
             attempt_id,
             &mut owned_data,
             &mut owned_meta,
             progress,
             at_ms,
             last_try,
-        )
-    }
-
-    /// Wakes followers for newly appended output.
-    pub(crate) fn notify_appended(&self) {
-        self.changed.notify_waiters();
+        )?;
+        wakers.wake();
+        Ok(seq)
     }
 
     /// Terminates active followers with an `Unavailable` error when the
     /// control plane loses its leadership lease.
     pub(crate) fn abort(&self, reason: &str) {
-        {
+        let wakers = {
             let mut inner = self.lock();
             if inner.finished || inner.aborted.is_some() {
                 return;
             }
             inner.aborted = Some(reason.to_owned());
-        }
-        self.changed.notify_waiters();
+            inner.take_wakers()
+        };
+        wakers.wake();
         self.notify_consumed();
     }
 
@@ -508,21 +888,24 @@ impl JobLog {
     /// `Watch` cursor semantics untouched.
     pub(crate) fn inspect_events(&self) -> Vec<ExecutionEvent> {
         let inner = self.lock();
+        let job_id = self.job_id.as_ref();
         if inner.evicted_through == 0 {
             return inner
                 .events
                 .iter()
-                .map(|(event, _)| event.clone())
+                .chain(inner.terminal.iter())
+                .map(|entry| entry.clone().into_execution_event(job_id))
                 .collect();
         }
-        let mut out = Vec::with_capacity(inner.lifecycle.len() + inner.events.len());
-        for event in &inner.lifecycle {
-            if event.sequence <= inner.evicted_through {
-                out.push(event.clone());
+        let extra = usize::from(inner.terminal.is_some());
+        let mut out = Vec::with_capacity(inner.lifecycle.len() + inner.events.len() + extra);
+        for entry in &inner.lifecycle {
+            if entry.sequence <= inner.evicted_through {
+                out.push(entry.clone().into_execution_event(job_id));
             }
         }
-        for (event, _) in &inner.events {
-            out.push(event.clone());
+        for entry in inner.events.iter().chain(inner.terminal.iter()) {
+            out.push(entry.clone().into_execution_event(job_id));
         }
         out
     }
@@ -533,23 +916,40 @@ impl JobLog {
     /// sequence.
     pub(crate) fn read_after(&self, after: u64) -> Result<(Vec<ExecutionEvent>, bool), u64> {
         let mut buf = VecDeque::new();
-        match self.read_after_into(after, false, &mut buf) {
-            Ok((finished, _)) => Ok((buf.into(), finished)),
+        match self.read_after_entries_into(after, false, &mut buf, None) {
+            Ok(finished) => {
+                let job_id = self.job_id.as_ref();
+                let events = buf
+                    .into_iter()
+                    .map(|entry| entry.into_execution_event(job_id))
+                    .collect();
+                Ok((events, finished))
+            }
             Err(LogReadError::CursorExpired(oldest)) => Err(oldest),
-            Err(LogReadError::Aborted(_)) => Ok((buf.into(), true)),
+            Err(LogReadError::Aborted(_)) => {
+                let job_id = self.job_id.as_ref();
+                let events = buf
+                    .into_iter()
+                    .map(|entry| entry.into_execution_event(job_id))
+                    .collect();
+                Ok((events, true))
+            }
         }
     }
 
-    /// Appends events after `after` into `out` (reusing its allocation), and
-    /// when `track_primary` is true with a single non-terminal event, marks
-    /// that event consumed under the same lock. Returns `(finished, already_marked)`.
-    pub(crate) fn read_after_into(
+    /// Appends compact entries after `after` into `out` (reusing its allocation).
+    /// When `track_primary` is true and entries are read, updates the primary
+    /// consumed sequence once for the whole batch under the same lock. When no
+    /// entries are ready and the log is still open, registers `waker` under the
+    /// same lock so callers never double-lock. Returns whether the log is finished.
+    pub(crate) fn read_after_entries_into(
         &self,
         after: u64,
         track_primary: bool,
-        out: &mut VecDeque<ExecutionEvent>,
-    ) -> Result<(bool, bool), LogReadError> {
-        let (finished, marked, added) = {
+        out: &mut VecDeque<LogEntry>,
+        waker: Option<&Waker>,
+    ) -> Result<bool, LogReadError> {
+        let (finished, marked) = {
             let mut inner = self.lock();
             if after != 0 && after < inner.evicted_through {
                 return Err(LogReadError::CursorExpired(inner.evicted_through + 1));
@@ -558,34 +958,64 @@ impl JobLog {
                 if let Some(reason) = &inner.aborted {
                     return Err(LogReadError::Aborted(reason.clone()));
                 }
-                return Ok((inner.finished, false));
+                if !inner.finished
+                    && let Some(waker) = waker
+                {
+                    inner.register_waker(waker, self.followers.load(Ordering::Acquire) <= 1);
+                }
+                return Ok(inner.finished);
             }
-            let start = inner
-                .events
-                .partition_point(|(event, _)| event.sequence <= after);
-            let count = inner.events.len() - start;
-            out.reserve(count);
-            for (event, _) in inner.events.range(start..) {
-                out.push_back(event.clone());
+            let before_len = out.len();
+            if let Some(term) = &inner.terminal {
+                if term.sequence > after {
+                    out.push_back(term.clone());
+                }
+            } else {
+                let start = inner
+                    .events
+                    .partition_point(|entry| entry.sequence <= after);
+                let count = inner.events.len() - start;
+                out.reserve(count);
+                for entry in inner.events.range(start..) {
+                    out.push_back(entry.clone());
+                }
             }
+            let added = out.len() - before_len;
             let mut marked = false;
-            if track_primary
-                && count == 1
-                && let Some(first) = out.back()
-                && !matches!(first.kind, EventKind::Finished { .. })
-                && let Some(consumed) = inner.primary.as_mut()
-                && first.sequence > *consumed
-            {
-                *consumed = first.sequence;
-                marked = true;
+            if track_primary && added > 0 {
+                let last_non_terminal = out.back().and_then(|last| {
+                    if !last.is_finished() {
+                        Some(last.sequence)
+                    } else if added >= 2 {
+                        out.get(out.len() - 2).map(|prev| prev.sequence)
+                    } else {
+                        None
+                    }
+                });
+                if let Some(seq) = last_non_terminal
+                    && let Some(consumed) = inner.primary.as_mut()
+                    && seq > *consumed
+                {
+                    *consumed = seq;
+                    marked = true;
+                }
             }
-            (inner.finished, marked, count)
+            if added == 0 {
+                if let Some(reason) = &inner.aborted {
+                    return Err(LogReadError::Aborted(reason.clone()));
+                }
+                if !inner.finished
+                    && let Some(waker) = waker
+                {
+                    inner.register_waker(waker, self.followers.load(Ordering::Acquire) <= 1);
+                }
+            }
+            (inner.finished, marked)
         };
         if marked {
             self.notify_consumed();
         }
-        let already_marked = track_primary && added == 1;
-        Ok((finished, already_marked))
+        Ok(finished)
     }
 
     pub(crate) fn subscribe(self: &Arc<Self>) -> LogSubscription {
@@ -607,10 +1037,14 @@ impl JobLog {
     pub(crate) fn set_primary(&self, enabled: bool) {
         let mut inner = self.lock();
         inner.primary = enabled.then_some(0);
+        if !enabled && inner.finished && inner.events.capacity() > inner.events.len() + 16 {
+            inner.events.shrink_to_fit();
+        }
         drop(inner);
         self.notify_consumed();
     }
 
+    #[cfg(test)]
     pub(crate) fn mark_consumed(&self, sequence: u64) {
         let mut inner = self.lock();
         if let Some(consumed) = inner.primary.as_mut()
@@ -625,48 +1059,85 @@ impl JobLog {
         self.notify_consumed();
     }
 
-    fn compact_locked(&self, inner: &mut LogInner, removed: &mut Vec<ExecutionEvent>) {
+    fn compact_locked(&self, inner: &mut LogInner) -> VecDeque<LogEntry> {
         if !inner.finished {
-            return;
+            return VecDeque::new();
+        }
+        if inner.terminal.is_some() {
+            self.flush_credit(inner);
+            return VecDeque::new();
         }
         let finished_at = inner.last_sequence;
         let keep_from = inner
             .primary
             .map_or(finished_at, |consumed| (consumed + 1).min(finished_at));
+        if keep_from == finished_at {
+            let Some(last) = inner.events.pop_back() else {
+                self.flush_credit(inner);
+                return std::mem::take(&mut inner.events);
+            };
+            let keep_bytes = last.accounted_bytes();
+            if let Some(evicted_back) = inner.events.back() {
+                inner.evicted_through = evicted_back.sequence;
+            }
+            let evicted_bytes = inner.bytes.saturating_sub(keep_bytes);
+            let credit = std::mem::take(&mut inner.local_budget_credit);
+            inner.bytes = keep_bytes;
+            let release = evicted_bytes + credit;
+            if release > 0 {
+                self.budget.release(release);
+            }
+            inner.terminal = Some(last);
+            inner.last_attempt_id = None;
+            return std::mem::take(&mut inner.events);
+        }
+        let mut dropped = VecDeque::new();
+        let mut evicted_bytes = 0usize;
         while inner
             .events
             .front()
-            .is_some_and(|(event, _)| event.sequence < keep_from)
+            .is_some_and(|entry| entry.sequence < keep_from)
         {
-            removed.push(self.evict_front(inner));
+            let entry = inner.events.pop_front().expect("front exists");
+            let size = entry.accounted_bytes();
+            inner.bytes -= size;
+            evicted_bytes += size;
+            inner.evicted_through = entry.sequence;
+            dropped.push_back(entry);
         }
+        let credit = std::mem::take(&mut inner.local_budget_credit);
+        let release = evicted_bytes + credit;
+        if release > 0 {
+            self.budget.release(release);
+        }
+        dropped
     }
 
     /// Removes what a finished log no longer needs to serve: every event
     /// before `Finished`, except those a primary consumer has not read yet.
     /// Only a prefix goes, so a later reader with an older cursor gets
-    /// `CursorExpired`, never a silent gap. The removed events are returned
+    /// `CursorExpired`, never a silent gap. The removed entries are returned
     /// for the caller to free outside its locks.
-    pub(crate) fn compact_finished(&self) -> Vec<ExecutionEvent> {
+    pub(crate) fn compact_finished(&self) -> VecDeque<LogEntry> {
         let mut inner = self.lock();
-        let mut removed = Vec::new();
-        self.compact_locked(&mut inner, &mut removed);
-        removed
+        self.compact_locked(&mut inner)
     }
 
     /// Clears the primary consumer, compacts if finished and unfollowed, and
     /// returns whether the log has finished — all in one lock acquisition.
     pub(crate) fn release_primary_and_check_finished(&self) -> bool {
-        let mut removed = Vec::new();
-        let finished = {
+        let (finished, dropped) = {
             let mut inner = self.lock();
             inner.primary = None;
-            if self.compactable.load(Ordering::Acquire) && self.follower_count() == 0 {
-                self.compact_locked(&mut inner, &mut removed);
-            }
-            inner.finished
+            let dropped = if self.compactable.load(Ordering::Acquire) && self.follower_count() == 0
+            {
+                self.compact_locked(&mut inner)
+            } else {
+                VecDeque::new()
+            };
+            (inner.finished, dropped)
         };
-        drop(removed);
+        drop(dropped);
         self.notify_consumed();
         finished
     }
@@ -680,18 +1151,18 @@ impl JobLog {
     /// follows it any more (now, or when the last follower lets go). Writers
     /// waiting on the consumer are woken to see the end. Returns what was
     /// compacted now.
-    pub(crate) fn finish_ephemeral(&self) -> Vec<ExecutionEvent> {
+    pub(crate) fn finish_ephemeral(&self) -> VecDeque<LogEntry> {
         self.compactable.store(true, Ordering::Release);
         let removed = self.compact_if_unfollowed();
         self.notify_consumed();
         removed
     }
 
-    pub(crate) fn compact_if_unfollowed(&self) -> Vec<ExecutionEvent> {
+    pub(crate) fn compact_if_unfollowed(&self) -> VecDeque<LogEntry> {
         if self.compactable.load(Ordering::Acquire) && self.follower_count() == 0 {
             self.compact_finished()
         } else {
-            Vec::new()
+            VecDeque::new()
         }
     }
 
@@ -702,8 +1173,11 @@ impl JobLog {
 
 impl Drop for JobLog {
     fn drop(&mut self) {
-        let bytes = self.inner.get_mut().bytes;
-        self.budget.release(bytes);
+        let inner = self.inner.get_mut();
+        let total = inner.bytes + inner.local_budget_credit;
+        if total > 0 {
+            self.budget.release(total);
+        }
     }
 }
 
@@ -1035,5 +1509,108 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn compacted_log_drops_vecdeque_capacity_and_returns_batched_budget_credit() {
+        assert!(std::mem::size_of::<LogEntry>() <= 72);
+        let budget = Arc::new(ByteBudget::new(16 * 1024 * 1024));
+        let log = JobLog::new("s2-job".into(), 0, 128, 4 * 1024 * 1024, budget.clone());
+        log.append(None, EventKind::Accepted, 1);
+        log.append(
+            Some("att-1".into()),
+            EventKind::Assigned {
+                worker_id: "w-1".into(),
+                attempt_number: 1,
+            },
+            2,
+        );
+        for _ in 0..64 {
+            output(&log, 1024).unwrap();
+        }
+        assert!(log.lock().events.capacity() >= 66);
+        let finished = log.append(
+            Some("att-1".into()),
+            EventKind::Finished {
+                state: JobState::Succeeded,
+                outputs: Vec::new(),
+                error: None,
+                handler_duration_ms: Some(5),
+            },
+            3,
+        );
+        // Finishing immediately flushes any unused local budget credit.
+        assert_eq!(log.lock().local_budget_credit, 0);
+        let dropped = log.compact_finished();
+        assert_eq!(dropped.len(), 66);
+        {
+            let inner = log.lock();
+            assert_eq!(inner.events.capacity(), 0);
+            assert!(inner.terminal.is_some());
+            assert_eq!(inner.local_budget_credit, 0);
+        }
+        assert_eq!(budget.used(), EVENT_OVERHEAD as u64);
+        assert_eq!(log.read_after(0).unwrap().0.len(), 1);
+        assert_eq!(log.read_after(1), Err(finished));
+        assert_eq!(log.inspect_events().len(), 3);
+        drop(log);
+        assert_eq!(budget.used(), 0);
+    }
+
+    #[test]
+    fn durable_finished_log_shrinks_excess_vecdeque_slack() {
+        let budget = Arc::new(ByteBudget::new(16 * 1024 * 1024));
+        let log = JobLog::new(
+            "durable-job".into(),
+            0,
+            128,
+            4 * 1024 * 1024,
+            budget.clone(),
+        );
+        log.set_primary(true);
+        log.append(None, EventKind::Accepted, 1);
+        for _ in 0..64 {
+            output(&log, 64).unwrap();
+        }
+        // Mark first 60 consumed and evict via new frames, or keep 65 events in cap 128.
+        let finished = log.append(
+            None,
+            EventKind::Finished {
+                state: JobState::Succeeded,
+                outputs: Vec::new(),
+                error: None,
+                handler_duration_ms: None,
+            },
+            2,
+        );
+        let before_cap = log.lock().events.capacity();
+        assert!(before_cap > 66 + 16);
+        log.set_primary(false);
+        let after_cap = log.lock().events.capacity();
+        assert!(
+            after_cap <= 66 + 16,
+            "before={before_cap} after={after_cap}"
+        );
+        let (events, done) = log.read_after(0).unwrap();
+        assert!(done);
+        assert_eq!(events.len(), 66);
+        assert_eq!(events.last().unwrap().sequence, finished);
+        drop(log);
+        assert_eq!(budget.used(), 0);
+    }
+
+    #[test]
+    fn batched_budget_falls_back_to_exact_reservation_near_limit() {
+        let limit = 256 * 1024 + 512;
+        let budget = Arc::new(ByteBudget::new(limit));
+        // Reserve almost everything, leaving only 2 KiB (< 16 KiB chunk).
+        assert!(budget.try_reserve((limit - 2048) as usize));
+        let log = JobLog::new("tight".into(), 0, 16, 64 * 1024, budget.clone());
+        assert!(output(&log, 1024).is_ok());
+        assert_eq!(log.lock().local_budget_credit, 0);
+        assert_eq!(budget.used(), limit - 2048 + (EVENT_OVERHEAD + 1024) as u64);
+        drop(log);
+        budget.release((limit - 2048) as usize);
+        assert_eq!(budget.used(), 0);
     }
 }

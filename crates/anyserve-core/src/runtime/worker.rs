@@ -132,6 +132,64 @@ pub(crate) enum AttemptOutcome {
     Cancelled,
 }
 
+enum AppendFrameOutcome {
+    Done(u64),
+    Full {
+        cause: LogFull,
+        log: Arc<super::events::JobLog>,
+    },
+}
+
+fn try_append_frame(
+    stream: &AttemptStream,
+    frame: &mut pb::Frame,
+    metadata: &mut Metadata,
+    now: u64,
+    last_try: bool,
+) -> Result<AppendFrameOutcome, RuntimeError> {
+    let mut st = stream.state.lock();
+    if !st.active {
+        return Err(RuntimeError::stale("lease is no longer active"));
+    }
+    if frame.sequence <= st.last_frame_seq {
+        return Ok(AppendFrameOutcome::Done(st.last_frame_seq));
+    }
+    if frame.sequence != st.last_frame_seq + 1 {
+        return Err(RuntimeError::invalid(format!(
+            "frame sequence {} does not follow {}",
+            frame.sequence, st.last_frame_seq
+        )));
+    }
+    let Some(log) = st.log.as_ref() else {
+        return Err(RuntimeError::stale("lease is no longer active"));
+    };
+    match log.append_output_owned(
+        &stream.attempt_id,
+        &mut frame.data,
+        metadata,
+        frame.progress,
+        now,
+        last_try,
+    ) {
+        Ok((_, wakers)) => {
+            st.last_frame_seq = frame.sequence;
+            // A live caller may read it any moment: never
+            // retry this attempt behind its back.
+            if stream.streamed && !frame.progress {
+                st.exposed = true;
+            }
+            drop(st);
+            // Followers wake once the lock is free.
+            wakers.wake();
+            Ok(AppendFrameOutcome::Done(frame.sequence))
+        }
+        Err(cause) => Ok(AppendFrameOutcome::Full {
+            cause,
+            log: Arc::clone(log),
+        }),
+    }
+}
+
 fn to_metadata(map: std::collections::HashMap<String, String>) -> Metadata {
     map.into_iter().collect()
 }
@@ -852,143 +910,68 @@ impl Runtime {
         // Terminal jobs are evicted for room at most once per frame.
         let mut reclaimed = false;
         let mut stall_deadline: Option<(Duration, tokio::time::Instant)> = None;
-        enum Step {
-            Reclaim(u64),
-            Wait(Arc<super::events::JobLog>),
-        }
         loop {
             if !self.inner.has_valid_lease_now() {
                 return Err(RuntimeError::unavailable(
                     "control plane lost its leadership lease",
                 ));
             }
-            let now = now_ms();
-            let step = {
-                let mut st = stream.state.lock();
-                if !st.active {
-                    return Err(RuntimeError::stale("lease is no longer active"));
-                }
-                if frame.sequence <= st.last_frame_seq {
-                    return Ok(st.last_frame_seq);
-                }
-                if frame.sequence != st.last_frame_seq + 1 {
-                    return Err(RuntimeError::invalid(format!(
-                        "frame sequence {} does not follow {}",
-                        frame.sequence, st.last_frame_seq
-                    )));
-                }
-                let Some(log) = st.log.as_ref().map(Arc::clone) else {
-                    return Err(RuntimeError::stale("lease is no longer active"));
-                };
-                match log.append_output_owned(
-                    &stream.attempt_id,
-                    &mut frame.data,
-                    &mut metadata,
-                    frame.progress,
-                    now,
-                    reclaimed,
-                ) {
-                    Ok(_) => {
-                        st.last_frame_seq = frame.sequence;
-                        // A live caller may read it any moment: never
-                        // retry this attempt behind its back.
-                        if stream.streamed && !frame.progress {
-                            st.exposed = true;
-                        }
-                        drop(st);
-                        // Followers wake once the lock is free.
-                        log.notify_appended();
-                        return Ok(frame.sequence);
-                    }
-                    Err(LogFull::BudgetFull) if !reclaimed => {
+            let log =
+                match try_append_frame(stream, &mut frame, &mut metadata, now_ms(), reclaimed)? {
+                    AppendFrameOutcome::Done(seq) => return Ok(seq),
+                    AppendFrameOutcome::Full {
+                        cause: LogFull::BudgetFull,
+                        ..
+                    } if !reclaimed => {
                         let needed = (frame.data.len() + metadata_bytes(&metadata) + 128) as u64;
-                        Step::Reclaim(needed)
+                        let mut st = self.inner.lock();
+                        self.inner.reclaim_locked(&mut st, needed, false);
+                        reclaimed = true;
+                        continue;
                     }
-                    Err(_) => Step::Wait(log),
-                }
-            };
-            match step {
-                Step::Reclaim(needed) => {
-                    // Release `stream.state` before taking `State` to preserve lock order.
-                    let mut st = self.inner.lock();
-                    self.inner.reclaim_locked(&mut st, needed, false);
-                    reclaimed = true;
-                }
-                Step::Wait(log) => {
-                    // Register our waiter and arm `Notify` BEFORE retrying once
-                    // under `stream.state`, so any consumer progress after the
-                    // retry is guaranteed to wake `notified`.
-                    let _waiter = log.register_consumed_waiter();
-                    let mut notified = std::pin::pin!(log.notified_consumed());
-                    notified.as_mut().enable();
-                    let retry_cause = {
-                        let mut st = stream.state.lock();
-                        if !st.active {
-                            return Err(RuntimeError::stale("lease is no longer active"));
-                        }
-                        if frame.sequence <= st.last_frame_seq {
-                            return Ok(st.last_frame_seq);
-                        }
-                        if frame.sequence != st.last_frame_seq + 1 {
-                            return Err(RuntimeError::invalid(format!(
-                                "frame sequence {} does not follow {}",
-                                frame.sequence, st.last_frame_seq
-                            )));
-                        }
-                        match log.append_output_owned(
-                            &stream.attempt_id,
-                            &mut frame.data,
-                            &mut metadata,
-                            frame.progress,
-                            now_ms(),
-                            reclaimed,
-                        ) {
-                            Ok(_) => {
-                                st.last_frame_seq = frame.sequence;
-                                if stream.streamed && !frame.progress {
-                                    st.exposed = true;
-                                }
-                                drop(st);
-                                log.notify_appended();
-                                return Ok(frame.sequence);
-                            }
-                            Err(cause) => cause,
-                        }
-                    };
-                    let (stall, deadline) = *stall_deadline.get_or_insert_with(|| {
-                        let stall = self.inner.live().consumer_stall_timeout;
-                        (stall, tokio::time::Instant::now() + stall)
-                    });
-                    // The frame stays unacknowledged meanwhile, so the worker's window
-                    // stops it from sending more.
-                    let woke = tokio::time::timeout_at(deadline, async {
-                        match retry_cause {
-                            LogFull::ConsumerBehind => {
-                                notified.await;
-                            }
-                            // Room comes from other jobs: retry periodically, and on
-                            // this job's consumer progress.
-                            LogFull::BudgetFull => tokio::select! {
-                                _ = notified => {}
-                                _ = tokio::time::sleep(BUDGET_RETRY) => {}
-                            },
-                        }
-                    })
-                    .await;
-                    match woke {
-                        Ok(()) => continue,
-                        Err(_) if retry_cause == LogFull::ConsumerBehind => {
-                            self.consumer_stalled(&stream.job_id, lease_id, stall);
-                            return Err(RuntimeError::stale("the job's consumer stopped reading"));
-                        }
-                        // Other jobs held the budget throughout. The job is not failed
-                        // here; the worker's Finish decides what happens next.
-                        Err(_) => {
-                            return Err(RuntimeError::exhausted(
-                                "event buffers stayed at capacity",
-                            ));
-                        }
+                    AppendFrameOutcome::Full { log, .. } => log,
+                };
+            // Register our waiter and arm `Notify` BEFORE retrying once
+            // under `stream.state`, so any consumer progress after the
+            // retry is guaranteed to wake `notified`.
+            let _waiter = log.register_consumed_waiter();
+            let mut notified = std::pin::pin!(log.notified_consumed());
+            notified.as_mut().enable();
+            let retry_cause =
+                match try_append_frame(stream, &mut frame, &mut metadata, now_ms(), reclaimed)? {
+                    AppendFrameOutcome::Done(seq) => return Ok(seq),
+                    AppendFrameOutcome::Full { cause, .. } => cause,
+                };
+            let (stall, deadline) = *stall_deadline.get_or_insert_with(|| {
+                let stall = self.inner.live().consumer_stall_timeout;
+                (stall, tokio::time::Instant::now() + stall)
+            });
+            // The frame stays unacknowledged meanwhile, so the worker's window
+            // stops it from sending more.
+            let woke = tokio::time::timeout_at(deadline, async {
+                match retry_cause {
+                    LogFull::ConsumerBehind => {
+                        notified.await;
                     }
+                    // Room comes from other jobs: retry periodically, and on
+                    // this job's consumer progress.
+                    LogFull::BudgetFull => tokio::select! {
+                        _ = notified => {}
+                        _ = tokio::time::sleep(BUDGET_RETRY) => {}
+                    },
+                }
+            })
+            .await;
+            match woke {
+                Ok(()) => continue,
+                Err(_) if retry_cause == LogFull::ConsumerBehind => {
+                    self.consumer_stalled(&stream.job_id, lease_id, stall);
+                    return Err(RuntimeError::stale("the job's consumer stopped reading"));
+                }
+                // Other jobs held the budget throughout. The job is not failed
+                // here; the worker's Finish decides what happens next.
+                Err(_) => {
+                    return Err(RuntimeError::exhausted("event buffers stayed at capacity"));
                 }
             }
         }

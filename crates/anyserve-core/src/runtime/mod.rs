@@ -15,7 +15,6 @@ pub(crate) mod worker;
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap, VecDeque};
-use std::future::Future;
 use std::ops::{Deref, DerefMut};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -27,7 +26,6 @@ use ahash::{AHashMap, AHashSet};
 use arc_swap::{ArcSwap, ArcSwapOption, Guard as ArcSwapGuard};
 use futures::Stream;
 use parking_lot::{Mutex, MutexGuard};
-use pin_project_lite::pin_project;
 use tokio::sync::{Notify, oneshot, watch};
 
 use self::api::{
@@ -36,7 +34,7 @@ use self::api::{
     JobView, LiveRuntimeSettings, ObjectPreview, PoolStats, RuntimeConfig, RuntimeSnapshot,
     RuntimeStats, SubmitOutcome, SubmitRequest, WorkerStats, WorkerView, codes,
 };
-use self::events::{ByteBudget, JobLog, LogReadError, LogSubscription, Permit};
+use self::events::{ByteBudget, JobLog, LogEntry, LogReadError, LogSubscription, Permit};
 use self::input::InputLog;
 use self::machine::{LeaseEnd, ms};
 use self::state::{Phase, State, TerminalPlan};
@@ -968,118 +966,82 @@ pub struct Runtime {
     pub(crate) inner: Arc<Inner>,
 }
 
-pin_project! {
-    /// Direct `Stream` reader over a `JobLog`, avoiding `async_stream` and
-    /// reusing a single `VecDeque` buffer across polls.
-    struct LogFollowStream {
-        sub: LogSubscription,
-        after: u64,
-        track_consumed: bool,
-        skip_gaps: bool,
-        pending: VecDeque<ExecutionEvent>,
-        pending_consumed_inline: bool,
-        finished: bool,
-        done: bool,
-        #[pin]
-        notified: Option<tokio::sync::futures::OwnedNotified>,
+/// Direct `Stream` reader over a `JobLog`, reusing a single `VecDeque<LogEntry>`
+/// buffer across polls with single-lock read-or-register and batched primary
+/// consumption tracking.
+pub(crate) struct LogFollowStream {
+    sub: LogSubscription,
+    after: u64,
+    track_consumed: bool,
+    skip_gaps: bool,
+    pending: VecDeque<LogEntry>,
+    finished: bool,
+    done: bool,
+}
+
+impl LogFollowStream {
+    pub(crate) fn job_id(&self) -> &str {
+        self.sub.log.job_id()
+    }
+
+    pub(crate) fn poll_next_entry(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<LogEntry, RuntimeError>>> {
+        if self.done {
+            return Poll::Ready(None);
+        }
+        loop {
+            if let Some(entry) = self.pending.pop_front() {
+                self.after = entry.sequence;
+                if entry.is_finished() {
+                    self.done = true;
+                }
+                return Poll::Ready(Some(Ok(entry)));
+            }
+            if self.finished {
+                self.done = true;
+                return Poll::Ready(None);
+            }
+            match self.sub.log.read_after_entries_into(
+                self.after,
+                self.track_consumed,
+                &mut self.pending,
+                Some(cx.waker()),
+            ) {
+                Err(LogReadError::CursorExpired(oldest)) if self.skip_gaps => {
+                    self.after = oldest - 1;
+                }
+                Err(LogReadError::CursorExpired(oldest)) => {
+                    self.done = true;
+                    return Poll::Ready(Some(Err(RuntimeError::cursor_expired(oldest))));
+                }
+                Err(LogReadError::Aborted(reason)) => {
+                    self.done = true;
+                    return Poll::Ready(Some(Err(RuntimeError::unavailable(reason))));
+                }
+                Ok(finished) => {
+                    self.finished = finished;
+                    if self.pending.is_empty() && !self.finished {
+                        return Poll::Pending;
+                    }
+                }
+            }
+        }
     }
 }
 
 impl Stream for LogFollowStream {
     type Item = Result<ExecutionEvent, RuntimeError>;
 
-    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let mut this = self.project();
-        if *this.done {
-            return Poll::Ready(None);
-        }
-        loop {
-            if let Some(event) = this.pending.pop_front() {
-                *this.after = event.sequence;
-                let last = matches!(event.kind, EventKind::Finished { .. });
-                if *this.track_consumed && !*this.pending_consumed_inline && !last {
-                    this.sub.log.mark_consumed(event.sequence);
-                }
-                if last {
-                    *this.done = true;
-                }
-                return Poll::Ready(Some(Ok(event)));
-            }
-            if *this.finished {
-                *this.done = true;
-                return Poll::Ready(None);
-            }
-            if let Some(notified) = this.notified.as_mut().as_pin_mut() {
-                match notified.poll(cx) {
-                    Poll::Pending => return Poll::Pending,
-                    Poll::Ready(()) => this.notified.set(None),
-                }
-            }
-            match this
-                .sub
-                .log
-                .read_after_into(*this.after, *this.track_consumed, this.pending)
-            {
-                Err(LogReadError::CursorExpired(oldest)) if *this.skip_gaps => {
-                    *this.after = oldest - 1;
-                    continue;
-                }
-                Err(LogReadError::CursorExpired(oldest)) => {
-                    *this.done = true;
-                    return Poll::Ready(Some(Err(RuntimeError::cursor_expired(oldest))));
-                }
-                Err(LogReadError::Aborted(reason)) => {
-                    *this.done = true;
-                    return Poll::Ready(Some(Err(RuntimeError::unavailable(reason))));
-                }
-                Ok((finished, consumed_inline)) => {
-                    *this.finished = finished;
-                    *this.pending_consumed_inline = consumed_inline;
-                    if !this.pending.is_empty() || *this.finished {
-                        continue;
-                    }
-                }
-            }
-            // Register waiter BEFORE re-checking the log so no append between
-            // the empty read and waiter registration can be missed.
-            this.notified.set(Some(this.sub.notified()));
-            if let Some(notified) = this.notified.as_mut().as_pin_mut() {
-                let _ = notified.enable();
-            }
-            match this
-                .sub
-                .log
-                .read_after_into(*this.after, *this.track_consumed, this.pending)
-            {
-                Err(LogReadError::CursorExpired(oldest)) if *this.skip_gaps => {
-                    this.notified.set(None);
-                    *this.after = oldest - 1;
-                    continue;
-                }
-                Err(LogReadError::CursorExpired(oldest)) => {
-                    this.notified.set(None);
-                    *this.done = true;
-                    return Poll::Ready(Some(Err(RuntimeError::cursor_expired(oldest))));
-                }
-                Err(LogReadError::Aborted(reason)) => {
-                    this.notified.set(None);
-                    *this.done = true;
-                    return Poll::Ready(Some(Err(RuntimeError::unavailable(reason))));
-                }
-                Ok((finished, consumed_inline)) => {
-                    *this.finished = finished;
-                    *this.pending_consumed_inline = consumed_inline;
-                    if !this.pending.is_empty() || *this.finished {
-                        this.notified.set(None);
-                        continue;
-                    }
-                }
-            }
-            if let Some(notified) = this.notified.as_mut().as_pin_mut() {
-                match notified.poll(cx) {
-                    Poll::Pending => return Poll::Pending,
-                    Poll::Ready(()) => this.notified.set(None),
-                }
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = self.as_mut().get_mut();
+        match this.poll_next_entry(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(None) => Poll::Ready(None),
+            Poll::Ready(Some(Err(err))) => Poll::Ready(Some(Err(err))),
+            Poll::Ready(Some(Ok(entry))) => {
+                Poll::Ready(Some(Ok(entry.into_execution_event(this.job_id()))))
             }
         }
     }
@@ -1090,16 +1052,14 @@ impl Stream for LogFollowStream {
 /// With `skip_gaps`, events dropped from the log are skipped instead of ending
 /// the stream with `CursorExpired`.
 fn follow(sub: LogSubscription, after: u64, track_consumed: bool, skip_gaps: bool) -> EventStream {
-    EventStream::new(LogFollowStream {
+    EventStream::live(LogFollowStream {
         sub,
         after,
         track_consumed,
         skip_gaps,
         pending: VecDeque::new(),
-        pending_consumed_inline: false,
         finished: false,
         done: false,
-        notified: None,
     })
 }
 
@@ -1798,7 +1758,7 @@ impl Runtime {
         let runtime = self.clone();
         let ns = ns.to_string();
         let raw = job_id.to_string();
-        Ok(EventStream::new(async_stream::stream! {
+        Ok(EventStream::cold(async_stream::stream! {
             match runtime.get_job_in(&ns, &raw, true).await {
                 Err(error) => yield Err(error),
                 Ok(job) => {
