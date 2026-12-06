@@ -11,14 +11,14 @@ use tokio::sync::{mpsc, oneshot};
 
 use super::Runtime;
 use super::api::{
-    ErrorInfo, JobState, MAX_INTERFACE_BYTES, Metadata, Object, WorkerLoad, codes,
+    Capacity, ErrorInfo, JobState, MAX_INTERFACE_BYTES, Metadata, Object, WorkerLoad, codes,
     is_valid_interface_name, metadata_bytes,
 };
 use super::events::LogFull;
-use super::identity::outcome_digest;
+use super::identity::{hex, outcome_digest_bytes};
 use super::input::InputLog;
-use super::machine::{LeaseEnd, new_id};
-use super::state::{AttemptStream, FinishStatus, Phase, Session, TerminalPlan};
+use super::machine::{LeaseEnd, new_id, new_id_arc};
+use super::state::{AttemptStream, FinishStatus, Phase, Session, State, TerminalPlan};
 use crate::error::RuntimeError;
 use crate::now_ms;
 use crate::sharding::parse_lease_shard_prefix;
@@ -194,6 +194,18 @@ fn to_metadata(map: std::collections::HashMap<String, String>) -> Metadata {
     map.into_iter().collect()
 }
 
+struct ValidatedHello {
+    worker_id: String,
+    resume_session_id: String,
+    pool: String,
+    interfaces: BTreeSet<String>,
+    attributes: Metadata,
+    metadata: Metadata,
+    total_capacity: Capacity,
+    max_concurrency: u32,
+    held_lease_ids: Vec<String>,
+}
+
 impl Runtime {
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn open_session(&self, hello: pb::Hello) -> Result<SessionHandle, RuntimeError> {
@@ -218,10 +230,79 @@ impl Runtime {
         auth: &crate::auth::AuthPolicy,
     ) -> Result<SessionHandle, WorkerOpenError> {
         self.ensure_active_leader()?;
+        let validated = self.validate_hello(hello, principal.forced_pool.as_deref())?;
+        let inner = &self.inner;
+        let mut st = inner.lock();
+        let now = now_ms();
+        WorkerOpenError::check_auth(auth, &principal)?;
+        if st.shutting_down {
+            return Err(RuntimeError::unavailable("runtime is shutting down").into());
+        }
+        let namespace = principal.namespace;
+        let resume = !validated.resume_session_id.is_empty()
+            && st
+                .sessions
+                .get(validated.resume_session_id.as_str())
+                .is_some_and(|session| {
+                    session.worker_id() == validated.worker_id && session.namespace() == namespace
+                });
+        self.check_session_quotas(
+            &st,
+            &namespace,
+            &validated.interfaces,
+            resume.then_some(validated.resume_session_id.as_str()),
+        )?;
+        st.connection_seq += 1;
+        let connection = st.connection_seq;
+        let capacity =
+            (validated.max_concurrency as usize * 4 + validated.held_lease_ids.len() + 8).max(64);
+        let (tx, messages) = mpsc::channel(capacity);
+        let worker_id = validated.worker_id.clone();
+        let (session_id, was_draining, held_lease_ids) = self.upsert_session(
+            &mut st,
+            validated,
+            namespace.clone(),
+            principal.forced_pool,
+            principal.jti,
+            principal.exp,
+            resume,
+            tx.clone(),
+            connection,
+            now,
+        );
+        let (resumed, fenced) = self.reconcile_held_leases(
+            &mut st,
+            &session_id,
+            &namespace,
+            &worker_id,
+            held_lease_ids,
+            now,
+        );
+        self.send_welcome_frames(
+            &tx,
+            &session_id,
+            st.generation,
+            resumed,
+            was_draining,
+            fenced,
+        );
+        inner.dispatch_locked(&mut st, now);
+        Ok(SessionHandle {
+            session_id: session_id.to_string(),
+            connection,
+            messages,
+        })
+    }
+
+    fn validate_hello(
+        &self,
+        hello: pb::Hello,
+        forced_pool: Option<&str>,
+    ) -> Result<ValidatedHello, RuntimeError> {
         let limits = &self.inner.config.limits;
         let identifier = limits.max_identifier_bytes as usize;
         if hello.interfaces.is_empty() {
-            return Err(RuntimeError::invalid("Hello.interfaces is required").into());
+            return Err(RuntimeError::invalid("Hello.interfaces is required"));
         }
         if hello.interfaces.len() > limits.max_objects as usize
             || !hello.interfaces.iter().all(|i| is_valid_interface_name(i))
@@ -229,8 +310,7 @@ impl Runtime {
             return Err(RuntimeError::invalid(format!(
                 "Hello.interfaces entries must be 1..={MAX_INTERFACE_BYTES} bytes (no ASCII whitespace or control characters) and at most {} interfaces",
                 limits.max_objects
-            ))
-            .into());
+            )));
         }
         if hello.worker_id.len() > identifier
             || hello.resume_session_id.len() > identifier
@@ -238,37 +318,33 @@ impl Runtime {
         {
             return Err(RuntimeError::invalid(format!(
                 "Hello identifiers must be at most {identifier} bytes"
-            ))
-            .into());
+            )));
         }
         if hello.held_lease_ids.len() > limits.max_objects as usize {
-            return Err(RuntimeError::invalid("too many held leases").into());
+            return Err(RuntimeError::invalid("too many held leases"));
         }
         if hello.max_concurrency > 65_536 {
-            return Err(
-                RuntimeError::invalid("Hello.max_concurrency must be at most 65536").into(),
-            );
+            return Err(RuntimeError::invalid(
+                "Hello.max_concurrency must be at most 65536",
+            ));
         }
         if hello.total_capacity.len() > limits.max_objects as usize {
             return Err(RuntimeError::invalid(format!(
                 "Hello.total_capacity may contain at most {} entries",
                 limits.max_objects
-            ))
-            .into());
+            )));
         }
         let mut capacity_key_bytes = 0usize;
         for (key, value) in &hello.total_capacity {
             if key.is_empty() || key.len() > identifier {
                 return Err(RuntimeError::invalid(format!(
                     "Hello.total_capacity keys must be 1..={identifier} bytes"
-                ))
-                .into());
+                )));
             }
             if *value < 0 {
                 return Err(RuntimeError::invalid(
                     "Hello.total_capacity values cannot be negative",
-                )
-                .into());
+                ));
             }
             capacity_key_bytes += key.len();
         }
@@ -284,43 +360,39 @@ impl Runtime {
         {
             return Err(RuntimeError::invalid(format!(
                 "worker attributes and metadata exceed {limit} bytes"
-            ))
-            .into());
+            )));
         }
         let worker_id = if hello.worker_id.trim().is_empty() {
             new_id()
         } else {
             hello.worker_id
         };
-        let interfaces: BTreeSet<String> = hello.interfaces.into_iter().collect();
-        let total_capacity = hello.total_capacity.into_iter().collect();
-        let max_concurrency = hello.max_concurrency.max(1);
-        let pool = principal
-            .forced_pool
-            .clone()
-            .unwrap_or_else(|| hello.pool.clone());
+        let pool = forced_pool.map(str::to_owned).unwrap_or(hello.pool);
+        Ok(ValidatedHello {
+            worker_id,
+            resume_session_id: hello.resume_session_id,
+            pool,
+            interfaces: hello.interfaces.into_iter().collect(),
+            attributes,
+            metadata,
+            total_capacity: hello.total_capacity.into_iter().collect(),
+            max_concurrency: hello.max_concurrency.max(1),
+            held_lease_ids: hello.held_lease_ids,
+        })
+    }
 
+    fn check_session_quotas(
+        &self,
+        st: &State,
+        namespace: &str,
+        interfaces: &BTreeSet<String>,
+        resuming_id: Option<&str>,
+    ) -> Result<(), RuntimeError> {
         let inner = &self.inner;
-        let mut st = inner.lock();
-        let now = now_ms();
-        WorkerOpenError::check_auth(auth, &principal)?;
-        if st.shutting_down {
-            return Err(RuntimeError::unavailable("runtime is shutting down").into());
-        }
-        let namespace = principal.namespace;
-        let token_jti = principal.jti;
-        let token_exp = principal.exp;
-        let resume = !hello.resume_session_id.is_empty()
-            && st
-                .sessions
-                .get(&hello.resume_session_id)
-                .is_some_and(|session| {
-                    session.worker_id == worker_id && session.namespace == namespace
-                });
-        let quotas = inner.config.tenant_quotas.resolve_for(&namespace);
-        if !resume {
+        let quotas = inner.config.tenant_quotas.resolve_for(namespace);
+        if resuming_id.is_none() {
             if st.sessions.len() >= inner.live().max_sessions {
-                return Err(RuntimeError::exhausted("worker session limit reached").into());
+                return Err(RuntimeError::exhausted("worker session limit reached"));
             }
             let check_ns = quotas.max_sessions_per_namespace.is_some();
             let check_prefix =
@@ -330,10 +402,10 @@ impl Runtime {
                 let mut ns_sessions = 0usize;
                 let mut prefix_sessions = 0usize;
                 for session in st.sessions.values() {
-                    if check_ns && session.namespace == namespace {
+                    if check_ns && session.namespace() == namespace {
                         ns_sessions += 1;
                     }
-                    if check_prefix && session.namespace.starts_with(prefix) {
+                    if check_prefix && session.namespace().starts_with(prefix) {
                         prefix_sessions += 1;
                     }
                 }
@@ -342,8 +414,7 @@ impl Runtime {
                 {
                     return Err(RuntimeError::exhausted(format!(
                         "worker session limit reached for namespace '{namespace}'"
-                    ))
-                    .into());
+                    )));
                 }
                 if let (Some(prefix), Some(prefix_limit)) =
                     (quotas.matched_prefix, quotas.max_total_sessions)
@@ -351,14 +422,12 @@ impl Runtime {
                 {
                     return Err(RuntimeError::exhausted(format!(
                         "worker session limit reached for namespace prefix '{prefix}'"
-                    ))
-                    .into());
+                    )));
                 }
             }
         }
         if let Some(ns_iface_limit) = quotas.max_interfaces_per_namespace {
-            let resuming_id = resume.then_some(hello.resume_session_id.as_str());
-            let kept_other = st.sessions_by_interface.get(&namespace).map_or(0, |m| {
+            let kept_other = st.sessions_by_interface.get(namespace).map_or(0, |m| {
                 m.iter()
                     .filter(|(iface, ids)| {
                         !interfaces.contains(iface.as_str())
@@ -372,62 +441,73 @@ impl Runtime {
             if kept_other + interfaces.len() > ns_iface_limit {
                 return Err(RuntimeError::exhausted(format!(
                     "registered interface limit reached for namespace '{namespace}'"
-                ))
-                .into());
+                )));
             }
         }
-        st.connection_seq += 1;
-        let connection = st.connection_seq;
-        let capacity = (max_concurrency as usize * 4 + hello.held_lease_ids.len() + 8).max(64);
-        let (tx, messages) = mpsc::channel(capacity);
-        let session_id = if resume {
-            hello.resume_session_id.clone()
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn upsert_session(
+        &self,
+        st: &mut State,
+        validated: ValidatedHello,
+        namespace: String,
+        forced_pool: Option<String>,
+        token_jti: Option<String>,
+        token_exp: Option<u64>,
+        resume: bool,
+        tx: mpsc::Sender<pb::ServerMessage>,
+        connection: u64,
+        now: u64,
+    ) -> (Arc<str>, bool, Vec<String>) {
+        let session_id: Arc<str> = if resume {
+            Arc::from(validated.resume_session_id)
         } else {
-            new_id()
+            new_id_arc()
         };
         let mut was_draining = false;
         if resume {
             st.unindex_session(&session_id);
             let session = st.sessions.get_mut(&session_id).expect("resumed session");
             was_draining = session.draining;
-            session.pool = pool;
-            session.forced_pool = principal.forced_pool;
+            session.pool = validated.pool;
+            session.forced_pool = forced_pool;
             session.token_jti = token_jti;
             session.token_exp = token_exp;
-            session.interfaces = interfaces;
-            session.attributes = attributes;
-            session.metadata = metadata;
-            session.total_capacity = total_capacity;
-            session.max_concurrency = max_concurrency;
-            session.reported_free = max_concurrency;
+            session.interfaces = validated.interfaces;
+            session.attributes = validated.attributes;
+            session.metadata = validated.metadata;
+            session.total_capacity = validated.total_capacity;
+            session.max_concurrency = validated.max_concurrency;
+            session.reported_free = validated.max_concurrency;
             session.assigned_since_report = 0;
-            session.tx = Some(tx.clone());
+            session.tx = Some(tx);
             session.connection = connection;
             session.disconnected_at_ms = None;
             session.last_seen_ms = now;
         } else {
             st.sessions.insert(
-                session_id.clone(),
+                Arc::clone(&session_id),
                 Session {
-                    id: session_id.clone(),
-                    worker_id: worker_id.clone(),
-                    namespace: namespace.clone(),
-                    pool,
-                    forced_pool: principal.forced_pool,
+                    id: Arc::clone(&session_id),
+                    worker_key: (Arc::from(namespace), Arc::from(validated.worker_id)),
+                    pool: validated.pool,
+                    forced_pool,
                     token_jti,
                     token_exp,
-                    interfaces,
-                    attributes,
-                    metadata,
-                    total_capacity,
-                    max_concurrency,
-                    reported_free: max_concurrency,
+                    interfaces: validated.interfaces,
+                    attributes: validated.attributes,
+                    metadata: validated.metadata,
+                    total_capacity: validated.total_capacity,
+                    max_concurrency: validated.max_concurrency,
+                    reported_free: validated.max_concurrency,
                     assigned_since_report: 0,
                     active: BTreeSet::new(),
                     reserved: Default::default(),
                     load: WorkerLoad::default(),
                     draining: false,
-                    tx: Some(tx.clone()),
+                    tx: Some(tx),
                     connection,
                     connected_at_ms: now,
                     last_seen_ms: now,
@@ -439,67 +519,99 @@ impl Runtime {
         }
         st.index_session(&session_id);
         if let Some(record) = st.upsert_live_worker(&session_id, now)
-            && inner.worker_registry_enabled()
+            && self.inner.worker_registry_enabled()
         {
-            inner.persist_worker_op(crate::journal::JournalOp::WorkerUpsert(Box::new(record)));
+            self.inner
+                .persist_worker_op(crate::journal::JournalOp::WorkerUpsert(Box::new(record)));
         }
+        (session_id, was_draining, validated.held_lease_ids)
+    }
 
+    fn reconcile_held_leases(
+        &self,
+        st: &mut State,
+        session_id: &Arc<str>,
+        namespace: &str,
+        worker_id: &str,
+        held_lease_ids: Vec<String>,
+        now: u64,
+    ) -> (Vec<String>, Vec<String>) {
         // Leases the worker still holds move to this session when they belong
         // to the same worker and namespace in this generation; every other one is fenced.
-        let held: BTreeSet<String> = hello.held_lease_ids.into_iter().collect();
+        let held: BTreeSet<String> = held_lease_ids.into_iter().collect();
         let mut resumed = Vec::new();
         let mut fenced = Vec::new();
         for lease_id in &held {
-            let movable = st.leases.get(lease_id).is_some_and(|lease| {
+            let movable = st.leases.get(lease_id.as_str()).is_some_and(|lease| {
                 !lease.cancelling
                     && st.sessions.get(&lease.session_id).is_some_and(|owner| {
-                        owner.worker_id == worker_id && owner.namespace == namespace
+                        owner.worker_id() == worker_id && owner.namespace() == namespace
                     })
             });
             if !movable {
                 fenced.push(lease_id.clone());
                 continue;
             }
-            let lease = st.leases.get_mut(lease_id).expect("lease");
-            let previous = std::mem::replace(&mut lease.session_id, session_id.clone());
-            let job_id = lease.job_id.clone();
-            let reserved = lease.reserved.clone();
+            let (lease_arc_id, previous, job_id, meta) = {
+                let (key, lease) = st.leases.get_key_value(lease_id.as_str()).expect("lease");
+                (
+                    Arc::clone(key),
+                    Arc::clone(&lease.session_id),
+                    Arc::clone(&lease.job_id),
+                    Arc::clone(&lease.meta),
+                )
+            };
+            st.leases
+                .get_mut(lease_id.as_str())
+                .expect("lease")
+                .session_id = Arc::clone(session_id);
             if let Some(old) = st.sessions.get_mut(&previous) {
-                old.detach(lease_id, &reserved);
+                old.detach(lease_id, &meta.demand.required_capacity);
             }
             st.sessions
-                .get_mut(&session_id)
+                .get_mut(session_id)
                 .expect("session")
-                .attach(lease_id.clone(), &reserved);
+                .attach(lease_arc_id, &meta.demand.required_capacity);
             if let Some(attempt) = st
                 .jobs
                 .get_mut(&job_id)
                 .and_then(|job| job.attempt.as_mut())
             {
-                attempt.session_id = session_id.clone();
+                attempt.session_id = Arc::clone(session_id);
             }
             resumed.push(lease_id.clone());
         }
         // Leases this session had but the worker no longer reports are lost.
-        let forgotten: Vec<String> = st.sessions[&session_id]
+        let forgotten: Vec<Arc<str>> = st.sessions[session_id]
             .active
             .iter()
-            .filter(|lease| !held.contains(*lease))
+            .filter(|lease| !held.contains(lease.as_ref()))
             .cloned()
             .collect();
         for lease_id in forgotten {
-            self.lease_lost_locked(&mut st, &lease_id, now);
+            self.lease_lost_locked(st, &lease_id, now);
         }
+        (resumed, fenced)
+    }
 
+    fn send_welcome_frames(
+        &self,
+        tx: &mpsc::Sender<pb::ServerMessage>,
+        session_id: &str,
+        generation: u64,
+        resumed: Vec<String>,
+        was_draining: bool,
+        fenced: Vec<String>,
+    ) {
         let (hb_interval, hb_timeout) = {
-            let live = inner.live();
+            let live = self.inner.live();
             (live.heartbeat_interval, live.heartbeat_timeout)
         };
-        let limits = &inner.config.limits;
+        let limits = &self.inner.config.limits;
         let welcome = pb::ServerMessage {
             msg: Some(pb::server_message::Msg::Welcome(pb::Welcome {
-                session_id: session_id.clone(),
-                generation: st.generation,
+                session_id: session_id.to_string(),
+                generation,
                 heartbeat_interval_ms: u32::try_from(hb_interval.as_millis()).unwrap_or(u32::MAX),
                 heartbeat_timeout_ms: u32::try_from(hb_timeout.as_millis()).unwrap_or(u32::MAX),
                 limits: Some(pb::Limits {
@@ -527,16 +639,10 @@ impl Runtime {
                 })),
             });
         }
-        inner.dispatch_locked(&mut st, now);
-        Ok(SessionHandle {
-            session_id,
-            connection,
-            messages,
-        })
     }
 
     /// Ends the attempt of `lease_id` as lost by its worker.
-    fn lease_lost_locked(&self, st: &mut super::state::State, lease_id: &str, now: u64) {
+    fn lease_lost_locked(&self, st: &mut State, lease_id: &str, now: u64) {
         let Some(lease) = st.leases.get(lease_id) else {
             return;
         };
@@ -544,12 +650,15 @@ impl Runtime {
             self.inner.release_lease_locked(st, lease_id);
             return;
         }
-        let job_id = lease.job_id.clone();
+        let job_id = Arc::clone(&lease.job_id);
         let Some(job) = st.jobs.get(&job_id) else {
             self.inner.release_lease_locked(st, lease_id);
             return;
         };
-        let current = job.attempt.as_ref().is_some_and(|a| a.lease_id == lease_id);
+        let current = job
+            .attempt
+            .as_ref()
+            .is_some_and(|a| a.lease_id.as_ref() == lease_id);
         // Its attempt start is still being committed and the Assign not yet
         // sent, so the worker cannot have reported it.
         if current && matches!(job.phase, Phase::Starting) {
@@ -579,121 +688,171 @@ impl Runtime {
         let inner = &self.inner;
         let mut st = inner.lock();
         let now = now_ms();
-        let session = st
-            .sessions
-            .get_mut(session_id)
-            .filter(|session| session.connection == connection && session.tx.is_some())
-            .ok_or_else(|| RuntimeError::stale("session is no longer current"))?;
-        session.last_seen_ms = now;
-        let worker_key = (session.namespace.clone(), session.worker_id.clone());
-        // Only messages that can open a slot are worth a dispatch pass.
-        let mut may_free_slot = false;
         match message {
             pb::worker_message::Msg::Hello(_) => {
+                let _ = st
+                    .sessions
+                    .get(session_id)
+                    .filter(|session| session.connection == connection && session.tx.is_some())
+                    .ok_or_else(|| RuntimeError::stale("session is no longer current"))?;
                 return Err(RuntimeError::invalid("Hello may only open a session"));
             }
             pb::worker_message::Msg::Credit(credit) => {
+                let state = &mut *st;
+                let session = state
+                    .sessions
+                    .get_mut(session_id)
+                    .filter(|session| session.connection == connection && session.tx.is_some())
+                    .ok_or_else(|| RuntimeError::stale("session is no longer current"))?;
+                session.last_seen_ms = now;
                 session.reported_free = credit.free_slots;
                 session.assigned_since_report = 0;
-                may_free_slot = true;
+                if let Some(record) = state.workers.get_mut(&session.worker_key) {
+                    record.last_seen_ms = record.last_seen_ms.max(now);
+                }
+                if !state.queued_jobs_empty() {
+                    inner.dispatch_locked(state, now);
+                }
+                return Ok(());
             }
             pb::worker_message::Msg::Heartbeat(heartbeat) => {
+                let state = &mut *st;
+                let session = state
+                    .sessions
+                    .get_mut(session_id)
+                    .filter(|session| session.connection == connection && session.tx.is_some())
+                    .ok_or_else(|| RuntimeError::stale("session is no longer current"))?;
+                session.last_seen_ms = now;
                 if let Some(load) = heartbeat.load {
                     session.load = worker_load(load);
                 }
+                if let Some(record) = state.workers.get_mut(&session.worker_key) {
+                    record.last_seen_ms = record.last_seen_ms.max(now);
+                }
+                return Ok(());
             }
-            pb::worker_message::Msg::Draining(draining) => {
-                session.draining = true;
-                if draining.preempting {
-                    let leases: Vec<String> = session.active.iter().cloned().collect();
-                    for lease_id in leases {
-                        let Some(lease) = st.leases.get(&lease_id) else {
-                            continue;
-                        };
-                        if lease.cancelling {
-                            continue;
+            other => {
+                let (session_arc_id, worker_key, draining_leases) = {
+                    let session = st
+                        .sessions
+                        .get_mut(session_id)
+                        .filter(|session| session.connection == connection && session.tx.is_some())
+                        .ok_or_else(|| RuntimeError::stale("session is no longer current"))?;
+                    session.last_seen_ms = now;
+                    let leases = if matches!(
+                        other,
+                        pb::worker_message::Msg::Draining(pb::Draining { preempting: true })
+                    ) {
+                        session.draining = true;
+                        session.active.iter().cloned().collect()
+                    } else {
+                        if matches!(other, pb::worker_message::Msg::Draining(_)) {
+                            session.draining = true;
                         }
-                        let job_id = lease.job_id.clone();
-                        let preemptable = st.jobs.get(&job_id).is_some_and(|job| {
-                            matches!(job.phase, Phase::Assigned | Phase::Running)
-                                && job.attempt.as_ref().is_some_and(|a| {
-                                    a.lease_id == lease_id && a.stream.try_deactivate_if_unexposed()
-                                })
-                        });
-                        if preemptable {
+                        Vec::new()
+                    };
+                    (Arc::clone(&session.id), session.worker_key.clone(), leases)
+                };
+                let mut may_free_slot = false;
+                match other {
+                    pb::worker_message::Msg::Draining(draining) => {
+                        if draining.preempting {
+                            for lease_id in draining_leases {
+                                let Some(lease) = st.leases.get(&lease_id) else {
+                                    continue;
+                                };
+                                if lease.cancelling {
+                                    continue;
+                                }
+                                let job_id = Arc::clone(&lease.job_id);
+                                let preemptable = st.jobs.get(&job_id).is_some_and(|job| {
+                                    matches!(job.phase, Phase::Assigned | Phase::Running)
+                                        && job.attempt.as_ref().is_some_and(|a| {
+                                            a.lease_id == lease_id
+                                                && a.stream.try_deactivate_if_unexposed()
+                                        })
+                                });
+                                if preemptable {
+                                    inner.attempt_ended_locked(
+                                        &mut st,
+                                        &job_id,
+                                        ErrorInfo::new(
+                                            codes::WORKER_PREEMPTED,
+                                            "worker preempted while draining",
+                                            true,
+                                        ),
+                                        LeaseEnd::Cancel(codes::WORKER_PREEMPTED.to_string()),
+                                        None,
+                                        now,
+                                    );
+                                    may_free_slot = true;
+                                }
+                            }
+                        }
+                    }
+                    pb::worker_message::Msg::CancelAck(ack) => {
+                        if st.leases.get(ack.lease_id.as_str()).is_some_and(|lease| {
+                            lease.session_id.as_ref() == session_id && lease.cancelling
+                        }) {
+                            inner.release_lease_locked(&mut st, &ack.lease_id);
+                            may_free_slot = true;
+                        }
+                    }
+                    pb::worker_message::Msg::AssignReply(reply) => {
+                        let job_id = st
+                            .leases
+                            .get(reply.lease_id.as_str())
+                            .filter(|lease| {
+                                lease.session_id.as_ref() == session_id && !lease.cancelling
+                            })
+                            .map(|lease| Arc::clone(&lease.job_id))
+                            .ok_or_else(|| {
+                                RuntimeError::stale("lease is not active on this session")
+                            })?;
+                        let job = st.jobs.get_mut(&job_id).expect("leased job");
+                        let current = job
+                            .attempt
+                            .as_ref()
+                            .is_some_and(|attempt| attempt.lease_id.as_ref() == reply.lease_id);
+                        if current && reply.accepted {
+                            if matches!(job.phase, Phase::Assigned) {
+                                st.update_job(&job_id, |job| {
+                                    job.phase = Phase::Running;
+                                    job.updated_at_ms = now;
+                                });
+                            }
+                        } else if current && matches!(job.phase, Phase::Assigned | Phase::Running) {
+                            job.rejected_sessions.insert(session_arc_id);
+                            let reason = if reply.reject_reason.is_empty() {
+                                "worker rejected the assignment".to_string()
+                            } else {
+                                super::api::truncate_utf8(
+                                    reply.reject_reason,
+                                    super::api::MAX_ERROR_MESSAGE_BYTES,
+                                )
+                            };
                             inner.attempt_ended_locked(
                                 &mut st,
                                 &job_id,
-                                ErrorInfo::new(
-                                    codes::WORKER_PREEMPTED,
-                                    "worker preempted while draining",
-                                    true,
-                                ),
-                                LeaseEnd::Cancel(codes::WORKER_PREEMPTED.to_string()),
+                                ErrorInfo::new(codes::WORKER_REJECTED, reason, true),
+                                LeaseEnd::Release,
                                 None,
                                 now,
                             );
                             may_free_slot = true;
                         }
                     }
+                    pb::worker_message::Msg::Hello(_)
+                    | pb::worker_message::Msg::Credit(_)
+                    | pb::worker_message::Msg::Heartbeat(_) => unreachable!(),
+                }
+                if let Some(record) = st.workers.get_mut(&worker_key) {
+                    record.last_seen_ms = record.last_seen_ms.max(now);
+                }
+                if may_free_slot && !st.queued_jobs_empty() {
+                    inner.dispatch_locked(&mut st, now);
                 }
             }
-            pb::worker_message::Msg::CancelAck(ack) => {
-                if st
-                    .leases
-                    .get(&ack.lease_id)
-                    .is_some_and(|lease| lease.session_id == session_id && lease.cancelling)
-                {
-                    inner.release_lease_locked(&mut st, &ack.lease_id);
-                    may_free_slot = true;
-                }
-            }
-            pb::worker_message::Msg::AssignReply(reply) => {
-                let job_id = st
-                    .leases
-                    .get(&reply.lease_id)
-                    .filter(|lease| lease.session_id == session_id && !lease.cancelling)
-                    .map(|lease| lease.job_id.clone())
-                    .ok_or_else(|| RuntimeError::stale("lease is not active on this session"))?;
-                let job = st.jobs.get_mut(&job_id).expect("leased job");
-                let current = job
-                    .attempt
-                    .as_ref()
-                    .is_some_and(|attempt| attempt.lease_id == reply.lease_id);
-                if current && reply.accepted {
-                    if matches!(job.phase, Phase::Assigned) {
-                        st.update_job(&job_id, |job| {
-                            job.phase = Phase::Running;
-                            job.updated_at_ms = now;
-                        });
-                    }
-                } else if current && matches!(job.phase, Phase::Assigned | Phase::Running) {
-                    job.rejected_sessions.insert(session_id.to_string());
-                    let reason = if reply.reject_reason.is_empty() {
-                        "worker rejected the assignment".to_string()
-                    } else {
-                        super::api::truncate_utf8(
-                            reply.reject_reason,
-                            super::api::MAX_ERROR_MESSAGE_BYTES,
-                        )
-                    };
-                    inner.attempt_ended_locked(
-                        &mut st,
-                        &job_id,
-                        ErrorInfo::new(codes::WORKER_REJECTED, reason, true),
-                        LeaseEnd::Release,
-                        None,
-                        now,
-                    );
-                    may_free_slot = true;
-                }
-            }
-        }
-        if let Some(record) = st.workers.get_mut(&worker_key) {
-            record.last_seen_ms = record.last_seen_ms.max(now);
-        }
-        if may_free_slot {
-            inner.dispatch_locked(&mut st, now);
         }
         Ok(())
     }
@@ -725,7 +884,7 @@ impl Runtime {
         let session = st
             .sessions
             .get_mut(session_id)
-            .filter(|session| namespace.is_none_or(|ns| session.namespace == ns))
+            .filter(|session| namespace.is_none_or(|ns| session.namespace() == ns))
             .ok_or_else(|| RuntimeError::not_found("worker session", session_id))?;
         session.draining = true;
         inner.send_locked(
@@ -816,68 +975,97 @@ impl Runtime {
         auth: &crate::auth::AuthPolicy,
         open: &pb::AttemptOpen,
     ) -> Result<Option<(AttemptLink, u64)>, WorkerOpenError> {
-        let inner = &self.inner;
-        let mut st = inner.lock();
-        let now = now_ms();
         WorkerOpenError::check_auth(auth, principal)?;
         let namespace = principal.namespace.as_str();
-        let live_job_id = (open.generation == st.generation)
-            .then(|| {
-                st.leases
-                    .get(&open.lease_id)
-                    .filter(|lease| !lease.cancelling)
-                    .map(|lease| lease.job_id.clone())
-            })
-            .flatten();
-        if let Some(job_id) = live_job_id {
-            let job = st.jobs.get_mut(&job_id).expect("leased job");
-            if job.namespace != namespace {
-                return Err(RuntimeError::stale(
-                    "lease is not active in this generation and has no recorded outcome",
-                )
-                .into());
-            }
-            let Some(attempt) = job
-                .attempt
-                .as_ref()
-                .filter(|attempt| attempt.lease_id == open.lease_id)
-            else {
-                return Err(RuntimeError::stale("lease is not the job's current attempt").into());
-            };
-            let resume_from = attempt.stream.last_frame_seq();
-            let stream = Arc::clone(&attempt.stream);
-            let inputs = attempt.inputs_via_attempt.then(|| InputPlan {
-                objects: job.spec.inputs.clone(),
-                params: job.spec.params.clone(),
-                streaming: job.input.clone(),
-            });
-            if matches!(job.phase, Phase::Assigned) {
-                st.update_job(&job_id, |job| {
-                    job.phase = Phase::Running;
-                    job.updated_at_ms = now;
-                });
-            }
-            return Ok(Some((
-                AttemptLink::Live {
-                    lease_id: open.lease_id.clone(),
-                    resume_from,
-                    inputs,
-                    stream,
-                },
-                resume_from,
-            )));
+        struct DeferredInputs {
+            payload: Option<Arc<super::state::JobPayload>>,
+            streaming: Option<Arc<InputLog>>,
         }
-        if let Some((job_id, _)) = st.finished_leases.get(&open.lease_id)
-            && super::identity::decode_scoped_id(job_id).0 == namespace
-        {
-            return Ok(Some((
+        enum Opened {
+            Live {
+                stream: Arc<AttemptStream>,
+                inputs: Option<DeferredInputs>,
+            },
+            Replay,
+            Miss,
+        }
+        let opened = {
+            let mut st = self.inner.lock();
+            let state = &mut *st;
+            if open.generation == state.generation
+                && let Some(lease) = state
+                    .leases
+                    .get(open.lease_id.as_str())
+                    .filter(|lease| !lease.cancelling)
+            {
+                let job = state.jobs.get_mut(&lease.job_id).expect("leased job");
+                if job.namespace != namespace {
+                    return Err(RuntimeError::stale(
+                        "lease is not active in this generation and has no recorded outcome",
+                    )
+                    .into());
+                }
+                let Some(attempt) = job
+                    .attempt
+                    .as_ref()
+                    .filter(|attempt| attempt.lease_id.as_ref() == open.lease_id)
+                else {
+                    return Err(
+                        RuntimeError::stale("lease is not the job's current attempt").into(),
+                    );
+                };
+                let stream = Arc::clone(&attempt.stream);
+                let inputs = attempt.inputs_via_attempt.then(|| DeferredInputs {
+                    payload: job.payload.clone(),
+                    streaming: job.input.clone(),
+                });
+                // `Assigned` and `Running` share `JobState::Running` in `JobIndex`,
+                // so flipping phase in place needs no index update or clock read.
+                if matches!(job.phase, Phase::Assigned) {
+                    job.phase = Phase::Running;
+                }
+                Opened::Live { stream, inputs }
+            } else if let Some((job_id, _)) = state.finished_leases.get(open.lease_id.as_str())
+                && super::identity::decode_scoped_id(job_id).0 == namespace
+            {
+                Opened::Replay
+            } else {
+                Opened::Miss
+            }
+        };
+        match opened {
+            Opened::Live { stream, inputs } => {
+                let resume_from = stream.last_frame_seq();
+                let inputs = inputs.map(|DeferredInputs { payload, streaming }| match payload {
+                    Some(payload) => InputPlan {
+                        objects: payload.inputs.clone(),
+                        params: payload.params.clone(),
+                        streaming,
+                    },
+                    None => InputPlan {
+                        objects: Vec::new(),
+                        params: Bytes::new(),
+                        streaming,
+                    },
+                });
+                Ok(Some((
+                    AttemptLink::Live {
+                        lease_id: open.lease_id.clone(),
+                        resume_from,
+                        inputs,
+                        stream,
+                    },
+                    resume_from,
+                )))
+            }
+            Opened::Replay => Ok(Some((
                 AttemptLink::Replay {
                     lease_id: open.lease_id.clone(),
                 },
                 0,
-            )));
+            ))),
+            Opened::Miss => Ok(None),
         }
-        Ok(None)
     }
 
     /// Appends one output frame using the attempt's direct stream handle,
@@ -990,18 +1178,16 @@ impl Runtime {
                 .get(lease_id)
                 .filter(|lease| !lease.cancelling)
                 .ok_or_else(|| RuntimeError::stale("lease is no longer active"))?;
-            let job_id = lease.job_id.clone();
+            let job_id = Arc::clone(&lease.job_id);
             let job = st.jobs.get_mut(&job_id).expect("leased job");
             let attempt = job
                 .attempt
                 .as_ref()
-                .filter(|attempt| attempt.lease_id == lease_id)
+                .filter(|attempt| attempt.lease_id.as_ref() == lease_id)
                 .ok_or_else(|| RuntimeError::stale("lease is not the job's current attempt"))?;
             let stream = Arc::clone(&attempt.stream);
             if matches!(job.phase, Phase::Assigned) {
-                st.update_job(&job_id, |job| {
-                    job.phase = Phase::Running;
-                });
+                job.phase = Phase::Running;
             }
             stream
         };
@@ -1012,10 +1198,17 @@ impl Runtime {
         let inner = &self.inner;
         let mut st = inner.lock();
         let now = now_ms();
-        let current = st.jobs.get(job_id).is_some_and(|job| {
-            !job.is_terminal() && job.attempt.as_ref().is_some_and(|a| a.lease_id == lease_id)
+        let lease_arc = st.jobs.get(job_id).and_then(|job| {
+            (!job.is_terminal())
+                .then(|| {
+                    job.attempt
+                        .as_ref()
+                        .filter(|a| a.lease_id.as_ref() == lease_id)
+                        .map(|a| Arc::clone(&a.lease_id))
+                })
+                .flatten()
         });
-        if current {
+        if let Some(lease_arc) = lease_arc {
             let error = ErrorInfo::new(
                 codes::CONSUMER_STALLED,
                 format!("consumer did not read output for {}s", stall.as_secs()),
@@ -1025,7 +1218,7 @@ impl Runtime {
                 &mut st,
                 job_id,
                 TerminalPlan {
-                    cancel_lease: Some((lease_id.to_string(), codes::CONSUMER_STALLED.to_string())),
+                    cancel_lease: Some((lease_arc, codes::CONSUMER_STALLED.to_string())),
                     ..TerminalPlan::new(JobState::Failed, Some(error))
                 },
                 now,
@@ -1068,10 +1261,10 @@ impl Runtime {
                 Vec::new(),
             ),
         };
-        let digest = outcome_digest(&outputs, error.as_ref());
-        let lease_id = link.lease_id().to_string();
-        let compare = |recorded: &str| {
-            if recorded == digest {
+        let digest = outcome_digest_bytes(&outputs, error.as_ref());
+        let lease_id = link.lease_id();
+        let compare_bytes = |recorded: &[u8; 32]| {
+            if recorded == &digest {
                 FinishStatus::Committed
             } else {
                 FinishStatus::Rejected(
@@ -1083,32 +1276,35 @@ impl Runtime {
             let inner = &self.inner;
             let mut st = inner.lock();
             let now = now_ms();
-            if let Some((_, recorded)) = st.finished_leases.get(&lease_id) {
-                return Ok(compare(recorded));
+            if let Some((_, recorded)) = st.finished_leases.get(lease_id) {
+                return Ok(compare_bytes(recorded));
             }
             // No live lease and no receipt in memory: ask the journal below.
-            let Some(lease) = st.leases.get(&lease_id) else {
+            let Some((lease_arc_id, job_id, cancelling)) = st
+                .leases
+                .get_key_value(lease_id)
+                .map(|(k, lease)| (Arc::clone(k), Arc::clone(&lease.job_id), lease.cancelling))
+            else {
                 break 'lock None;
             };
             if matches!(link, AttemptLink::Replay { .. }) {
                 return Ok(FinishStatus::Fenced("lease is not finished".to_string()));
             }
-            if let Some(job) = st.jobs.get(&lease.job_id) {
+            if let Some(job) = st.jobs.get(&job_id) {
                 job.ensure_accessible()?;
             }
-            if lease.cancelling {
-                inner.release_lease_locked(&mut st, &lease_id);
+            if cancelling {
+                inner.release_lease_locked(&mut st, lease_id);
                 inner.dispatch_locked(&mut st, now);
                 return Ok(FinishStatus::Fenced("the job was cancelled".to_string()));
             }
-            let job_id = lease.job_id.clone();
             let job = st.jobs.get_mut(&job_id).expect("leased job");
             match &job.phase {
                 Phase::Terminating(plan)
                     if plan
                         .finished
                         .as_ref()
-                        .is_some_and(|(lease, _)| *lease == lease_id) =>
+                        .is_some_and(|(lease, _)| lease.as_ref() == lease_id) =>
                 {
                     let same = plan.finished.as_ref().is_some_and(|(_, d)| *d == digest);
                     if !same {
@@ -1121,12 +1317,16 @@ impl Runtime {
                     Some(rx)
                 }
                 Phase::Assigned | Phase::Running
-                    if job.attempt.as_ref().is_some_and(|a| a.lease_id == lease_id) =>
+                    if job
+                        .attempt
+                        .as_ref()
+                        .is_some_and(|a| a.lease_id.as_ref() == lease_id) =>
                 {
-                    let receipt = Some((lease_id.clone(), digest.clone()));
+                    let receipt = Some((Arc::clone(&lease_arc_id), digest));
                     match error {
                         None => {
-                            if let Some(sid) = job.attempt.as_ref().map(|a| a.session_id.clone())
+                            if let Some(sid) =
+                                job.attempt.as_ref().map(|a| Arc::clone(&a.session_id))
                                 && let Some(session) = st.sessions.get_mut(&sid)
                             {
                                 session.consecutive_failures = 0;
@@ -1137,7 +1337,7 @@ impl Runtime {
                                 &job_id,
                                 TerminalPlan {
                                     outputs,
-                                    release_lease: Some(lease_id.clone()),
+                                    release_lease: Some(lease_arc_id),
                                     finished: receipt,
                                     handler_duration_ms,
                                     ..TerminalPlan::new(JobState::Succeeded, None)
@@ -1185,8 +1385,11 @@ impl Runtime {
             Some(receiver) => receiver
                 .await
                 .map_err(|_| RuntimeError::unavailable("runtime stopped"))?,
-            None => Ok(match self.receipt_on_disk(&lease_id).await? {
-                Some((_, recorded)) => compare(&recorded),
+            None => Ok(match self.receipt_on_disk(lease_id).await? {
+                Some((_, recorded)) if recorded == hex(&digest) => FinishStatus::Committed,
+                Some(_) => FinishStatus::Rejected(
+                    "a different outcome was already recorded for this lease".to_string(),
+                ),
                 None => FinishStatus::Fenced("lease is no longer active".to_string()),
             }),
         }
@@ -1255,8 +1458,8 @@ mod tests {
     }
 
     fn check(runtime: &Runtime) -> Vec<(u32, i64)> {
-        let st = runtime.inner.lock();
-        super::super::state::assert_reservations(&st);
+        let mut st = runtime.inner.lock();
+        super::super::state::assert_reservations(&mut st);
         let mut held: Vec<(u32, i64)> = st
             .sessions
             .values()
@@ -1372,7 +1575,7 @@ mod tests {
         check(&runtime);
         runtime.session_closed(&session_id, handle.connection);
         runtime.inner.fire(super::super::TimerKey::SessionGrace {
-            session_id,
+            session_id: Arc::from(session_id),
             connection: handle.connection,
         });
         check(&runtime);
@@ -1426,7 +1629,7 @@ mod tests {
                 })
                 .await
                 .unwrap();
-            assert_matches_jobs(&runtime.inner.lock());
+            assert_matches_jobs(&mut runtime.inner.lock());
             assert_eq!(runtime.stats().running, 1);
 
             let outcome = match terminal {
@@ -1445,7 +1648,7 @@ mod tests {
                 .await
                 .unwrap();
 
-            assert_matches_jobs(&runtime.inner.lock());
+            assert_matches_jobs(&mut runtime.inner.lock());
             assert_eq!(runtime.stats().running, 0);
             let listed = runtime.list_jobs(JobFilter::default()).await.unwrap();
             assert_eq!(listed.jobs.len(), 1);
@@ -1455,7 +1658,7 @@ mod tests {
             {
                 let mut st = runtime.inner.lock();
                 runtime.inner.evict_terminal_locked(&mut st, u64::MAX);
-                assert_matches_jobs(&st);
+                assert_matches_jobs(&mut st);
             }
             let listed = runtime.list_jobs(JobFilter::default()).await.unwrap();
             assert!(listed.jobs.is_empty());
@@ -1504,7 +1707,7 @@ mod tests {
         // Every deadline of a finished job is cancelled, whichever kind it is.
         let timers = runtime.inner.timers.lock();
         assert!(timers.keys.is_empty(), "{:?}", timers.keys.values());
-        assert_eq!(timers.cancelled.len(), 9);
+        assert_eq!(timers.dead, 9);
     }
 
     #[tokio::test]
@@ -1698,8 +1901,10 @@ mod tests {
         }
         // Alpha's session still holds its lease.
         assert_eq!(
-            runtime.inner.lock().leases[&lease_id].session_id,
-            alpha_session.session_id
+            runtime.inner.lock().leases[lease_id.as_str()]
+                .session_id
+                .as_ref(),
+            alpha_session.session_id.as_str()
         );
     }
 
@@ -1775,13 +1980,13 @@ mod tests {
             let st = runtime.inner.lock();
             let scoped1 =
                 super::super::identity::encode_scoped_id(crate::auth::DEFAULT_NAMESPACE, "job-1");
-            let job1 = &st.jobs[&scoped1];
+            let job1 = &st.jobs[scoped1.as_str()];
             assert!(job1.total_timer.is_some());
             assert_eq!(job1.timers.len(), 2);
             let timers = runtime.inner.timers.lock();
-            assert!(!timers.keys.values().any(|k| matches!(
+            assert!(!timers.keys.values().any(|(_, k)| matches!(
                 k,
-                super::super::TimerKey::ExecutionDeadline { job_id, .. } if job_id == &scoped1
+                super::super::TimerKey::ExecutionDeadline { job_id, .. } if job_id.as_ref() == scoped1
             )));
         }
 

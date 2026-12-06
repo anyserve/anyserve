@@ -1,7 +1,7 @@
 //! Canonical fingerprints: the idempotency hash of a job specification, the
 //! digest of a worker's result, and the bijective `(namespace, job_id)` storage key.
 
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use sha2::{Digest, Sha256};
 
@@ -22,6 +22,14 @@ pub(crate) fn encode_scoped_id(namespace: &str, raw_job_id: &str) -> String {
         raw_job_id.to_string()
     } else {
         format!("{SCOPED_PREFIX}{namespace}:{raw_job_id}")
+    }
+}
+
+pub(crate) fn encode_scoped_arc(namespace: &str, raw_job_id: &Arc<str>) -> Arc<str> {
+    if namespace == DEFAULT_NAMESPACE && !raw_job_id.starts_with(SCOPED_PREFIX) {
+        Arc::clone(raw_job_id)
+    } else {
+        Arc::from(format!("{SCOPED_PREFIX}{namespace}:{raw_job_id}"))
     }
 }
 
@@ -115,8 +123,12 @@ impl Canonical {
         }
     }
 
+    fn finish_bytes(self) -> [u8; 32] {
+        self.0.finalize().into()
+    }
+
     fn finish(self) -> String {
-        hex(&self.0.finalize())
+        hex(&self.finish_bytes())
     }
 }
 
@@ -195,32 +207,37 @@ pub(crate) fn spec_hash(spec: &JobSpec, durability: Durability) -> String {
     hash.finish()
 }
 
-/// Digest of an attempt's reported outcome, used to recognise a repeated
-/// completion of the same lease.
-pub(crate) fn outcome_digest(outputs: &[Object], error: Option<&ErrorInfo>) -> String {
+/// Compact 32-byte digest of an attempt's reported outcome, used to recognise a
+/// repeated completion of the same lease without allocating a hex string.
+pub(crate) fn outcome_digest_bytes(outputs: &[Object], error: Option<&ErrorInfo>) -> [u8; 32] {
     match error {
         None => {
             if let [Object::Inline { data, metadata }] = outputs {
                 let mut hash = Canonical::from_prefix(result_succeeded_one_inline_prefix());
                 hash.bytes(data);
                 hash.map(metadata.iter());
-                return hash.finish();
+                return hash.finish_bytes();
             }
             let mut hash = Canonical::from_prefix(result_succeeded_prefix());
             hash.u64(outputs.len() as u64);
             for output in outputs {
                 hash.object(output);
             }
-            hash.finish()
+            hash.finish_bytes()
         }
         Some(error) => {
             let mut hash = Canonical::from_prefix(result_failed_prefix());
             hash.str(&error.code);
             hash.str(&error.message);
             hash.u64(error.retryable as u64);
-            hash.finish()
+            hash.finish_bytes()
         }
     }
+}
+
+#[cfg(test)]
+pub(crate) fn outcome_digest(outputs: &[Object], error: Option<&ErrorInfo>) -> String {
+    hex(&outcome_digest_bytes(outputs, error))
 }
 
 pub(crate) fn hex(bytes: &[u8]) -> String {

@@ -65,7 +65,8 @@ impl Runtime {
                 .map(|job| view_from_stored(job, false))
                 .collect::<Vec<_>>()
         } else {
-            let st = self.inner.lock();
+            let mut st = self.inner.lock();
+            st.ensure_job_index(crate::now_ms());
             st.job_index
                 .scan(
                     scan.namespace.as_deref(),

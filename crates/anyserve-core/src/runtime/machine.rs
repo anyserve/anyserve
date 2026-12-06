@@ -4,8 +4,9 @@
 //! commits. Commit results come back through continuations owned by the
 //! runtime, never through the RPC that caused them.
 
+use std::cell::RefCell;
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -16,14 +17,14 @@ use uuid::Uuid;
 
 use super::api::{
     Durability, ErrorInfo, EventKind, InterfacePolicy, JobSpec, JobState, JournalHealth, PoolTier,
-    codes, metadata_bytes,
+    codes,
 };
 use super::events::{JobLog, LogSubscription, Permit};
-use super::identity::decode_scoped_id;
+use super::identity::{decode_scoped_id, hex};
 use super::input::InputLog;
 use super::state::{
-    Attempt, AttemptStream, FinishStatus, Job, JobWaiter, Lease, Phase, QueueKey, Session, State,
-    TerminalPlan,
+    Attempt, AttemptStream, DeferredAssign, DeferredControlMsg, DeferredSend, FinishStatus, Job,
+    JobMeta, JobPayload, JobWaiter, Lease, Phase, QueueKey, Session, State, TerminalPlan,
 };
 use super::{Inner, JournalStatus, TimerKey};
 use crate::error::RuntimeError;
@@ -43,15 +44,91 @@ pub(crate) fn ms(duration: Duration) -> u64 {
     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
 }
 
-pub(crate) fn new_id() -> String {
-    Uuid::new_v4().to_string()
+/// Thread-local `xoshiro256++` PRNG seeded once per thread from the OS CSPRNG
+/// (`Uuid::new_v4`), formatting RFC-4122 UUIDv4 strings on the stack with zero
+/// syscalls on the hot path.
+struct FastUuidRng {
+    s: [u64; 4],
 }
 
-fn new_lease_id(inner: &Inner) -> String {
-    let raw = new_id();
+impl FastUuidRng {
+    fn seeded() -> Self {
+        let a = Uuid::new_v4().into_bytes();
+        let b = Uuid::new_v4().into_bytes();
+        let mut s = [
+            u64::from_le_bytes(a[0..8].try_into().expect("8 bytes")),
+            u64::from_le_bytes(a[8..16].try_into().expect("8 bytes")),
+            u64::from_le_bytes(b[0..8].try_into().expect("8 bytes")),
+            u64::from_le_bytes(b[8..16].try_into().expect("8 bytes")),
+        ];
+        if s == [0; 4] {
+            s = [
+                0x9E37_79B9_7F4A_7C15,
+                0xBF58_476D_1CE4_E5B9,
+                0x94D0_49BB_1331_11EB,
+                0x5DEE_CE66_D1CE_4E5B,
+            ];
+        }
+        Self { s }
+    }
+
+    #[inline]
+    fn next_u64(&mut self) -> u64 {
+        let result = self.s[0]
+            .wrapping_add(self.s[3])
+            .rotate_left(23)
+            .wrapping_add(self.s[0]);
+        let t = self.s[1] << 17;
+        self.s[2] ^= self.s[0];
+        self.s[3] ^= self.s[1];
+        self.s[1] ^= self.s[2];
+        self.s[0] ^= self.s[3];
+        self.s[2] ^= t;
+        self.s[3] = self.s[3].rotate_left(45);
+        result
+    }
+
+    #[inline]
+    fn next_uuid_buf(&mut self) -> [u8; 36] {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        const POS: [usize; 16] = [0, 2, 4, 6, 9, 11, 14, 16, 19, 21, 24, 26, 28, 30, 32, 34];
+        let mut bytes = [0u8; 16];
+        bytes[0..8].copy_from_slice(&self.next_u64().to_le_bytes());
+        bytes[8..16].copy_from_slice(&self.next_u64().to_le_bytes());
+        bytes[6] = (bytes[6] & 0x0f) | 0x40;
+        bytes[8] = (bytes[8] & 0x3f) | 0x80;
+        let mut out = [b'-'; 36];
+        for (i, &byte) in bytes.iter().enumerate() {
+            let p = POS[i];
+            out[p] = HEX[(byte >> 4) as usize];
+            out[p + 1] = HEX[(byte & 0x0f) as usize];
+        }
+        out
+    }
+}
+
+thread_local! {
+    static FAST_UUID_RNG: RefCell<FastUuidRng> = RefCell::new(FastUuidRng::seeded());
+}
+
+fn with_uuid_str<R>(f: impl FnOnce(&str) -> R) -> R {
+    let buf = FAST_UUID_RNG.with(|rng| rng.borrow_mut().next_uuid_buf());
+    let s = std::str::from_utf8(&buf).expect("UUID hex bytes are ASCII");
+    f(s)
+}
+
+pub(crate) fn new_id() -> String {
+    with_uuid_str(str::to_owned)
+}
+
+pub(crate) fn new_id_arc() -> Arc<str> {
+    with_uuid_str(|s| Arc::from(s))
+}
+
+pub(crate) fn new_lease_id(inner: &Inner) -> Arc<str> {
     match inner.postgres_config().filter(|pg| pg.shard_count > 1) {
-        Some(postgres) => encode_lease_id(postgres.shard_id, &raw),
-        None => raw,
+        Some(postgres) => with_uuid_str(|raw| Arc::from(encode_lease_id(postgres.shard_id, raw))),
+        None => new_id_arc(),
     }
 }
 
@@ -63,27 +140,8 @@ fn spec_payload_bytes(spec: &JobSpec) -> u64 {
         + spec.params.len() as u64
 }
 
-fn assign_inline_bytes(spec: &JobSpec) -> u64 {
-    spec_payload_bytes(spec)
-        + spec
-            .inputs
-            .iter()
-            .map(|o| metadata_bytes(o.metadata()) as u64)
-            .sum::<u64>()
-}
-
 pub(crate) fn to_proto_map<V: Clone>(map: &BTreeMap<String, V>) -> HashMap<String, V> {
     map.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
-}
-
-fn without_payload(spec: &JobSpec) -> JobSpec {
-    JobSpec {
-        demand: spec.demand.clone(),
-        inputs: Vec::new(),
-        params: Bytes::new(),
-        policy: spec.policy.clone(),
-        metadata: spec.metadata.clone(),
-    }
 }
 
 fn notify_job_waiters(waiters: &mut Vec<JobWaiter>, job: &Job) {
@@ -195,8 +253,8 @@ impl Inner {
         let max_offline = self.config.max_offline_workers;
         let cutoff = now.saturating_sub(retention_ms);
 
-        let mut expired: Vec<(String, String)> = Vec::new();
-        let mut kept_offline: Vec<(u64, u64, String, String)> = Vec::new();
+        let mut expired: Vec<(Arc<str>, Arc<str>)> = Vec::new();
+        let mut kept_offline: Vec<(u64, u64, Arc<str>, Arc<str>)> = Vec::new();
         for ((ns, wid), record) in &st.workers {
             let Some(offline_since) = record.offline_since_ms else {
                 continue;
@@ -205,9 +263,14 @@ impl Inner {
                 continue;
             }
             if retention_ms == 0 || max_offline == 0 || offline_since < cutoff {
-                expired.push((ns.clone(), wid.clone()));
+                expired.push((Arc::clone(ns), Arc::clone(wid)));
             } else {
-                kept_offline.push((offline_since, record.last_seen_ms, ns.clone(), wid.clone()));
+                kept_offline.push((
+                    offline_since,
+                    record.last_seen_ms,
+                    Arc::clone(ns),
+                    Arc::clone(wid),
+                ));
             }
         }
 
@@ -215,18 +278,19 @@ impl Inner {
         for key in expired {
             st.workers.remove(&key);
             ops.push(JournalOp::WorkerForget {
-                namespace: key.0,
-                worker_id: key.1,
+                namespace: key.0.to_string(),
+                worker_id: key.1.to_string(),
             });
         }
         if kept_offline.len() > max_offline {
             kept_offline.sort();
             let overflow = kept_offline.len() - max_offline;
             for (_, _, ns, wid) in kept_offline.into_iter().take(overflow) {
-                st.workers.remove(&(ns.clone(), wid.clone()));
+                let key = (ns, wid);
+                st.workers.remove(&key);
                 ops.push(JournalOp::WorkerForget {
-                    namespace: ns,
-                    worker_id: wid,
+                    namespace: key.0.to_string(),
+                    worker_id: key.1.to_string(),
                 });
             }
         }
@@ -278,9 +342,9 @@ impl Inner {
         Ok(())
     }
 
-    pub(crate) fn new_log(&self, st: &State, job_id: &str) -> Arc<JobLog> {
+    pub(crate) fn new_log(&self, st: &State, job_id: Arc<str>) -> Arc<JobLog> {
         Arc::new(JobLog::new(
-            job_id.to_string(),
+            job_id,
             st.generation << 32,
             self.config.event_log_max_events,
             self.config.event_log_max_bytes,
@@ -289,10 +353,10 @@ impl Inner {
     }
 
     pub(crate) fn queue_timeout(&self, job: &Job) -> Option<Duration> {
-        job.spec.policy.queue_timeout.or_else(|| {
+        job.meta.policy.queue_timeout.or_else(|| {
             self.live()
                 .interfaces
-                .get(&job.spec.demand.interface)
+                .get(&job.meta.demand.interface)
                 .and_then(|policy| policy.queue_timeout)
         })
     }
@@ -345,7 +409,7 @@ impl Inner {
             State::dec_in(
                 &mut st.in_flight_concurrency,
                 &job.namespace,
-                &job.spec.policy.concurrency_key,
+                &job.meta.policy.concurrency_key,
             );
         }
     }
@@ -357,6 +421,31 @@ impl Inner {
         st: &State,
         namespace: &str,
         spec: &JobSpec,
+    ) -> Result<Permit, RuntimeError> {
+        self.admit_interface(
+            st,
+            namespace,
+            &spec.demand.interface,
+            spec_payload_bytes(spec),
+        )
+    }
+
+    pub(crate) fn admit_meta(
+        &self,
+        st: &State,
+        namespace: &str,
+        meta: &JobMeta,
+        payload_bytes: u64,
+    ) -> Result<Permit, RuntimeError> {
+        self.admit_interface(st, namespace, &meta.demand.interface, payload_bytes)
+    }
+
+    fn admit_interface(
+        &self,
+        st: &State,
+        namespace: &str,
+        interface: &str,
+        payload_bytes: u64,
     ) -> Result<Permit, RuntimeError> {
         if st.shutting_down {
             return Err(RuntimeError::unavailable("runtime is shutting down"));
@@ -380,7 +469,6 @@ impl Inner {
                 "unfinished job limit reached for namespace prefix '{prefix}'"
             )));
         }
-        let interface = &spec.demand.interface;
         if let Some(ns_iface_limit) = quotas.max_interfaces_per_namespace {
             let already_tracked = st.queue(namespace, interface).is_some()
                 || st.accepting_count(namespace, interface) > 0;
@@ -409,7 +497,7 @@ impl Inner {
             )));
         }
         let mut permit = Permit::new(Arc::clone(&self.input_budget));
-        if !permit.grow(spec_payload_bytes(spec) as usize) {
+        if !permit.grow(payload_bytes as usize) {
             return Err(RuntimeError::exhausted("input budget is exhausted"));
         }
         Ok(permit)
@@ -421,7 +509,7 @@ impl Inner {
     pub(crate) fn insert_job(
         &self,
         st: &mut State,
-        job_id: String,
+        job_id: Arc<str>,
         spec: JobSpec,
         durability: Durability,
         spec_hash: String,
@@ -430,59 +518,69 @@ impl Inner {
         input_permit: Permit,
         now: u64,
     ) {
-        let (namespace, raw_id) = decode_scoped_id(&job_id);
+        let (namespace, raw_id_str) = decode_scoped_id(&job_id);
         let namespace = namespace.to_string();
-        let raw_id = raw_id.to_string();
-        st.unfinished_jobs += 1;
-        if durability == Durability::Durable {
-            st.inc_accepting(&namespace, &spec.demand.interface);
-        }
-        let log = self.new_log(st, &raw_id);
-        let index_id: Arc<str> = Arc::from(job_id.as_str());
-        let raw_index_id = if job_id == raw_id {
-            Arc::clone(&index_id)
+        let raw_id = if job_id.as_ref() == raw_id_str {
+            Arc::clone(&job_id)
         } else {
-            Arc::from(raw_id.as_str())
+            Arc::from(raw_id_str)
         };
-        let job = Job {
-            id: job_id.clone(),
+        let (meta, payload) = JobMeta::split_spec(spec);
+        let log = self.new_log(st, Arc::clone(&raw_id));
+        self.insert_job_parts(
+            st,
+            job_id,
             raw_id,
-            index_id,
-            raw_index_id,
             namespace,
-            spec: Arc::new(spec),
+            meta,
+            payload,
             durability,
             spec_hash,
             max_attempts,
-            phase: Phase::Accepting,
-            created_at_ms: now,
-            updated_at_ms: now,
-            attempt_count: 0,
-            attempt: None,
-            last_attempt_id: None,
-            last_worker_id: None,
-            queue_key: None,
-            queued_since_ms: now,
-            not_before_ms: 0,
-            timers: Vec::new(),
-            total_timer: None,
-            rejected_sessions: AHashSet::new(),
-            failed_workers: BTreeSet::new(),
-            cancel_requested: None,
-            indeterminate: false,
-            cold_terminal: false,
-            outputs: None,
-            error: None,
-            log,
-            streamed: false,
             input,
-            input_permit: Some(input_permit),
-            output_bytes: 0,
-            accept_waiters: Vec::new(),
-            waiters: Vec::new(),
-            finish_waiters: Vec::new(),
-            finished_leases: Vec::new(),
-        };
+            input_permit,
+            log,
+            now,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn insert_job_parts(
+        &self,
+        st: &mut State,
+        job_id: Arc<str>,
+        raw_id: Arc<str>,
+        namespace: String,
+        meta: Arc<JobMeta>,
+        payload: Option<Arc<JobPayload>>,
+        durability: Durability,
+        spec_hash: String,
+        max_attempts: u32,
+        input: Option<Arc<InputLog>>,
+        input_permit: Permit,
+        log: Arc<JobLog>,
+        now: u64,
+    ) {
+        st.unfinished_jobs += 1;
+        if durability == Durability::Durable {
+            st.inc_accepting(&namespace, &meta.demand.interface);
+        }
+        let mut job = Job::new(
+            Arc::clone(&job_id),
+            raw_id,
+            namespace,
+            meta,
+            payload,
+            durability,
+            spec_hash,
+            max_attempts,
+            Phase::Accepting,
+            now,
+            now,
+            log,
+        );
+        job.input = input;
+        job.input_permit = Some(input_permit);
         st.insert_job(job);
         if durability == Durability::Ephemeral {
             st.counters.jobs_submitted += 1;
@@ -493,38 +591,40 @@ impl Inner {
     /// Makes an accepted job schedulable.
     pub(crate) fn accepted_locked(&self, st: &mut State, job_id: &str, now: u64) {
         {
-            let Some(job) = st.jobs.get_mut(job_id) else {
+            let jobs = &mut st.jobs;
+            let accepting = &mut st.accepting;
+            let released = &mut st.released;
+            let Some(job) = jobs.get_mut(job_id) else {
                 return;
             };
             if job.durability == Durability::Durable {
-                State::dec_in(
-                    &mut st.accepting,
-                    &job.namespace,
-                    &job.spec.demand.interface,
-                );
+                State::dec_in(accepting, &job.namespace, &job.meta.demand.interface);
             }
-            job.log.append(None, EventKind::Accepted, now);
-            if let Some(tc) = job
-                .spec
-                .metadata
-                .get("traceparent")
-                .and_then(|v| crate::trace::parse_traceparent(v))
+            let (_, wakers) = job.log.append_deferred(None, EventKind::Accepted, now);
+            released.push_wakers(wakers);
+            if !job.meta.metadata.is_empty()
+                && let Some(tc) = job
+                    .meta
+                    .metadata
+                    .get("traceparent")
+                    .and_then(|v| crate::trace::parse_traceparent(v))
             {
                 tracing::debug!(
                     job_id = %job.raw_id,
                     namespace = %job.namespace,
-                    interface = %job.spec.demand.interface,
+                    interface = %job.meta.demand.interface,
                     trace_id = %tc.trace_id,
                     parent_span_id = %tc.parent_id,
                     sampled = tc.sampled,
                     "job accepted"
                 );
             }
-            if let Some(total) = job.spec.policy.total_timeout {
-                let timer = self.timers.schedule(
+            if let Some(total) = job.meta.policy.total_timeout {
+                let timer = self.schedule_timer_into(
+                    &mut released.timer_ops,
                     job.created_at_ms.saturating_add(ms(total)),
                     TimerKey::TotalDeadline {
-                        job_id: job_id.to_string(),
+                        job_id: Arc::clone(&job.id),
                     },
                 );
                 job.total_timer = Some(timer);
@@ -539,13 +639,13 @@ impl Inner {
     pub(crate) fn begin_accept(&self, st: &mut State, job_id: &str) -> Result<(), RuntimeError> {
         let job = &st.jobs[job_id];
         let op = JournalOp::Accept(Box::new(AcceptRecord {
-            job_id: job.id.clone(),
+            job_id: job.id.to_string(),
             spec_hash: job.spec_hash.clone(),
-            spec: Arc::clone(&job.spec),
+            spec: Arc::new(job.to_spec()),
             max_attempts: job.max_attempts,
             created_at_ms: job.created_at_ms,
         }));
-        let id = job_id.to_string();
+        let id = Arc::clone(&job.id);
         self.commit(op, move |inner, outcome| {
             inner.on_accept_committed(&id, outcome)
         })
@@ -571,7 +671,7 @@ impl Inner {
                     let job = st.jobs.get_mut(job_id).expect("job exists");
                     (
                         job.namespace.clone(),
-                        job.spec.demand.interface.clone(),
+                        job.meta.demand.interface.clone(),
                         std::mem::take(&mut job.accept_waiters),
                     )
                 };
@@ -592,29 +692,39 @@ impl Inner {
         // Hand the capacity back and stop the worker. The lease records stay,
         // marked cancelling, so a repeated Finish is told Unavailable instead
         // of waiting for a commit that will never be resolved.
-        let mut leases: Vec<String> = job.attempt.iter().map(|a| a.lease_id.clone()).collect();
+        let mut leases: Vec<Arc<str>> = job
+            .attempt
+            .iter()
+            .map(|a| Arc::clone(&a.lease_id))
+            .collect();
         if let Phase::Terminating(plan) = &job.phase {
-            leases.extend(plan.release_lease.clone());
-            leases.extend(plan.cancel_lease.as_ref().map(|(lease, _)| lease.clone()));
+            leases.extend(plan.release_lease.iter().cloned());
+            leases.extend(
+                plan.cancel_lease
+                    .as_ref()
+                    .map(|(lease, _)| Arc::clone(lease)),
+            );
         }
+        let now = crate::now_ms();
         for lease_id in leases {
             let Some(lease) = st.leases.get_mut(&lease_id) else {
                 continue;
             };
             lease.cancelling = true;
             lease.stream.deactivate();
-            let session_id = lease.session_id.clone();
+            let session_id = Arc::clone(&lease.session_id);
+            let meta = Arc::clone(&lease.meta);
             if let Some(session) = st.sessions.get_mut(&session_id) {
-                session.detach(&lease_id, &lease.reserved);
+                session.detach(&lease_id, &meta.demand.required_capacity);
             }
             self.send_locked(
                 st,
                 &session_id,
                 pb::server_message::Msg::Fence(pb::Fence {
-                    lease_id,
+                    lease_id: lease_id.to_string(),
                     reason: "commit_outcome_unknown".to_string(),
                 }),
-                crate::now_ms(),
+                now,
             );
         }
         let job = st.jobs.get_mut(job_id).expect("job");
@@ -632,16 +742,16 @@ impl Inner {
 
     pub(crate) fn remove_unaccepted_locked(&self, st: &mut State, job_id: &str, reason: &str) {
         if let Some(mut job) = st.remove_job(job_id) {
-            self.timers.cancel(&std::mem::take(&mut job.timers));
+            self.cancel_timers_locked(st, &std::mem::take(&mut job.timers));
             if let Some(timer) = job.total_timer.take() {
-                self.timers.cancel(&[timer]);
+                self.cancel_timers_locked(st, &[timer]);
             }
             st.unfinished_jobs -= 1;
             if job.durability == Durability::Durable {
                 State::dec_in(
                     &mut st.accepting,
                     &job.namespace,
-                    &job.spec.demand.interface,
+                    &job.meta.demand.interface,
                 );
             }
             let error = RuntimeError::unavailable(format!("job was not persisted: {reason}"));
@@ -660,65 +770,67 @@ impl Inner {
             job.queued_since_ms = now;
             job.updated_at_ms = now;
         });
-        let Some(job) = st.jobs.get_mut(job_id) else {
-            return;
+        let (priority, key, namespace, interface, fairness_key) = {
+            let jobs = &mut st.jobs;
+            let ops = &mut st.released.timer_ops;
+            let Some(job) = jobs.get_mut(job_id) else {
+                return;
+            };
+            if !job.timers.is_empty() {
+                Self::cancel_timers_into(ops, &std::mem::take(&mut job.timers));
+            }
+            let priority = job.meta.policy.priority.min(priority_cap);
+            let key = QueueKey {
+                priority: Reverse(priority),
+                seq,
+                job_id: Arc::clone(&job.id),
+            };
+            job.queue_key = Some(key.clone());
+            if let Some(timeout) = self.queue_timeout(job) {
+                let timer = self.schedule_timer_into(
+                    ops,
+                    now.saturating_add(ms(timeout)),
+                    TimerKey::QueueDeadline {
+                        job_id: Arc::clone(&job.id),
+                        since: now,
+                    },
+                );
+                job.timers.push(timer);
+            }
+            if let Some(policy) = self.live().interfaces.get(&job.meta.demand.interface) {
+                for tier in &policy.pool_tiers {
+                    if !tier.spillover_after.is_zero() {
+                        let timer = self.schedule_timer_into(
+                            ops,
+                            now.saturating_add(ms(tier.spillover_after)),
+                            TimerKey::Dispatch,
+                        );
+                        job.timers.push(timer);
+                    }
+                }
+            }
+            if !job.meta.demand.preferred_attributes.is_empty()
+                && let Some(spillover) = job.meta.policy.spillover_after
+            {
+                let timer = self.schedule_timer_into(
+                    ops,
+                    now.saturating_add(ms(spillover)),
+                    TimerKey::Dispatch,
+                );
+                job.timers.push(timer);
+            }
+            if job.not_before_ms > now {
+                let timer = self.schedule_timer_into(ops, job.not_before_ms, TimerKey::Dispatch);
+                job.timers.push(timer);
+            }
+            (
+                priority,
+                key,
+                job.namespace.clone(),
+                job.meta.demand.interface.clone(),
+                job.meta.policy.fairness_key.clone(),
+            )
         };
-        if !job.timers.is_empty() {
-            self.timers.cancel(&std::mem::take(&mut job.timers));
-        }
-        let priority = job.spec.policy.priority.min(priority_cap);
-        let key = QueueKey {
-            priority: Reverse(priority),
-            seq,
-            job_id: job_id.to_string(),
-        };
-        job.queue_key = Some(key.clone());
-        let namespace = job.namespace.clone();
-        let interface = job.spec.demand.interface.clone();
-        let fairness_key = job.spec.policy.fairness_key.clone();
-        let spillover = (!job.spec.demand.preferred_attributes.is_empty())
-            .then_some(job.spec.policy.spillover_after)
-            .flatten();
-        let tier_spillovers: Vec<Duration> = self
-            .live()
-            .interfaces
-            .get(&interface)
-            .map(|policy| {
-                policy
-                    .pool_tiers
-                    .iter()
-                    .filter(|tier| !tier.spillover_after.is_zero())
-                    .map(|tier| tier.spillover_after)
-                    .collect()
-            })
-            .unwrap_or_default();
-        let not_before = job.not_before_ms;
-        if let Some(timeout) = self.queue_timeout(job) {
-            let timer = self.timers.schedule(
-                now.saturating_add(ms(timeout)),
-                TimerKey::QueueDeadline {
-                    job_id: job_id.to_string(),
-                    since: now,
-                },
-            );
-            job.timers.push(timer);
-        }
-        for spillover_after in tier_spillovers {
-            let timer = self
-                .timers
-                .schedule(now.saturating_add(ms(spillover_after)), TimerKey::Dispatch);
-            job.timers.push(timer);
-        }
-        if let Some(spillover) = spillover {
-            let timer = self
-                .timers
-                .schedule(now.saturating_add(ms(spillover)), TimerKey::Dispatch);
-            job.timers.push(timer);
-        }
-        if not_before > now {
-            let timer = self.timers.schedule(not_before, TimerKey::Dispatch);
-            job.timers.push(timer);
-        }
         st.queue_or_insert(&namespace, &interface).insert(
             self.config.priority_levels as usize,
             priority,
@@ -735,9 +847,9 @@ impl Inner {
             return;
         };
         let priority_cap = self.config.priority_levels.saturating_sub(1);
-        let priority = job.spec.policy.priority.min(priority_cap);
+        let priority = job.meta.policy.priority.min(priority_cap);
         let namespace = job.namespace.as_str();
-        let interface = job.spec.demand.interface.as_str();
+        let interface = job.meta.demand.interface.as_str();
         // Field access (not `State::queue_mut`) keeps `st.queues` disjoint from the `st.jobs` borrow.
         let Some(queue) = st
             .queues
@@ -746,7 +858,7 @@ impl Inner {
         else {
             return;
         };
-        queue.remove(priority, &job.spec.policy.fairness_key, &key);
+        queue.remove(priority, &job.meta.policy.fairness_key, &key);
         if queue.is_empty() {
             State::remove_nested(&mut st.queues, namespace, interface);
             State::remove_nested(&mut st.scan_cursor, namespace, interface);
@@ -757,7 +869,7 @@ impl Inner {
 
     /// Assigns queued jobs across all `(namespace, interface)` queues with free worker slots.
     pub(crate) fn dispatch_locked(&self, st: &mut State, now: u64) {
-        if !self.has_valid_lease_locked(st) || st.job_index.counts()[0] == 0 {
+        if st.queued_jobs_empty() || !self.has_valid_lease_locked(st) {
             return;
         }
         let mut queue_keys: Vec<(String, String)> = Vec::new();
@@ -780,7 +892,7 @@ impl Inner {
                 self.dispatch_pair_inner_locked(st, &namespace, &interface, now, &mut durable_ok);
         }
         if rotation_pending {
-            self.timers.schedule(now, super::TimerKey::Dispatch);
+            self.schedule_timer_locked(st, now, super::TimerKey::Dispatch);
         }
     }
 
@@ -796,7 +908,7 @@ impl Inner {
             return;
         }
         if self.dispatch_pair_inner_locked(st, namespace, interface, now, &mut None) {
-            self.timers.schedule(now, super::TimerKey::Dispatch);
+            self.schedule_timer_locked(st, now, super::TimerKey::Dispatch);
         }
     }
 
@@ -816,7 +928,7 @@ impl Inner {
         else {
             return false;
         };
-        let mut candidates: Vec<String> = st
+        let mut candidates: Vec<Arc<str>> = st
             .interface_sessions(namespace, interface)
             .into_iter()
             .flatten()
@@ -842,8 +954,8 @@ impl Inner {
                 State::remove_nested(&mut st.scan_cursor, namespace, interface);
             }
             {
-                let seen: AHashSet<&str> = keys.iter().map(|k| k.job_id.as_str()).collect();
-                window.retain(|k| !seen.contains(k.job_id.as_str()));
+                let seen: AHashSet<&str> = keys.iter().map(|k| k.job_id.as_ref()).collect();
+                window.retain(|k| !seen.contains(k.job_id.as_ref()));
             }
             keys.extend(window);
         } else {
@@ -862,7 +974,7 @@ impl Inner {
             {
                 continue;
             }
-            let ckey = &job.spec.policy.concurrency_key;
+            let ckey = &job.meta.policy.concurrency_key;
             if !ckey.is_empty() {
                 let cap = self.max_in_flight_per_key(interface).unwrap_or(1);
                 if st.in_flight_key_count(namespace, ckey) >= cap {
@@ -873,8 +985,8 @@ impl Inner {
             let picked = pick_session(st, job, policy, &mut candidates, now, &mut rng);
             st.rng = rng;
             if let Some(session_id) = picked {
-                let prio = job.spec.policy.priority.min(priority_cap);
-                let fairness_key = job.spec.policy.fairness_key.clone();
+                let prio = job.meta.policy.priority.min(priority_cap);
+                let fairness_key = job.meta.policy.fairness_key.clone();
                 self.begin_attempt_locked(st, &key.job_id, &session_id, now);
                 if let Some(queue) = st.queue_mut(namespace, interface) {
                     queue.rotate_key_to_back(prio, &fairness_key);
@@ -897,56 +1009,62 @@ impl Inner {
 
     /// Direct zero-queue ephemeral dispatch path: when no queued backlog exists for
     /// `(namespace, interface)` and a ready worker matches immediately, transitions
-    /// straight to `Phase::Assigned` and inserts into `JobIndex` once (avoiding
-    /// `InterfaceQueue` + `QueueKey` + redundant `BTreeSet` churn).
+    /// straight to `Phase::Assigned`, populates the pre-allocated `JobLog` and
+    /// `AttemptStream`, and defers `build_assign` + `try_send` + timers until
+    /// `Inner::state` is released.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn invoke_ephemeral_direct_locked(
         &self,
         st: &mut State,
         namespace: &str,
-        raw_id: String,
-        scoped_id: String,
-        spec: &mut Option<JobSpec>,
+        raw_id: Arc<str>,
+        scoped_id: Arc<str>,
+        attempt_id: Arc<str>,
+        lease_id: Arc<str>,
+        meta: &mut Option<Arc<JobMeta>>,
+        payload: &mut Option<Arc<JobPayload>>,
+        assign_inline_bytes: u64,
         max_attempts: u32,
         input: Option<Arc<InputLog>>,
         input_permit: &mut Option<Permit>,
+        prealloc_log: &mut Option<Arc<JobLog>>,
+        mut prealloc_stream: Arc<AttemptStream>,
         now: u64,
     ) -> Option<(Arc<JobLog>, LogSubscription)> {
-        let spec_ref = spec.as_ref().expect("spec");
+        let meta_ref = meta.as_ref().expect("meta");
         if st.shutting_down
             || st
-                .queue(namespace, &spec_ref.demand.interface)
+                .queue(namespace, &meta_ref.demand.interface)
                 .is_some_and(|q| !q.is_empty())
         {
             return None;
         }
-        if !spec_ref.policy.concurrency_key.is_empty() {
+        if !meta_ref.policy.concurrency_key.is_empty() {
             let cap = self
-                .max_in_flight_per_key(&spec_ref.demand.interface)
+                .max_in_flight_per_key(&meta_ref.demand.interface)
                 .unwrap_or(1);
-            if st.in_flight_key_count(namespace, &spec_ref.policy.concurrency_key) >= cap {
+            if st.in_flight_key_count(namespace, &meta_ref.policy.concurrency_key) >= cap {
                 return None;
             }
         }
         let live = self.live();
-        let policy = live.interfaces.get(&spec_ref.demand.interface);
+        let policy = live.interfaces.get(&meta_ref.demand.interface);
         let mut rng = st.rng;
-        let picked = pick_direct_session(st, namespace, spec_ref, policy, now, &mut rng);
+        let picked = pick_direct_session(st, namespace, meta_ref, policy, now, &mut rng);
         drop(live);
         st.rng = rng;
         let session_id = picked?;
 
-        let spec = spec.take().expect("spec");
+        let meta = meta.take().expect("meta");
+        let payload = payload.take();
         let input_permit = input_permit.take().expect("permit");
-        let ckey = &spec.policy.concurrency_key;
+        let ckey = &meta.policy.concurrency_key;
 
         st.unfinished_jobs += 1;
         let limit = self.config.limits.assign_inline_limit as u64;
-        let lease_id = new_lease_id(self);
-        let attempt_id = new_id();
         let session = st.sessions.get_mut(&session_id).expect("picked session");
-        let worker_id = session.worker_id.clone();
-        session.attach(lease_id.clone(), &spec.demand.required_capacity);
+        let worker_id = Arc::clone(&session.worker_key.1);
+        session.attach(Arc::clone(&lease_id), &meta.demand.required_capacity);
         session.assigned_since_report += 1;
         let concurrency_counted = if !ckey.is_empty() {
             st.inc_in_flight_key(namespace, ckey);
@@ -954,178 +1072,167 @@ impl Inner {
         } else {
             false
         };
-        let (log, sub) = JobLog::new_direct_assigned(
-            raw_id.clone(),
+        let (log, sub) = JobLog::finish_direct_prealloc(
+            prealloc_log.take().expect("prealloc log"),
             st.generation << 32,
-            self.config.event_log_max_events,
-            self.config.event_log_max_bytes,
-            Arc::clone(&self.event_budget),
-            attempt_id.clone(),
-            worker_id.clone(),
+            Arc::clone(&attempt_id),
+            Arc::clone(&worker_id),
             now,
         );
-        let total_timer = spec.policy.total_timeout.map(|total| {
-            self.timers.schedule(
+        let total_timer = meta.policy.total_timeout.map(|total| {
+            self.schedule_timer_locked(
+                st,
                 now.saturating_add(ms(total)),
                 TimerKey::TotalDeadline {
-                    job_id: scoped_id.clone(),
+                    job_id: Arc::clone(&scoped_id),
                 },
             )
         });
         let mut timers = Vec::new();
-        if let Some(exec_timeout) = spec.policy.execution_timeout {
-            timers.push(self.timers.schedule(
+        if let Some(exec_timeout) = meta.policy.execution_timeout {
+            timers.push(self.schedule_timer_locked(
+                st,
                 now.saturating_add(ms(exec_timeout)),
                 TimerKey::ExecutionDeadline {
-                    job_id: scoped_id.clone(),
-                    attempt_id: attempt_id.clone(),
+                    job_id: Arc::clone(&scoped_id),
+                    attempt_id: Arc::clone(&attempt_id),
                 },
             ));
         }
-        let inline_bytes = assign_inline_bytes(&spec);
-        let reserved = spec.demand.required_capacity.clone();
-        let index_id: Arc<str> = Arc::from(scoped_id.as_str());
-        let raw_index_id = if scoped_id == raw_id {
-            Arc::clone(&index_id)
-        } else {
-            Arc::from(raw_id.as_str())
-        };
-        let stream = Arc::new(AttemptStream::new(
-            scoped_id.clone(),
-            attempt_id.clone(),
-            true,
-            Arc::clone(&log),
-        ));
-        let job = Job {
-            id: scoped_id.clone(),
-            raw_id,
-            index_id,
-            raw_index_id,
-            namespace: namespace.to_string(),
-            spec: Arc::new(spec),
-            durability: Durability::Ephemeral,
-            spec_hash: String::new(),
-            max_attempts,
-            phase: Phase::Assigned,
+        AttemptStream::attach_log_unique(&mut prealloc_stream, Arc::clone(&log));
+        let inputs_via_attempt = input.is_some() || assign_inline_bytes > limit;
+        let streaming_input = input.is_some();
+        let deferred_assign = DeferredAssign {
+            lease_id: Arc::clone(&lease_id),
+            attempt_id: Arc::clone(&attempt_id),
+            raw_job_id: Arc::clone(&raw_id),
+            attempt_number: 1,
+            generation: st.generation,
+            meta: Arc::clone(&meta),
+            payload: (!inputs_via_attempt).then(|| payload.clone()).flatten(),
+            inputs_via_attempt,
+            streaming_input,
+            started_at_ms: now,
             created_at_ms: now,
-            updated_at_ms: now,
-            attempt_count: 1,
-            attempt: Some(Attempt {
-                attempt_id: attempt_id.clone(),
-                lease_id: lease_id.clone(),
-                number: 1,
-                session_id: session_id.clone(),
-                worker_id: worker_id.clone(),
-                started_at_ms: now,
-                inputs_via_attempt: input.is_some() || inline_bytes > limit,
-                stream: Arc::clone(&stream),
-                concurrency_counted,
-            }),
-            last_attempt_id: Some(attempt_id),
-            last_worker_id: Some(worker_id),
-            queue_key: None,
-            queued_since_ms: now,
-            not_before_ms: 0,
-            timers,
-            total_timer,
-            rejected_sessions: AHashSet::new(),
-            failed_workers: BTreeSet::new(),
-            cancel_requested: None,
-            indeterminate: false,
-            cold_terminal: false,
-            outputs: None,
-            error: None,
-            log: Arc::clone(&log),
-            streamed: true,
-            input,
-            input_permit: Some(input_permit),
-            output_bytes: 0,
-            accept_waiters: Vec::new(),
-            waiters: Vec::new(),
-            finish_waiters: Vec::new(),
-            finished_leases: Vec::new(),
         };
-        let assign = build_assign(st.generation, &job);
-        if let Some(tc) = job
-            .spec
-            .metadata
-            .get("traceparent")
-            .and_then(|v| crate::trace::parse_traceparent(v))
+        if !meta.metadata.is_empty()
+            && let Some(tc) = meta
+                .metadata
+                .get("traceparent")
+                .and_then(|v| crate::trace::parse_traceparent(v))
         {
             tracing::debug!(
-                job_id = %job.raw_id,
-                namespace = %job.namespace,
-                attempt_id = %assign.attempt_id,
-                worker_id = %job.last_worker_id.as_deref().unwrap_or(""),
+                job_id = %raw_id,
+                namespace = %namespace,
+                attempt_id = %attempt_id,
+                worker_id = %worker_id,
                 trace_id = %tc.trace_id,
                 parent_span_id = %tc.parent_id,
                 sampled = tc.sampled,
                 "ephemeral invoke dispatched"
             );
         }
+        let mut job = Job::new(
+            Arc::clone(&scoped_id),
+            raw_id,
+            namespace.to_string(),
+            Arc::clone(&meta),
+            payload,
+            Durability::Ephemeral,
+            String::new(),
+            max_attempts,
+            Phase::Assigned,
+            now,
+            now,
+            Arc::clone(&log),
+        );
+        job.attempt_count = 1;
+        job.attempt = Some(Attempt {
+            attempt_id: Arc::clone(&attempt_id),
+            lease_id: Arc::clone(&lease_id),
+            number: 1,
+            session_id: Arc::clone(&session_id),
+            worker_id: Arc::clone(&worker_id),
+            started_at_ms: now,
+            inputs_via_attempt,
+            stream: Arc::clone(&prealloc_stream),
+            concurrency_counted,
+        });
+        job.last_attempt_id = Some(attempt_id);
+        job.last_worker_id = Some(worker_id);
+        job.timers = timers;
+        job.total_timer = total_timer;
+        job.streamed = true;
+        job.input = input;
+        job.input_permit = Some(input_permit);
+
         st.leases.insert(
             lease_id,
             Lease {
                 job_id: scoped_id,
-                session_id: session_id.clone(),
-                reserved,
+                session_id: Arc::clone(&session_id),
+                meta,
                 cancelling: false,
-                stream,
+                stream: prealloc_stream,
             },
         );
         st.insert_job(job);
         st.counters.jobs_submitted += 1;
         st.counters.attempts_started += 1;
-        self.send_locked(
-            st,
-            &session_id,
-            pb::server_message::Msg::Assign(assign),
-            now,
-        );
+        self.queue_assign_locked(st, &session_id, deferred_assign, now);
         Some((log, sub))
     }
 
     fn begin_attempt_locked(&self, st: &mut State, job_id: &str, session_id: &str, now: u64) {
         self.dequeue_locked(st, job_id);
         let limit = self.config.limits.assign_inline_limit as u64;
-        let (reserved, ckey, ns) = {
+        let (old_timers, job_arc_id, meta, ns) = {
             let job = st.jobs.get_mut(job_id).expect("queued job");
-            if !job.timers.is_empty() {
-                self.timers.cancel(&std::mem::take(&mut job.timers));
-            }
             (
-                job.spec.demand.required_capacity.clone(),
-                job.spec.policy.concurrency_key.clone(),
+                std::mem::take(&mut job.timers),
+                Arc::clone(&job.id),
+                Arc::clone(&job.meta),
                 job.namespace.clone(),
             )
         };
-        let session = st.sessions.get_mut(session_id).expect("picked session");
-        let worker_id = session.worker_id.clone();
+        if !old_timers.is_empty() {
+            self.cancel_timers_locked(st, &old_timers);
+        }
         let lease_id = new_lease_id(self);
-        let attempt_id = new_id();
-        session.attach(lease_id.clone(), &reserved);
-        session.assigned_since_report += 1;
+        let attempt_id = new_id_arc();
+        let (session_arc_id, worker_id) = {
+            let session = st.sessions.get_mut(session_id).expect("picked session");
+            let session_arc_id = Arc::clone(&session.id);
+            let worker_id = Arc::clone(&session.worker_key.1);
+            session.attach(Arc::clone(&lease_id), &meta.demand.required_capacity);
+            session.assigned_since_report += 1;
+            (session_arc_id, worker_id)
+        };
+        let ckey = &meta.policy.concurrency_key;
         let concurrency_counted = if !ckey.is_empty() {
-            st.inc_in_flight_key(&ns, &ckey);
+            st.inc_in_flight_key(&ns, ckey);
             true
         } else {
             false
         };
         let job = st.jobs.get_mut(job_id).expect("queued job");
         job.attempt_count += 1;
-        let inline_bytes = assign_inline_bytes(&job.spec);
+        let inline_bytes = job
+            .payload
+            .as_ref()
+            .map_or(0, |payload| payload.assign_inline_bytes());
         let stream = Arc::new(AttemptStream::new(
-            job_id.to_string(),
-            attempt_id.clone(),
+            Arc::clone(&job_arc_id),
+            Arc::clone(&attempt_id),
             job.streamed,
             Arc::clone(&job.log),
         ));
         job.attempt = Some(Attempt {
-            attempt_id: attempt_id.clone(),
-            lease_id: lease_id.clone(),
+            attempt_id: Arc::clone(&attempt_id),
+            lease_id: Arc::clone(&lease_id),
             number: job.attempt_count,
-            session_id: session_id.to_string(),
-            worker_id: worker_id.clone(),
+            session_id: Arc::clone(&session_arc_id),
+            worker_id: Arc::clone(&worker_id),
             started_at_ms: now,
             inputs_via_attempt: job.input.is_some() || inline_bytes > limit,
             stream: Arc::clone(&stream),
@@ -1136,11 +1243,11 @@ impl Inner {
         let durable = job.durability == Durability::Durable;
         let number = job.attempt_count;
         st.leases.insert(
-            lease_id.clone(),
+            Arc::clone(&lease_id),
             Lease {
-                job_id: job_id.to_string(),
-                session_id: session_id.to_string(),
-                reserved,
+                job_id: Arc::clone(&job_arc_id),
+                session_id: session_arc_id,
+                meta,
                 cancelling: false,
                 stream,
             },
@@ -1156,13 +1263,13 @@ impl Inner {
         });
         let job = &st.jobs[job_id];
         let op = JournalOp::AttemptStart(AttemptStartRecord {
-            job_id: job_id.to_string(),
+            job_id: job.id.to_string(),
             attempt_number: number,
             at_ms: now,
-            attempt_id: job.last_attempt_id.clone(),
-            worker_id: job.last_worker_id.clone(),
+            attempt_id: job.last_attempt_id.as_deref().map(str::to_owned),
+            worker_id: job.last_worker_id.as_deref().map(str::to_owned),
         });
-        let (id, lease) = (job_id.to_string(), lease_id.clone());
+        let (id, lease) = (job_arc_id, Arc::clone(&lease_id));
         if let Err(error) = self.commit(op, move |inner, outcome| {
             inner.on_attempt_started(&id, &lease, outcome)
         }) {
@@ -1205,7 +1312,10 @@ impl Inner {
         let now = crate::now_ms();
         let current = st.jobs.get(job_id).is_some_and(|job| {
             matches!(job.phase, Phase::Starting)
-                && job.attempt.as_ref().is_some_and(|a| a.lease_id == lease_id)
+                && job
+                    .attempt
+                    .as_ref()
+                    .is_some_and(|a| a.lease_id.as_ref() == lease_id)
         });
         if !current {
             self.release_lease_locked(&mut st, lease_id);
@@ -1263,58 +1373,89 @@ impl Inner {
             job.phase = Phase::Assigned;
             job.updated_at_ms = now;
         });
-        let job = st.jobs.get_mut(job_id).expect("job");
-        let assign = build_assign(generation, job);
-        let attempt = job.attempt.as_ref().expect("attempt");
-        let session_id = attempt.session_id.clone();
-        let attempt_id = attempt.attempt_id.clone();
-        job.log.append(
-            Some(attempt_id.clone()),
-            EventKind::Assigned {
-                worker_id: attempt.worker_id.clone(),
+        let (session_id, deferred_assign) = {
+            let jobs = &mut st.jobs;
+            let released = &mut st.released;
+            let job = jobs.get_mut(job_id).expect("job");
+            let attempt = job.attempt.as_ref().expect("attempt");
+            let session_id = Arc::clone(&attempt.session_id);
+            let attempt_id = Arc::clone(&attempt.attempt_id);
+            let via = attempt.inputs_via_attempt;
+            let deferred_assign = DeferredAssign {
+                lease_id: Arc::clone(&attempt.lease_id),
+                attempt_id: Arc::clone(&attempt_id),
+                raw_job_id: Arc::clone(&job.raw_id),
                 attempt_number: attempt.number,
-            },
-            now,
-        );
-        if let Some(tc) = job
-            .spec
-            .metadata
-            .get("traceparent")
-            .and_then(|v| crate::trace::parse_traceparent(v))
-        {
-            tracing::debug!(
-                job_id = %job.raw_id,
-                namespace = %job.namespace,
-                attempt_id = %attempt_id,
-                worker_id = %attempt.worker_id,
-                attempt_number = attempt.number,
-                trace_id = %tc.trace_id,
-                parent_span_id = %tc.parent_id,
-                sampled = tc.sampled,
-                "attempt assigned"
-            );
-        }
-        if let Some(timeout) = job.spec.policy.execution_timeout {
-            let timer = self.timers.schedule(
-                now.saturating_add(ms(timeout)),
-                TimerKey::ExecutionDeadline {
-                    job_id: job_id.to_string(),
-                    attempt_id,
+                generation,
+                meta: Arc::clone(&job.meta),
+                payload: (!via).then(|| job.payload.clone()).flatten(),
+                inputs_via_attempt: via,
+                streaming_input: job.input.is_some(),
+                started_at_ms: attempt.started_at_ms,
+                created_at_ms: job.created_at_ms,
+            };
+            let (_, wakers) = job.log.append_deferred(
+                Some(Arc::clone(&attempt_id)),
+                EventKind::Assigned {
+                    worker_id: attempt.worker_id.to_string(),
+                    attempt_number: attempt.number,
                 },
+                now,
             );
-            job.timers.push(timer);
-        }
-        self.send_locked(
+            released.push_wakers(wakers);
+            if !job.meta.metadata.is_empty()
+                && let Some(tc) = job
+                    .meta
+                    .metadata
+                    .get("traceparent")
+                    .and_then(|v| crate::trace::parse_traceparent(v))
+            {
+                tracing::debug!(
+                    job_id = %job.raw_id,
+                    namespace = %job.namespace,
+                    attempt_id = %attempt_id,
+                    worker_id = %attempt.worker_id,
+                    attempt_number = attempt.number,
+                    trace_id = %tc.trace_id,
+                    parent_span_id = %tc.parent_id,
+                    sampled = tc.sampled,
+                    "attempt assigned"
+                );
+            }
+            if let Some(timeout) = job.meta.policy.execution_timeout {
+                let timer = self.schedule_timer_into(
+                    &mut released.timer_ops,
+                    now.saturating_add(ms(timeout)),
+                    TimerKey::ExecutionDeadline {
+                        job_id: Arc::clone(&job.id),
+                        attempt_id,
+                    },
+                );
+                job.timers.push(timer);
+            }
+            (session_id, deferred_assign)
+        };
+        self.queue_assign_locked(st, &session_id, deferred_assign, now);
+    }
+
+    fn queue_assign_locked(
+        &self,
+        st: &mut State,
+        session_id: &str,
+        assign: DeferredAssign,
+        now: u64,
+    ) {
+        self.queue_send_locked(
             st,
-            &session_id,
-            pb::server_message::Msg::Assign(assign),
+            session_id,
+            DeferredControlMsg::Assign(Box::new(assign)),
             now,
         );
     }
 
-    /// Sends a control message to a session without waiting. A worker whose
-    /// bounded control queue is full is not reading it: it is disconnected
-    /// and its leases follow the reconnect-or-lost path.
+    /// Queues a control message to be sent once `Inner::state` is released.
+    /// A worker whose bounded control queue is full is disconnected on the
+    /// cold path in `flush_deferred_sends`.
     pub(crate) fn send_locked(
         &self,
         st: &mut State,
@@ -1322,58 +1463,106 @@ impl Inner {
         message: pb::server_message::Msg,
         now: u64,
     ) {
-        let delivered = st
-            .sessions
-            .get(session_id)
-            .is_none_or(|session| session.try_send(message));
-        if !delivered {
-            tracing::warn!(
-                session_id,
-                "worker control queue is full; disconnecting session"
-            );
-            self.disconnect_locked(st, session_id, now);
+        self.queue_send_locked(
+            st,
+            session_id,
+            DeferredControlMsg::Direct(Box::new(message)),
+            now,
+        );
+    }
+
+    fn queue_send_locked(
+        &self,
+        st: &mut State,
+        session_id: &str,
+        msg: DeferredControlMsg,
+        now: u64,
+    ) {
+        if let Some(session) = st.sessions.get(session_id)
+            && let Some(tx) = &session.tx
+        {
+            st.released.sends.push(DeferredSend {
+                session_id: Arc::clone(&session.id),
+                connection: session.connection,
+                tx: tx.clone(),
+                msg,
+                now,
+            });
+        }
+    }
+
+    /// Delivers queued worker control messages outside `Inner::state`, building
+    /// `pb::Assign` off-lock and disconnecting stalled sessions on backpressure.
+    pub(crate) fn flush_deferred_sends(&self, sends: Vec<DeferredSend>) {
+        for send in sends {
+            let msg = match send.msg {
+                DeferredControlMsg::Assign(assign) => {
+                    pb::server_message::Msg::Assign(build_assign(*assign))
+                }
+                DeferredControlMsg::Direct(msg) => *msg,
+            };
+            if send
+                .tx
+                .try_send(pb::ServerMessage { msg: Some(msg) })
+                .is_err()
+            {
+                tracing::warn!(
+                    session_id = %send.session_id,
+                    "worker control queue is full; disconnecting session"
+                );
+                let mut st = self.lock();
+                if st
+                    .sessions
+                    .get(&send.session_id)
+                    .is_some_and(|s| s.connection == send.connection)
+                {
+                    self.disconnect_locked(&mut st, &send.session_id, send.now);
+                }
+            }
         }
     }
 }
 
-fn build_assign(generation: u64, job: &Job) -> pb::Assign {
-    let attempt = job.attempt.as_ref().expect("assigned attempt");
-    let spec = &job.spec;
-    let via = attempt.inputs_via_attempt;
-    pb::Assign {
-        lease_id: attempt.lease_id.clone(),
-        attempt_id: attempt.attempt_id.clone(),
-        job_id: job.raw_id.clone(),
-        attempt_number: attempt.number,
-        generation,
-        interface: spec.demand.interface.clone(),
-        params: if via {
-            Bytes::new()
-        } else {
-            spec.params.clone()
-        },
-        reserved_capacity: to_proto_map(&spec.demand.required_capacity),
-        metadata: to_proto_map(&spec.metadata),
-        inline_inputs: if via {
-            Vec::new()
-        } else {
-            spec.inputs
+fn build_assign(assign: DeferredAssign) -> pb::Assign {
+    let meta = &assign.meta;
+    let via = assign.inputs_via_attempt;
+    let (params, inline_inputs) = if via {
+        (Bytes::new(), Vec::new())
+    } else if let Some(payload) = assign.payload.as_deref() {
+        (
+            payload.params.clone(),
+            payload
+                .inputs
                 .iter()
                 .cloned()
                 .map(crate::client_service::object_to_proto)
-                .collect()
-        },
+                .collect(),
+        )
+    } else {
+        (Bytes::new(), Vec::new())
+    };
+    pb::Assign {
+        lease_id: assign.lease_id.to_string(),
+        attempt_id: assign.attempt_id.to_string(),
+        job_id: assign.raw_job_id.to_string(),
+        attempt_number: assign.attempt_number,
+        generation: assign.generation,
+        interface: meta.demand.interface.clone(),
+        params,
+        reserved_capacity: to_proto_map(&meta.demand.required_capacity),
+        metadata: to_proto_map(&meta.metadata),
+        inline_inputs,
         inputs_via_attempt: via,
-        streaming_input: job.input.is_some(),
-        execution_deadline_ms: spec
+        streaming_input: assign.streaming_input,
+        execution_deadline_ms: meta
             .policy
             .execution_timeout
-            .map(|timeout| attempt.started_at_ms.saturating_add(ms(timeout)))
+            .map(|timeout| assign.started_at_ms.saturating_add(ms(timeout)))
             .unwrap_or(0),
-        total_deadline_ms: spec
+        total_deadline_ms: meta
             .policy
             .total_timeout
-            .map(|timeout| job.created_at_ms.saturating_add(ms(timeout)))
+            .map(|timeout| assign.created_at_ms.saturating_add(ms(timeout)))
             .unwrap_or(0),
     }
 }
@@ -1396,7 +1585,7 @@ impl Inner {
             return;
         };
         session.tx = None;
-        let leases: Vec<String> = session.active.iter().cloned().collect();
+        let leases: Vec<Arc<str>> = session.active.iter().cloned().collect();
         for lease_id in leases {
             let Some(lease) = st.leases.get(&lease_id) else {
                 continue;
@@ -1405,7 +1594,7 @@ impl Inner {
                 self.release_lease_locked(st, &lease_id);
                 continue;
             }
-            let job_id = lease.job_id.clone();
+            let job_id = Arc::clone(&lease.job_id);
             let current = st.jobs.get(&job_id).is_some_and(|job| {
                 job.attempt.as_ref().is_some_and(|a| a.lease_id == lease_id)
                     && matches!(job.phase, Phase::Assigned | Phase::Running)
@@ -1445,14 +1634,16 @@ impl Inner {
         }
         let grace = self.session_reconnect_grace(session);
         let connection = session.connection;
+        let session_arc_id = Arc::clone(&session.id);
         if grace.is_zero() {
             self.session_expired_locked(st, session_id, connection, now);
             return;
         }
-        self.timers.schedule(
+        self.schedule_timer_locked(
+            st,
             now.saturating_add(ms(grace)),
             TimerKey::SessionGrace {
-                session_id: session_id.to_string(),
+                session_id: session_arc_id,
                 connection,
             },
         );
@@ -1469,7 +1660,7 @@ impl Inner {
         job_id: &str,
         error: ErrorInfo,
         lease_end: LeaseEnd,
-        receipt: Option<(String, String)>,
+        receipt: Option<(Arc<str>, [u8; 32])>,
         now: u64,
     ) -> bool {
         let (lease_id, exposed, attempt_session_id, attempt_worker_id, retry) = {
@@ -1488,21 +1679,23 @@ impl Inner {
                 && !st.shutting_down
                 && job.attempt_count < job.max_attempts;
             (
-                attempt.lease_id.clone(),
+                Arc::clone(&attempt.lease_id),
                 exposed,
-                attempt.session_id.clone(),
-                attempt.worker_id.clone(),
+                Arc::clone(&attempt.session_id),
+                attempt.worker_id.to_string(),
                 retry,
             )
         };
         self.release_attempt_concurrency_locked(st, job_id);
-        {
+        let old_timers = {
             let job = st.jobs.get_mut(job_id).expect("job");
-            if !job.timers.is_empty() {
-                self.timers.cancel(&std::mem::take(&mut job.timers));
-            }
             job.failed_workers.insert(attempt_worker_id);
+            std::mem::take(&mut job.timers)
+        };
+        if !old_timers.is_empty() {
+            self.cancel_timers_locked(st, &old_timers);
         }
+        let mut cooldown_dispatch = None;
         if matches!(
             error.code.as_str(),
             codes::WORKER_FAILED
@@ -1514,9 +1707,11 @@ impl Inner {
             session.consecutive_failures = session.consecutive_failures.saturating_add(1);
             if session.consecutive_failures >= 3 {
                 session.cooldown_until_ms = now.saturating_add(2_000);
-                self.timers
-                    .schedule(session.cooldown_until_ms, TimerKey::Dispatch);
+                cooldown_dispatch = Some(session.cooldown_until_ms);
             }
+        }
+        if let Some(at_ms) = cooldown_dispatch {
+            self.schedule_timer_locked(st, at_ms, TimerKey::Dispatch);
         }
         let backoff_ms = if error.code == codes::WORKER_PREEMPTED {
             0
@@ -1524,21 +1719,30 @@ impl Inner {
             self.backoff(&st.jobs[job_id])
         };
         if retry {
-            let job = st.jobs.get_mut(job_id).expect("job");
-            let attempt = job.attempt.take().expect("attempt");
-            job.not_before_ms = now.saturating_add(backoff_ms);
-            job.log.append(
-                Some(attempt.attempt_id.clone()),
-                EventKind::AttemptRestarted {
-                    previous_attempt_id: attempt.attempt_id,
-                    reason: error,
-                },
-                now,
-            );
+            let job_arc_id = {
+                let jobs = &mut st.jobs;
+                let released = &mut st.released;
+                let job = jobs.get_mut(job_id).expect("job");
+                let attempt = job.attempt.take().expect("attempt");
+                job.not_before_ms = now.saturating_add(backoff_ms);
+                let (_, wakers) = job.log.append_deferred(
+                    Some(Arc::clone(&attempt.attempt_id)),
+                    EventKind::AttemptRestarted {
+                        previous_attempt_id: attempt.attempt_id.to_string(),
+                        reason: error,
+                    },
+                    now,
+                );
+                released.push_wakers(wakers);
+                Arc::clone(&job.id)
+            };
             if let Some((lease, digest)) = receipt {
-                job.finished_leases.push(lease.clone());
-                st.finished_leases
-                    .insert(lease, (job_id.to_string(), digest));
+                st.jobs
+                    .get_mut(job_id)
+                    .expect("job")
+                    .finished_leases
+                    .push(Arc::clone(&lease));
+                st.finished_leases.insert(lease, (job_arc_id, digest));
             }
             self.end_lease_locked(st, &lease_id, lease_end, now);
             self.enqueue_locked(st, job_id, now);
@@ -1604,7 +1808,7 @@ impl Inner {
         if let Some(lease) = st.leases.remove(lease_id) {
             lease.stream.deactivate();
             if let Some(session) = st.sessions.get_mut(&lease.session_id) {
-                session.detach(lease_id, &lease.reserved);
+                session.detach(lease_id, lease.reserved());
             }
         }
     }
@@ -1618,12 +1822,17 @@ impl Inner {
         reason: &str,
         now: u64,
     ) {
-        let Some(lease) = st.leases.get_mut(lease_id) else {
+        let Some((lease_arc_id, session_id)) = st
+            .leases
+            .get_key_value(lease_id)
+            .map(|(k, l)| (Arc::clone(k), Arc::clone(&l.session_id)))
+        else {
             return;
         };
-        lease.cancelling = true;
-        lease.stream.deactivate();
-        let session_id = lease.session_id.clone();
+        if let Some(lease) = st.leases.get_mut(lease_id) {
+            lease.cancelling = true;
+            lease.stream.deactivate();
+        }
         self.send_locked(
             st,
             &session_id,
@@ -1633,10 +1842,11 @@ impl Inner {
             }),
             now,
         );
-        self.timers.schedule(
+        self.schedule_timer_locked(
+            st,
             now.saturating_add(ms(self.live().cancel_grace)),
             TimerKey::CancelGrace {
-                lease_id: lease_id.to_string(),
+                lease_id: lease_arc_id,
             },
         );
     }
@@ -1681,21 +1891,21 @@ impl Inner {
         };
         let attempt = job.attempt.as_ref();
         let op = JournalOp::Terminal(Box::new(TerminalRecord {
-            job_id: job_id.to_string(),
+            job_id: job.id.to_string(),
             state: plan.state,
             outputs: plan.outputs.clone(),
             error: plan.error.clone(),
             attempt_id: attempt
-                .map(|a| a.attempt_id.clone())
-                .or_else(|| job.last_attempt_id.clone()),
+                .map(|a| a.attempt_id.to_string())
+                .or_else(|| job.last_attempt_id.as_deref().map(str::to_owned)),
             worker_id: attempt
-                .map(|a| a.worker_id.clone())
-                .or_else(|| job.last_worker_id.clone()),
-            winning_lease_id: plan.finished.as_ref().map(|(lease, _)| lease.clone()),
-            outcome_digest: plan.finished.as_ref().map(|(_, digest)| digest.clone()),
+                .map(|a| a.worker_id.to_string())
+                .or_else(|| job.last_worker_id.as_deref().map(str::to_owned)),
+            winning_lease_id: plan.finished.as_ref().map(|(lease, _)| lease.to_string()),
+            outcome_digest: plan.finished.as_ref().map(|(_, digest)| hex(digest)),
             at_ms: now,
         }));
-        let id = job_id.to_string();
+        let id = Arc::clone(&job.id);
         if let Err(error) = self.commit(op, move |inner, outcome| {
             inner.on_terminal_committed(&id, outcome)
         }) {
@@ -1715,7 +1925,7 @@ impl Inner {
         match outcome {
             CommitOutcome::Fenced(reason) => {
                 let release = plan.release_lease.clone();
-                let cancel = plan.cancel_lease.as_ref().map(|(l, _)| l.clone());
+                let cancel = plan.cancel_lease.as_ref().map(|(l, _)| Arc::clone(l));
                 let err =
                     RuntimeError::unavailable(format!("control plane lost leadership: {reason}"));
                 for waiter in job.waiters.drain(..) {
@@ -1754,20 +1964,23 @@ impl Inner {
     /// retry; the job stays `Terminating` and the same plan is committed again
     /// after `ROLLBACK_RETRY_MS`.
     fn terminal_rolled_back_locked(&self, st: &mut State, job_id: &str, reason: &str, now: u64) {
-        let job = st.jobs.get_mut(job_id).expect("job");
-        let error =
-            RuntimeError::unavailable(format!("terminal state was not persisted yet: {reason}"));
-        for waiter in job.waiters.drain(..) {
-            let _ = waiter.send(Err(error.clone()));
-        }
-        for waiter in job.finish_waiters.drain(..) {
-            let _ = waiter.send(Err(error.clone()));
-        }
-        self.timers.schedule(
+        let id = {
+            let job = st.jobs.get_mut(job_id).expect("job");
+            let error = RuntimeError::unavailable(format!(
+                "terminal state was not persisted yet: {reason}"
+            ));
+            for waiter in job.waiters.drain(..) {
+                let _ = waiter.send(Err(error.clone()));
+            }
+            for waiter in job.finish_waiters.drain(..) {
+                let _ = waiter.send(Err(error.clone()));
+            }
+            Arc::clone(&job.id)
+        };
+        self.schedule_timer_locked(
+            st,
             now.saturating_add(ROLLBACK_RETRY_MS),
-            TimerKey::RetryTerminal {
-                job_id: job_id.to_string(),
-            },
+            TimerKey::RetryTerminal { job_id: id },
         );
     }
 
@@ -1795,102 +2008,101 @@ impl Inner {
             JobState::Cancelled => st.counters.jobs_cancelled += 1,
             JobState::Queued | JobState::Running => {}
         }
-        let job = st.jobs.get_mut(job_id).expect("job");
-        self.timers.cancel(&std::mem::take(&mut job.timers));
-        if let Some(timer) = job.total_timer.take() {
-            self.timers.cancel(&[timer]);
-        }
-        job.error = plan.error.clone();
-        let outputs = if plan.state == JobState::Succeeded {
-            plan.outputs
-        } else {
-            st.released.outputs.push(plan.outputs);
-            Vec::new()
-        };
-        let output_bytes = outputs.iter().map(|o| o.inline_len() as u64).sum::<u64>();
-        job.outputs = (plan.state == JobState::Succeeded).then(|| Arc::new(outputs.clone()));
-        if let Some(attempt) = job.attempt.take() {
-            attempt.stream.deactivate();
-            job.last_attempt_id = Some(attempt.attempt_id);
-            job.last_worker_id = Some(attempt.worker_id);
-        }
-        // Inputs and params leave with the full spec, freed after the lock.
-        let full_spec = if !job.spec.inputs.is_empty() || !job.spec.params.is_empty() {
-            let slim = Arc::new(without_payload(&job.spec));
-            Some(std::mem::replace(&mut job.spec, slim))
-        } else {
-            None
-        };
-        if let Some(input) = job.input.take() {
-            input.abort();
-        }
-        job.log.append(
-            job.last_attempt_id.clone(),
-            EventKind::Finished {
-                state: plan.state,
-                outputs,
-                error: plan.error,
-                handler_duration_ms: plan.handler_duration_ms,
-            },
-            now,
-        );
-        if let Some(tc) = job
-            .spec
-            .metadata
-            .get("traceparent")
-            .and_then(|v| crate::trace::parse_traceparent(v))
         {
-            tracing::debug!(
-                job_id = %job.raw_id,
-                namespace = %job.namespace,
-                state = ?plan.state,
-                attempt_count = job.attempt_count,
-                trace_id = %tc.trace_id,
-                parent_span_id = %tc.parent_id,
-                sampled = tc.sampled,
-                "job terminal committed"
+            let jobs = &mut st.jobs;
+            let released = &mut st.released;
+            let terminal_order = &mut st.terminal_order;
+            let finished_leases = &mut st.finished_leases;
+            let job = jobs.get_mut(job_id).expect("job");
+            if !job.timers.is_empty() {
+                Self::cancel_timers_into(&mut released.timer_ops, &std::mem::take(&mut job.timers));
+            }
+            if let Some(timer) = job.total_timer.take() {
+                Self::cancel_timers_into(&mut released.timer_ops, &[timer]);
+            }
+            job.error = plan.error.clone();
+            let outputs_arc = if plan.state == JobState::Succeeded {
+                Arc::new(plan.outputs)
+            } else {
+                if !plan.outputs.is_empty() {
+                    released.outputs.push(plan.outputs);
+                }
+                Arc::new(Vec::new())
+            };
+            let output_bytes = outputs_arc
+                .iter()
+                .map(|o| o.inline_len() as u64)
+                .sum::<u64>();
+            job.outputs = (plan.state == JobState::Succeeded).then(|| Arc::clone(&outputs_arc));
+            if let Some(attempt) = job.attempt.take() {
+                attempt.stream.deactivate();
+                job.last_attempt_id = Some(attempt.attempt_id);
+                job.last_worker_id = Some(attempt.worker_id);
+            }
+            // Drop input payload outside `Inner::state` without cloning `JobMeta`.
+            if let Some(payload) = job.payload.take() {
+                released.payloads.push(payload);
+            }
+            if let Some(input) = job.input.take() {
+                input.abort();
+            }
+            let (wakers, compacted, notify_consumed) = job.log.append_finished_deferred(
+                job.last_attempt_id.clone(),
+                plan.state,
+                outputs_arc,
+                plan.error,
+                plan.handler_duration_ms,
+                now,
+                job.durability == Durability::Ephemeral,
             );
-        }
-        // A finished ephemeral job keeps only its outcome, as a durable job read
-        // back from the journal does, once its current readers are done.
-        let compacted = if job.durability == Durability::Ephemeral {
-            job.log.finish_ephemeral()
-        } else {
-            job.log.set_primary(false);
-            VecDeque::new()
-        };
-        job.output_bytes = output_bytes;
-        let mut waiters = std::mem::take(&mut job.waiters);
-        notify_job_waiters(&mut waiters, job);
-        for waiter in job.finish_waiters.drain(..) {
-            let _ = waiter.send(Ok(FinishStatus::Committed));
-        }
-        let job_index_id = Arc::clone(&job.index_id);
-        job.input_permit = None;
-        if !compacted.is_empty() {
-            st.released.events.push(compacted);
-        }
-        if let Some(full_spec) = full_spec {
-            st.released.specs.push(full_spec);
+            released.push_wakers(wakers);
+            if !compacted.is_empty() {
+                released.events.push(compacted);
+            }
+            if notify_consumed {
+                released.consumed_notifies.push(Arc::clone(&job.log));
+            }
+            if !job.meta.metadata.is_empty()
+                && let Some(tc) = job
+                    .meta
+                    .metadata
+                    .get("traceparent")
+                    .and_then(|v| crate::trace::parse_traceparent(v))
+            {
+                tracing::debug!(
+                    job_id = %job.raw_id,
+                    namespace = %job.namespace,
+                    state = ?plan.state,
+                    attempt_count = job.attempt_count,
+                    trace_id = %tc.trace_id,
+                    parent_span_id = %tc.parent_id,
+                    sampled = tc.sampled,
+                    "job terminal committed"
+                );
+            }
+            job.output_bytes = output_bytes;
+            let mut waiters = std::mem::take(&mut job.waiters);
+            notify_job_waiters(&mut waiters, job);
+            for waiter in job.finish_waiters.drain(..) {
+                let _ = waiter.send(Ok(FinishStatus::Committed));
+            }
+            job.input_permit = None;
+            terminal_order.push_back((now, Arc::clone(&job.id)));
+            if let Some((lease_id, digest)) = plan.finished {
+                finished_leases.insert(Arc::clone(&lease_id), (Arc::clone(&job.id), digest));
+                job.finished_leases.push(lease_id);
+            }
         }
         st.unfinished_jobs -= 1;
-        st.terminal_order.push_back((now, job_index_id));
-        if let Some((lease_id, digest)) = plan.finished {
-            st.finished_leases
-                .insert(lease_id.clone(), (job_id.to_string(), digest));
-            st.jobs
-                .get_mut(job_id)
-                .expect("job")
-                .finished_leases
-                .push(lease_id);
-        }
         if let Some(lease_id) = plan.release_lease {
             self.release_lease_locked(st, &lease_id);
         }
         if let Some((lease_id, reason)) = plan.cancel_lease {
             self.cancel_lease_locked(st, &lease_id, &reason, now);
         }
-        self.dispatch_locked(st, now);
+        if !st.queued_jobs_empty() {
+            self.dispatch_locked(st, now);
+        }
         // Keep the count bound as jobs finish, one eviction each, instead of
         // leaving a second's worth to the maintenance pass.
         let max_terminal = self.live().max_terminal_jobs;
@@ -1907,12 +2119,12 @@ impl Inner {
         let (release_lease, cancel_lease) = match &job.phase {
             Phase::Queued => (None, None),
             Phase::Assigned | Phase::Running => {
-                let lease_id = job.attempt.as_ref().expect("attempt").lease_id.clone();
+                let lease_id = Arc::clone(&job.attempt.as_ref().expect("attempt").lease_id);
                 (None, Some(lease_id))
             }
             Phase::Starting => {
                 // The start committed but the worker was not told yet.
-                let lease_id = job.attempt.as_ref().expect("attempt").lease_id.clone();
+                let lease_id = Arc::clone(&job.attempt.as_ref().expect("attempt").lease_id);
                 (Some(lease_id), None)
             }
             Phase::Accepting | Phase::Terminating(_) | Phase::Terminal(_) => return,
@@ -1957,61 +2169,38 @@ impl Inner {
         st: &mut State,
         stored: crate::journal::StoredJob,
     ) {
-        let (namespace, raw_id) = decode_scoped_id(&stored.job_id);
+        let job_id: Arc<str> = Arc::from(stored.job_id);
+        let (namespace, raw_id_str) = decode_scoped_id(&job_id);
         let namespace = namespace.to_string();
-        let raw_id = raw_id.to_string();
-        let log = self.new_log(st, &raw_id);
-        log.mark_lost_before_base();
-        let job_id = stored.job_id;
-        let updated_at_ms = stored.updated_at_ms;
-        let index_id: Arc<str> = Arc::from(job_id.as_str());
-        let raw_index_id = if job_id == raw_id {
-            Arc::clone(&index_id)
+        let raw_id = if job_id.as_ref() == raw_id_str {
+            Arc::clone(&job_id)
         } else {
-            Arc::from(raw_id.as_str())
+            Arc::from(raw_id_str)
         };
-        let job = Job {
-            id: job_id.clone(),
+        let log = self.new_log(st, Arc::clone(&raw_id));
+        log.mark_lost_before_base();
+        let updated_at_ms = stored.updated_at_ms;
+        let mut job = Job::new(
+            Arc::clone(&job_id),
             raw_id,
-            index_id,
-            raw_index_id,
             namespace,
-            spec: Arc::new(without_payload(&stored.spec)),
-            durability: Durability::Durable,
-            spec_hash: stored.spec_hash,
-            max_attempts: stored.max_attempts,
-            phase: Phase::Terminal(stored.state),
-            created_at_ms: stored.created_at_ms,
+            JobMeta::from_spec_without_payload(stored.spec),
+            None,
+            Durability::Durable,
+            stored.spec_hash,
+            stored.max_attempts,
+            Phase::Terminal(stored.state),
+            stored.created_at_ms,
             updated_at_ms,
-            attempt_count: stored.attempt_count,
-            attempt: None,
-            last_attempt_id: stored.last_attempt_id,
-            last_worker_id: stored.last_worker_id,
-            queue_key: None,
-            queued_since_ms: stored.created_at_ms,
-            not_before_ms: 0,
-            timers: Vec::new(),
-            total_timer: None,
-            rejected_sessions: AHashSet::new(),
-            failed_workers: BTreeSet::new(),
-            cancel_requested: None,
-            indeterminate: false,
-            cold_terminal: true,
-            outputs: None,
-            error: stored.error,
             log,
-            streamed: false,
-            input: None,
-            input_permit: None,
-            output_bytes: 0,
-            accept_waiters: Vec::new(),
-            waiters: Vec::new(),
-            finish_waiters: Vec::new(),
-            finished_leases: Vec::new(),
-        };
-        let terminal_id = Arc::clone(&job.index_id);
+        );
+        job.attempt_count = stored.attempt_count;
+        job.last_attempt_id = stored.last_attempt_id.map(Arc::<str>::from);
+        job.last_worker_id = stored.last_worker_id.map(Arc::<str>::from);
+        job.cold_terminal = true;
+        job.error = stored.error;
         st.insert_job(job);
-        st.terminal_order.push_back((updated_at_ms, terminal_id));
+        st.terminal_order.push_back((updated_at_ms, job_id));
     }
 
     /// Evicts oldest terminal jobs until `terminal_order.len() <= max_terminal`.
@@ -2150,18 +2339,84 @@ fn session_rank(
         .then_some((tier_rank, matches))
 }
 
-fn pick_two_choices(best: &[&Session], rng: &mut u64) -> Option<String> {
-    match best.len() {
-        0 => None,
-        1 => Some(best[0].id.clone()),
-        n => {
-            let first = (next_random(rng) % n as u64) as usize;
-            let mut second = (next_random(rng) % (n as u64 - 1)) as usize;
-            if second >= first {
-                second += 1;
+/// O(1)-space session selector unifying queued dispatch and direct ephemeral
+/// dispatch: tracks the highest rank, bounded-load Rendezvous Hashing for
+/// `affinity_key`, and uniform reservoir sampling of size 2 without replacement
+/// for power-of-two-choices load balancing (zero allocations, zero `unsafe`).
+struct SessionSelector<'a> {
+    affinity_key: &'a str,
+    best_rank: (bool, bool, Reverse<usize>, usize),
+    seen: usize,
+    sample: [Option<&'a Session>; 2],
+    affinity_best: Option<((u64, &'a str), &'a Session)>,
+}
+
+impl<'a> SessionSelector<'a> {
+    fn new(affinity_key: &'a str) -> Self {
+        Self {
+            affinity_key,
+            best_rank: (false, false, Reverse(usize::MAX), 0),
+            seen: 0,
+            sample: [None, None],
+            affinity_best: None,
+        }
+    }
+
+    fn consider(
+        &mut self,
+        session: &'a Session,
+        rank: (bool, bool, Reverse<usize>, usize),
+        rng: &mut u64,
+    ) {
+        if self.seen == 0 || rank > self.best_rank {
+            self.best_rank = rank;
+            self.seen = 0;
+            self.sample = [None, None];
+            self.affinity_best = None;
+        } else if rank < self.best_rank {
+            return;
+        }
+        self.seen += 1;
+        match self.seen {
+            1 => self.sample[0] = Some(session),
+            2 => {
+                self.sample[1] = Some(session);
+                if next_random(rng) & 1 == 1 {
+                    self.sample.swap(0, 1);
+                }
             }
-            let (a, b) = (best[first], best[second]);
-            Some(if load_score(b) < load_score(a) { b } else { a }.id.clone())
+            n => {
+                let slot = (next_random(rng) % n as u64) as usize;
+                if slot < 2 {
+                    self.sample[slot] = Some(session);
+                }
+            }
+        }
+        if !self.affinity_key.is_empty()
+            && (session.active.len() as f64 / session.max_concurrency.max(1) as f64) < 0.85
+        {
+            let score = (
+                rendezvous_hash(self.affinity_key, session.worker_id()),
+                session.worker_id(),
+            );
+            if self.affinity_best.is_none_or(|(best_s, _)| score > best_s) {
+                self.affinity_best = Some((score, session));
+            }
+        }
+    }
+
+    fn finish(self) -> Option<&'a Session> {
+        match self.seen {
+            0 => None,
+            1 => self.sample[0],
+            _ => {
+                if let Some((_, primary)) = self.affinity_best {
+                    return Some(primary);
+                }
+                let a = self.sample[0]?;
+                let b = self.sample[1]?;
+                Some(if load_score(b) < load_score(a) { b } else { a })
+            }
         }
     }
 }
@@ -2174,12 +2429,12 @@ fn pick_session(
     st: &State,
     job: &Job,
     policy: Option<&InterfacePolicy>,
-    candidates: &mut Vec<String>,
+    candidates: &mut Vec<Arc<str>>,
     now: u64,
     rng: &mut u64,
-) -> Option<String> {
-    let demand = &job.spec.demand;
-    let spill_open = match job.spec.policy.spillover_after {
+) -> Option<Arc<str>> {
+    let demand = &job.meta.demand;
+    let spill_open = match job.meta.policy.spillover_after {
         Some(after) if !demand.preferred_attributes.is_empty() => {
             now >= job.queued_since_ms.saturating_add(ms(after))
         }
@@ -2187,8 +2442,7 @@ fn pick_session(
     };
     let tiers = policy.map(|p| p.pool_tiers.as_slice()).unwrap_or(&[]);
     let elapsed_ms = now.saturating_sub(job.queued_since_ms);
-    let mut best: Vec<&Session> = Vec::new();
-    let mut best_rank = (false, false, Reverse(usize::MAX), 0usize);
+    let mut selector = SessionSelector::new(&demand.affinity_key);
     candidates.retain(|id| {
         let Some(session) = st.sessions.get(id).filter(|s| s.free_slots() > 0) else {
             return false;
@@ -2198,24 +2452,17 @@ fn pick_session(
         else {
             return true;
         };
-        let healthy = !job.failed_workers.contains(&session.worker_id)
+        let healthy = !job.failed_workers.contains(session.worker_id())
             && !job.rejected_sessions.contains(&session.id);
         let not_in_cooldown = now >= session.cooldown_until_ms;
-        let rank = (healthy, not_in_cooldown, tier_rank, matches);
-        if best.is_empty() || rank > best_rank {
-            best_rank = rank;
-            best.clear();
-        }
-        if rank == best_rank {
-            best.push(session);
-        }
+        selector.consider(session, (healthy, not_in_cooldown, tier_rank, matches), rng);
         true
     });
-    if best.is_empty() {
+    if selector.seen == 0 {
         return None;
     }
-    let (best_healthy, best_not_cooled, _, _) = best_rank;
-    if (!best_healthy || !best_not_cooled) && now.saturating_sub(job.queued_since_ms) < 5_000 {
+    let (best_healthy, best_not_cooled, _, _) = selector.best_rank;
+    if (!best_healthy || !best_not_cooled) && elapsed_ms < 5_000 {
         let has_better_peer = st
             .interface_sessions(&job.namespace, &demand.interface)
             .into_iter()
@@ -2237,7 +2484,7 @@ fn pick_session(
                                 .is_some_and(|total| *total >= *needed)
                     })
                     && if !best_healthy {
-                        !job.failed_workers.contains(&peer.worker_id)
+                        !job.failed_workers.contains(peer.worker_id())
                             && !job.rejected_sessions.contains(&peer.id)
                     } else {
                         now >= peer.cooldown_until_ms
@@ -2247,82 +2494,24 @@ fn pick_session(
             return None;
         }
     }
-    if best.len() == 1 {
-        return Some(best[0].id.clone());
-    }
-    if !demand.affinity_key.is_empty()
-        && let Some(primary) = best
-            .iter()
-            .filter(|s| (s.active.len() as f64 / s.max_concurrency.max(1) as f64) < 0.85)
-            .max_by_key(|s| {
-                (
-                    rendezvous_hash(&demand.affinity_key, &s.worker_id),
-                    s.worker_id.as_str(),
-                )
-            })
-    {
-        return Some(primary.id.clone());
-    }
-    pick_two_choices(&best, rng)
+    selector.finish().map(|s| Arc::clone(&s.id))
 }
 
 /// Zero-allocation session selector for immediate ephemeral dispatch (`elapsed_ms == 0`).
 fn pick_direct_session(
     st: &State,
     namespace: &str,
-    spec: &JobSpec,
+    meta: &JobMeta,
     policy: Option<&InterfacePolicy>,
     now: u64,
     rng: &mut u64,
-) -> Option<String> {
-    let demand = &spec.demand;
+) -> Option<Arc<str>> {
+    let demand = &meta.demand;
     let sessions = st.interface_sessions(namespace, &demand.interface)?;
     let spill_open = demand.preferred_attributes.is_empty()
-        || spec.policy.spillover_after.is_some_and(|d| d.is_zero());
+        || meta.policy.spillover_after.is_some_and(|d| d.is_zero());
     let tiers = policy.map(|p| p.pool_tiers.as_slice()).unwrap_or(&[]);
-
-    if !demand.affinity_key.is_empty() {
-        let mut best_rank = (false, Reverse(usize::MAX), 0usize);
-        let mut under_load: Option<((u64, &str), &Session)> = None;
-        let mut fallback: Option<((u64, &str), &Session)> = None;
-        for id in sessions {
-            let Some(s) = st.sessions.get(id).filter(|s| s.free_slots() > 0) else {
-                continue;
-            };
-            let Some((tier_rank, matches)) = session_rank(demand, tiers, s, 0, spill_open) else {
-                continue;
-            };
-            let rank = (now >= s.cooldown_until_ms, tier_rank, matches);
-            if (under_load.is_none() && fallback.is_none()) || rank > best_rank {
-                best_rank = rank;
-                under_load = None;
-                fallback = None;
-            }
-            if rank == best_rank {
-                let score = (
-                    rendezvous_hash(&demand.affinity_key, &s.worker_id),
-                    s.worker_id.as_str(),
-                );
-                let healthy_load = (s.active.len() as f64 / s.max_concurrency.max(1) as f64) < 0.85;
-                if healthy_load && under_load.is_none_or(|(best_s, _)| score > best_s) {
-                    under_load = Some((score, s));
-                }
-                if fallback.is_none_or(|(best_s, _)| score > best_s) {
-                    fallback = Some((score, s));
-                }
-            }
-        }
-        return best_rank
-            .0
-            .then(|| under_load.or(fallback).map(|(_, s)| s.id.clone()))
-            .flatten();
-    }
-
-    let mut stack_buf: [std::mem::MaybeUninit<&Session>; 32] =
-        [const { std::mem::MaybeUninit::uninit() }; 32];
-    let mut stack_len = 0usize;
-    let mut overflow: Vec<&Session> = Vec::new();
-    let mut best_rank = (false, Reverse(usize::MAX), 0usize);
+    let mut selector = SessionSelector::new(&demand.affinity_key);
     for id in sessions {
         let Some(s) = st.sessions.get(id).filter(|s| s.free_slots() > 0) else {
             continue;
@@ -2330,38 +2519,32 @@ fn pick_direct_session(
         let Some((tier_rank, matches)) = session_rank(demand, tiers, s, 0, spill_open) else {
             continue;
         };
-        let rank = (now >= s.cooldown_until_ms, tier_rank, matches);
-        if (stack_len == 0 && overflow.is_empty()) || rank > best_rank {
-            best_rank = rank;
-            stack_len = 0;
-            overflow.clear();
-        }
-        if rank == best_rank {
-            if stack_len < 32 && overflow.is_empty() {
-                stack_buf[stack_len].write(s);
-                stack_len += 1;
-            } else {
-                if overflow.is_empty() {
-                    // SAFETY: `stack_buf[..stack_len]` was initialized before advancing `stack_len`.
-                    let slice = unsafe {
-                        std::slice::from_raw_parts(stack_buf.as_ptr().cast::<&Session>(), stack_len)
-                    };
-                    overflow.extend_from_slice(slice);
-                }
-                overflow.push(s);
-            }
-        }
+        selector.consider(
+            s,
+            (true, now >= s.cooldown_until_ms, tier_rank, matches),
+            rng,
+        );
     }
-    if !best_rank.0 && (stack_len > 0 || !overflow.is_empty()) {
+    if selector.seen > 0 && !selector.best_rank.1 {
         // Cooldown peer present: defer to normal queue so `has_better_peer` wait applies.
         return None;
     }
-    if overflow.is_empty() {
-        // SAFETY: `stack_buf[..stack_len]` was initialized when `stack_len` incremented.
-        let slice =
-            unsafe { std::slice::from_raw_parts(stack_buf.as_ptr().cast::<&Session>(), stack_len) };
-        pick_two_choices(slice, rng)
-    } else {
-        pick_two_choices(&overflow, rng)
+    selector.finish().map(|s| Arc::clone(&s.id))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fast_uuid_generator_produces_valid_unique_v4_uuids() {
+        let mut seen = AHashSet::new();
+        for _ in 0..1_000 {
+            let id = new_id();
+            let parsed = Uuid::parse_str(&id).expect("valid UUID");
+            assert_eq!(parsed.get_version(), Some(uuid::Version::Random));
+            assert_eq!(parsed.get_variant(), uuid::Variant::RFC4122);
+            assert!(seen.insert(id), "duplicate UUID generated");
+        }
     }
 }

@@ -22,7 +22,7 @@ use std::sync::{Arc, Weak};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use ahash::{AHashMap, AHashSet};
+use ahash::AHashMap;
 use arc_swap::{ArcSwap, ArcSwapOption, Guard as ArcSwapGuard};
 use futures::Stream;
 use parking_lot::{Mutex, MutexGuard};
@@ -64,31 +64,52 @@ pub(crate) enum JournalStatus {
 #[derive(Clone, Debug)]
 pub(crate) enum TimerKey {
     Dispatch,
-    QueueDeadline { job_id: String, since: u64 },
-    ExecutionDeadline { job_id: String, attempt_id: String },
-    TotalDeadline { job_id: String },
-    SessionGrace { session_id: String, connection: u64 },
-    CancelGrace { lease_id: String },
-    RetryTerminal { job_id: String },
+    QueueDeadline {
+        job_id: Arc<str>,
+        since: u64,
+    },
+    ExecutionDeadline {
+        job_id: Arc<str>,
+        attempt_id: Arc<str>,
+    },
+    TotalDeadline {
+        job_id: Arc<str>,
+    },
+    SessionGrace {
+        session_id: Arc<str>,
+        connection: u64,
+    },
+    CancelGrace {
+        lease_id: Arc<str>,
+    },
+    RetryTerminal {
+        job_id: Arc<str>,
+    },
 }
 
-/// Cancelled entries the heap may hold before it is rebuilt without them.
-const TIMER_COMPACT_SLACK: usize = 4_096;
+/// Minimum dead heap entries before compaction triggers (when dead entries also
+/// make up at least half of the heap).
+const TIMER_COMPACT_MIN: usize = 1_024;
 
 #[derive(Default)]
 struct TimerHeap {
     /// Due time and id; an id missing from `keys` was cancelled or fired.
     heap: BinaryHeap<Reverse<(u64, u64)>>,
-    keys: AHashMap<u64, TimerKey>,
-    /// Cancelled ids whose heap entries are still in place.
-    cancelled: AHashSet<u64>,
-    next: u64,
+    /// Live timers: id -> (due timestamp, key).
+    keys: AHashMap<u64, (u64, TimerKey)>,
+    /// Number of cancelled entries still sitting in `heap`.
+    dead: usize,
+    /// Last applied causal batch sequence from `State`.
+    applied_seq: u64,
+    /// Out-of-order batches awaiting an earlier `State` batch sequence.
+    pending_batches: BTreeMap<u64, Vec<state::TimerOp>>,
 }
 
-/// Timers are scheduled and cancelled by lock holders in O(log n) and O(1);
-/// the timer loop alone pops them, and it alone rebuilds the heap when
-/// cancelled entries pile up, without the runtime lock.
+/// Timers are scheduled and cancelled outside `Inner::state` (via atomic IDs
+/// and causal `StateGuard::drop` batches) so `Inner::state` never nests on
+/// `Timers::inner`. Compaction rebuilds the heap in O(live) from `keys`.
 pub(crate) struct Timers {
+    next_id: AtomicU64,
     inner: Mutex<TimerHeap>,
     notify: Arc<Notify>,
 }
@@ -96,6 +117,7 @@ pub(crate) struct Timers {
 impl Timers {
     fn new() -> Self {
         Self {
+            next_id: AtomicU64::new(1),
             inner: Mutex::new(TimerHeap::default()),
             notify: Arc::new(Notify::new()),
         }
@@ -105,14 +127,19 @@ impl Timers {
         self.inner.lock()
     }
 
-    /// Schedules `key` and returns the id that `cancel` takes.
+    /// Allocates a globally unique timer ID without acquiring `Timers::inner`.
+    pub(crate) fn alloc_id(&self) -> u64 {
+        self.next_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Schedules `key` directly (for callers not holding `Inner::state`) and
+    /// returns the id that `cancel` takes.
     pub(crate) fn schedule(&self, at_ms: u64, key: TimerKey) -> u64 {
+        let id = self.alloc_id();
         let mut inner = self.lock();
-        inner.next += 1;
-        let id = inner.next;
         let earliest = inner.heap.peek().map(|Reverse((at, _))| *at);
         inner.heap.push(Reverse((at_ms, id)));
-        inner.keys.insert(id, key);
+        inner.keys.insert(id, (at_ms, key));
         drop(inner);
         if earliest.is_none_or(|earliest| at_ms < earliest) {
             self.notify.notify_one();
@@ -122,6 +149,7 @@ impl Timers {
 
     /// Forgets timers that can no longer have an effect. Ids that already
     /// fired are ignored.
+    #[cfg(test)]
     pub(crate) fn cancel(&self, ids: &[u64]) {
         if ids.is_empty() {
             return;
@@ -129,8 +157,54 @@ impl Timers {
         let mut inner = self.lock();
         for id in ids {
             if inner.keys.remove(id).is_some() {
-                inner.cancelled.insert(*id);
+                inner.dead += 1;
             }
+        }
+    }
+
+    fn apply_ops_locked(inner: &mut TimerHeap, ops: Vec<state::TimerOp>) {
+        for op in ops {
+            match op {
+                state::TimerOp::Schedule { id, at_ms, key } => {
+                    inner.heap.push(Reverse((at_ms, id)));
+                    inner.keys.insert(id, (at_ms, key));
+                }
+                state::TimerOp::Cancel(id) => {
+                    if inner.keys.remove(&id).is_some() {
+                        inner.dead += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Applies a deferred batch of timer schedule/cancel operations from a
+    /// released `StateGuard` in exact `State` commit order (`seq`), guaranteeing
+    /// that a concurrent cancel from a later lock holder never overtakes an
+    /// earlier schedule.
+    pub(crate) fn apply_batch(&self, seq: u64, ops: Vec<state::TimerOp>) {
+        let should_notify = {
+            let mut inner = self.lock();
+            let prev_earliest = inner.heap.peek().map(|Reverse((at, _))| *at);
+            if seq != inner.applied_seq + 1 {
+                inner.pending_batches.insert(seq, ops);
+                return;
+            }
+            Self::apply_ops_locked(&mut inner, ops);
+            inner.applied_seq = seq;
+            loop {
+                let next_seq = inner.applied_seq + 1;
+                let Some(next_ops) = inner.pending_batches.remove(&next_seq) else {
+                    break;
+                };
+                inner.applied_seq = next_seq;
+                Self::apply_ops_locked(&mut inner, next_ops);
+            }
+            let next_earliest = inner.heap.peek().map(|Reverse((at, _))| *at);
+            next_earliest.is_some_and(|at| prev_earliest.is_none_or(|prev| at < prev))
+        };
+        if should_notify {
+            self.notify.notify_one();
         }
     }
 
@@ -143,9 +217,9 @@ impl Timers {
             }
             inner.heap.pop();
             match inner.keys.remove(&id) {
-                Some(key) => due.push(key),
+                Some((_, key)) => due.push(key),
                 None => {
-                    inner.cancelled.remove(&id);
+                    inner.dead = inner.dead.saturating_sub(1);
                 }
             }
         }
@@ -157,27 +231,46 @@ impl Timers {
         let _ = self.compact_and_next_due();
     }
 
-    /// Rebuilds the heap without cancelled entries once they outnumber the
-    /// live ones and returns the next due timestamp. The heap is filtered
-    /// outside the timers lock so that lock holders scheduling meanwhile are
-    /// not held up; their entries land in a fresh heap that is merged back
-    /// afterwards. Ids cancelled meanwhile stay in `cancelled` for the next
-    /// rebuild.
+    /// Skips dead entries at the top of the heap, rebuilds the heap in O(live)
+    /// from `keys` once dead entries reach `TIMER_COMPACT_MIN` and at least half
+    /// the heap, frees the old heap allocation outside the lock, and returns the
+    /// next live due timestamp.
     fn compact_and_next_due(&self) -> Option<u64> {
-        let (mut heap, cancelled) = {
+        let (next, old_heap) = {
             let mut inner = self.lock();
-            if inner.cancelled.len() <= inner.keys.len() + TIMER_COMPACT_SLACK {
+            while let Some(Reverse((_, id))) = inner.heap.peek().copied() {
+                if inner.keys.contains_key(&id) {
+                    break;
+                }
+                inner.heap.pop();
+                inner.dead = inner.dead.saturating_sub(1);
+            }
+            if inner.dead < TIMER_COMPACT_MIN || inner.dead * 2 < inner.heap.len() {
                 return inner.heap.peek().map(|Reverse((at, _))| *at);
             }
-            (
-                std::mem::take(&mut inner.heap),
-                std::mem::take(&mut inner.cancelled),
-            )
+            inner.dead = 0;
+            let old = if inner.keys.is_empty() {
+                if inner.heap.capacity() > TIMER_COMPACT_MIN * 4 {
+                    Some(std::mem::take(&mut inner.heap))
+                } else {
+                    inner.heap.clear();
+                    None
+                }
+            } else {
+                let mut rebuilt = Vec::with_capacity(inner.keys.len());
+                for (&id, &(at, _)) in &inner.keys {
+                    rebuilt.push(Reverse((at, id)));
+                }
+                Some(std::mem::replace(
+                    &mut inner.heap,
+                    BinaryHeap::from(rebuilt),
+                ))
+            };
+            let next = inner.heap.peek().map(|Reverse((at, _))| *at);
+            (next, old)
         };
-        heap.retain(|Reverse((_, id))| !cancelled.contains(id));
-        let mut inner = self.lock();
-        inner.heap.append(&mut heap);
-        inner.heap.peek().map(|Reverse((at, _))| *at)
+        drop(old_heap);
+        next
     }
 }
 
@@ -330,9 +423,10 @@ pub(crate) struct Inner {
     pub(crate) me: Weak<Inner>,
 }
 
-/// The runtime lock. What the holder moved to `State::released` is dropped
-/// after the lock is let go.
+/// The runtime lock. Deferred timers, control-stream sends, follower wakers,
+/// and released allocations in `State::released` run after the lock is let go.
 pub(crate) struct StateGuard<'a> {
+    inner: &'a Inner,
     state: Option<MutexGuard<'a, State>>,
 }
 
@@ -352,15 +446,35 @@ impl DerefMut for StateGuard<'_> {
 
 impl Drop for StateGuard<'_> {
     fn drop(&mut self) {
-        if let Some(mut st) = self.state.take() {
-            if st.released.is_empty() {
-                drop(st);
-                return;
-            }
-            let released = std::mem::take(&mut st.released);
+        let Some(mut st) = self.state.take() else {
+            return;
+        };
+        if st.released.is_empty() {
             drop(st);
-            drop(released);
+            return;
         }
+        let mut released = std::mem::take(&mut st.released);
+        let timer_batch = if released.timer_ops.is_empty() {
+            None
+        } else {
+            st.timer_batch_seq += 1;
+            Some((st.timer_batch_seq, std::mem::take(&mut released.timer_ops)))
+        };
+        drop(st);
+        if let Some((seq, ops)) = timer_batch {
+            self.inner.timers.apply_batch(seq, ops);
+        }
+        if !released.sends.is_empty() {
+            self.inner
+                .flush_deferred_sends(std::mem::take(&mut released.sends));
+        }
+        for wakers in std::mem::take(&mut released.wakers) {
+            wakers.wake();
+        }
+        for log in std::mem::take(&mut released.consumed_notifies) {
+            log.notify_consumed();
+        }
+        drop(released);
     }
 }
 
@@ -378,8 +492,34 @@ impl Inner {
 
     pub(crate) fn lock(&self) -> StateGuard<'_> {
         StateGuard {
+            inner: self,
             state: Some(self.state.lock()),
         }
+    }
+
+    pub(crate) fn schedule_timer_into(
+        &self,
+        ops: &mut Vec<state::TimerOp>,
+        at_ms: u64,
+        key: TimerKey,
+    ) -> u64 {
+        let id = self.timers.alloc_id();
+        ops.push(state::TimerOp::Schedule { id, at_ms, key });
+        id
+    }
+
+    pub(crate) fn cancel_timers_into(ops: &mut Vec<state::TimerOp>, ids: &[u64]) {
+        if !ids.is_empty() {
+            ops.extend(ids.iter().copied().map(state::TimerOp::Cancel));
+        }
+    }
+
+    pub(crate) fn schedule_timer_locked(&self, st: &mut State, at_ms: u64, key: TimerKey) -> u64 {
+        self.schedule_timer_into(&mut st.released.timer_ops, at_ms, key)
+    }
+
+    pub(crate) fn cancel_timers_locked(&self, st: &mut State, ids: &[u64]) {
+        Self::cancel_timers_into(&mut st.released.timer_ops, ids);
     }
 
     #[cfg(test)]
@@ -460,13 +600,13 @@ impl Inner {
                 if let Some(lease) = st.leases.get(&lease_id)
                     && lease.cancelling
                 {
-                    let session_id = lease.session_id.clone();
+                    let session_id = Arc::clone(&lease.session_id);
                     self.release_lease_locked(st, &lease_id);
                     self.send_locked(
                         st,
                         &session_id,
                         anyserve_proto::v2::server_message::Msg::Fence(anyserve_proto::v2::Fence {
-                            lease_id: lease_id.clone(),
+                            lease_id: lease_id.to_string(),
                             reason: "cancel_not_acknowledged".to_string(),
                         }),
                         now,
@@ -482,7 +622,7 @@ impl Inner {
             .jobs
             .get(job_id)
             .and_then(|job| job.attempt.as_ref())
-            .map(|attempt| attempt.lease_id.clone());
+            .map(|attempt| Arc::clone(&attempt.lease_id));
         self.finish_job_locked(
             st,
             job_id,
@@ -509,11 +649,11 @@ impl Inner {
             // A commit is in flight; look again shortly. This retry is not
             // tracked by the job: it fires or expires within a second.
             Phase::Accepting | Phase::Starting | Phase::Terminating(_) => {
-                self.timers.schedule(
+                let id = Arc::clone(&job.id);
+                self.schedule_timer_locked(
+                    st,
                     now.saturating_add(1_000),
-                    TimerKey::TotalDeadline {
-                        job_id: job_id.to_string(),
-                    },
+                    TimerKey::TotalDeadline { job_id: id },
                 );
             }
             Phase::Terminal(_) => {}
@@ -539,11 +679,11 @@ impl Inner {
             for op in self.evict_offline_workers_locked(&mut st, now) {
                 self.persist_worker_op(op);
             }
-            let expired: Vec<String> = st
+            let expired: Vec<Arc<str>> = st
                 .sessions
                 .iter()
                 .filter(|(_, session)| session.token_exp.is_some_and(|exp| exp <= now_secs))
-                .map(|(id, _)| id.clone())
+                .map(|(id, _)| Arc::clone(id))
                 .collect();
             if !expired.is_empty() {
                 for session_id in expired {
@@ -718,8 +858,14 @@ impl Inner {
         }
         let reason_msg = format!("control plane lost leadership: {reason}");
         let err = RuntimeError::unavailable(reason_msg.clone());
-        for job in st.jobs.values_mut() {
-            job.log.abort(&reason_msg);
+        let jobs = &mut st.jobs;
+        let released = &mut st.released;
+        for job in jobs.values_mut() {
+            let (wakers, notify_consumed) = job.log.abort_deferred(&reason_msg);
+            released.push_wakers(wakers);
+            if notify_consumed {
+                released.consumed_notifies.push(Arc::clone(&job.log));
+            }
             if let Some(input) = &job.input {
                 input.abort();
             }
@@ -737,7 +883,7 @@ impl Inner {
         let mut st = self.lock();
         let now = now_ms();
         for stored in recovery.active {
-            let job_id = stored.job_id.clone();
+            let job_id: Arc<str> = Arc::from(stored.job_id);
             // Already accepted: reserve its input even beyond the budget.
             let payload = stored
                 .spec
@@ -749,7 +895,7 @@ impl Inner {
             let input_permit = Permit::forced(Arc::clone(&self.input_budget), payload);
             self.insert_job(
                 &mut st,
-                job_id.clone(),
+                Arc::clone(&job_id),
                 stored.spec,
                 Durability::Durable,
                 stored.spec_hash,
@@ -765,8 +911,8 @@ impl Inner {
             // `CursorExpired` rather than this generation's events.
             job.log.mark_lost_before_base();
             job.attempt_count = stored.attempt_count;
-            job.last_attempt_id = stored.last_attempt_id;
-            job.last_worker_id = stored.last_worker_id.clone();
+            job.last_attempt_id = stored.last_attempt_id.map(Arc::<str>::from);
+            job.last_worker_id = stored.last_worker_id.as_deref().map(Arc::<str>::from);
             job.failed_workers = stored.failed_workers;
             if stored.attempt_count > 0
                 && let Some(worker_id) = stored.last_worker_id
@@ -792,7 +938,7 @@ impl Inner {
             for stored in recovery.terminal {
                 if !stored.state.is_terminal()
                     || stored.updated_at_ms < cutoff
-                    || st.jobs.contains_key(&stored.job_id)
+                    || st.jobs.contains_key(stored.job_id.as_str())
                 {
                     continue;
                 }
@@ -814,7 +960,10 @@ impl Inner {
                     record.offline_since_ms = Some(now);
                     record.offline_reason = Some("control plane restarted".to_owned());
                 }
-                let key = (record.namespace.clone(), record.worker_id.clone());
+                let key = (
+                    Arc::from(record.namespace.as_str()),
+                    Arc::from(record.worker_id.as_str()),
+                );
                 if became_offline {
                     pending_worker_ops.push(crate::journal::JournalOp::WorkerUpsert(Box::new(
                         record.clone(),
@@ -935,7 +1084,7 @@ async fn maintenance_loop(me: Weak<Inner>) {
 /// Cancels an `Invoke` job when its `Execution` is dropped before the end.
 pub(crate) struct CancelOnDrop {
     me: Weak<Inner>,
-    job_id: String,
+    job_id: Arc<str>,
     log: Arc<JobLog>,
 }
 
@@ -1529,8 +1678,11 @@ impl Runtime {
         // A caller-chosen id may belong to a durable job that already left
         // memory; generated ids cannot.
         let mut cold_checked = requested.is_none() || self.inner.journal.is_none();
-        let raw_id = requested.unwrap_or_else(machine::new_id);
-        let scoped_id = identity::encode_scoped_id(namespace, &raw_id);
+        let raw_id: Arc<str> = match requested {
+            Some(id) => Arc::from(id),
+            None => machine::new_id_arc(),
+        };
+        let scoped_id = identity::encode_scoped_arc(namespace, &raw_id);
         let conflict = |existing: &str| -> Result<(), RuntimeError> {
             if existing.is_empty() {
                 return Err(RuntimeError::conflict(format!(
@@ -1589,7 +1741,7 @@ impl Runtime {
                     let input_permit = self.inner.admit(&st, namespace, &spec)?;
                     self.inner.insert_job(
                         &mut st,
-                        scoped_id.clone(),
+                        Arc::clone(&scoped_id),
                         spec,
                         durability,
                         spec_hash.clone(),
@@ -1656,54 +1808,80 @@ impl Runtime {
         self.ensure_active_leader()?;
         let namespace = check_namespace(request.namespace.as_deref().unwrap_or_default())?;
         let (spec, max_attempts) = self.normalize(request.spec, Durability::Ephemeral)?;
-        let raw_id = machine::new_id();
-        let scoped_id = identity::encode_scoped_id(namespace, &raw_id);
+        let (meta, payload) = state::JobMeta::split_spec(spec);
+        let payload_bytes = payload.as_ref().map_or(0, |p| p.payload_bytes());
+        let assign_inline_bytes = payload.as_ref().map_or(0, |p| p.assign_inline_bytes());
+        let raw_id = machine::new_id_arc();
+        let scoped_id = identity::encode_scoped_arc(namespace, &raw_id);
+        let attempt_id = machine::new_id_arc();
+        let lease_id = machine::new_lease_id(&self.inner);
         let limits = &self.inner.config.limits;
         let input = (request.input == InputMode::Streaming).then(|| {
-            let used = spec
-                .inputs
-                .iter()
-                .map(|o| o.inline_len() as u64)
-                .sum::<u64>()
-                + spec.params.len() as u64;
             Arc::new(InputLog::new(
-                limits.max_inline_total_bytes.saturating_sub(used),
+                limits.max_inline_total_bytes.saturating_sub(payload_bytes),
                 Arc::clone(&self.inner.input_budget),
             ))
         });
+        let generation = self.inner.generation.load(Ordering::Acquire);
+        let prealloc_log = Arc::new(JobLog::new_prealloc(
+            Arc::clone(&raw_id),
+            generation << 32,
+            self.inner.config.event_log_max_events,
+            self.inner.config.event_log_max_bytes,
+            Arc::clone(&self.inner.event_budget),
+        ));
+        let prealloc_stream = Arc::new(state::AttemptStream::new_unattached(
+            Arc::clone(&scoped_id),
+            Arc::clone(&attempt_id),
+            true,
+        ));
         let (log, sub) = {
             let mut st = self.inner.lock();
             let now = now_ms();
-            let input_permit = self.inner.admit(&st, namespace, &spec)?;
-            let mut spec_slot = Some(spec);
+            let input_permit = self
+                .inner
+                .admit_meta(&st, namespace, &meta, payload_bytes)?;
+            let mut meta_slot = Some(meta);
+            let mut payload_slot = payload;
             let mut permit_slot = Some(input_permit);
+            let mut log_slot = Some(prealloc_log);
             match self.inner.invoke_ephemeral_direct_locked(
                 &mut st,
                 namespace,
-                raw_id.clone(),
-                scoped_id.clone(),
-                &mut spec_slot,
+                Arc::clone(&raw_id),
+                Arc::clone(&scoped_id),
+                attempt_id,
+                lease_id,
+                &mut meta_slot,
+                &mut payload_slot,
+                assign_inline_bytes,
                 max_attempts,
                 input.clone(),
                 &mut permit_slot,
+                &mut log_slot,
+                prealloc_stream,
                 now,
             ) {
                 Some(direct) => direct,
                 None => {
-                    self.inner.insert_job(
+                    self.inner.insert_job_parts(
                         &mut st,
-                        scoped_id.clone(),
-                        spec_slot.expect("spec"),
+                        Arc::clone(&scoped_id),
+                        Arc::clone(&raw_id),
+                        namespace.to_string(),
+                        meta_slot.expect("meta"),
+                        payload_slot,
                         Durability::Ephemeral,
                         String::new(),
                         max_attempts,
                         input.clone(),
                         permit_slot.expect("permit"),
+                        log_slot.expect("log"),
                         now,
                     );
                     let job = st.jobs.get_mut(&scoped_id).expect("job");
                     job.streamed = true;
-                    let iface = job.spec.demand.interface.clone();
+                    let iface = job.meta.demand.interface.clone();
                     let log = Arc::clone(&job.log);
                     log.set_primary(true);
                     let sub = log.subscribe();
@@ -1714,7 +1892,7 @@ impl Runtime {
             }
         };
         Ok(Execution {
-            job_id: raw_id,
+            job_id: raw_id.to_string(),
             events: follow(sub, 0, true, false),
             input: input.map(|log| InputSink { log }),
             _guard: CancelOnDrop {
@@ -1743,7 +1921,7 @@ impl Runtime {
         let ns = check_namespace(namespace)?;
         let scoped_id = identity::encode_scoped_id(ns, job_id);
         let st = self.inner.lock();
-        if let Some(job) = st.jobs.get(&scoped_id) {
+        if let Some(job) = st.jobs.get(scoped_id.as_str()) {
             job.ensure_accessible()?;
             if !job.cold_terminal {
                 let sub = job.log.subscribe();
@@ -1806,7 +1984,7 @@ impl Runtime {
         let scoped_id = identity::encode_scoped_id(ns, job_id);
         let log = {
             let st = self.inner.lock();
-            match st.jobs.get(&scoped_id) {
+            match st.jobs.get(scoped_id.as_str()) {
                 Some(job) => {
                     job.ensure_accessible()?;
                     (!job.cold_terminal).then(|| Arc::clone(&job.log))
@@ -1842,8 +2020,8 @@ impl Runtime {
         let scoped_id = identity::encode_scoped_id(ns, job_id);
         let st = self.inner.lock();
         st.jobs
-            .get(&scoped_id)
-            .map(|job| Arc::clone(&job.spec))
+            .get(scoped_id.as_str())
+            .map(|job| Arc::new(job.to_spec()))
             .ok_or_else(|| RuntimeError::not_found("job", job_id))
     }
 
@@ -1910,7 +2088,7 @@ impl Runtime {
         let scoped_id = identity::encode_scoped_id(ns, job_id);
         {
             let st = self.inner.lock();
-            if let Some(job) = st.jobs.get(&scoped_id) {
+            if let Some(job) = st.jobs.get(scoped_id.as_str()) {
                 job.ensure_accessible()?;
                 if !include_outputs || !job.cold_terminal {
                     return Ok(job.view(include_outputs));
@@ -1941,13 +2119,30 @@ impl Runtime {
             match st.jobs.get(scoped_id) {
                 Some(job) => {
                     job.ensure_accessible()?;
-                    (!job.cold_terminal)
-                        .then(|| (job.view(true), Arc::clone(&job.spec), Arc::clone(&job.log)))
+                    (!job.cold_terminal).then(|| {
+                        (
+                            job.view(true),
+                            Arc::clone(&job.meta),
+                            job.payload.clone(),
+                            Arc::clone(&job.log),
+                        )
+                    })
                 }
                 None => None,
             }
         };
-        if let Some((job, spec, log)) = retained {
+        if let Some((job, meta, payload, log)) = retained {
+            let (inputs, params) = match payload {
+                Some(payload) => (payload.inputs.clone(), payload.params.clone()),
+                None => (Vec::new(), bytes::Bytes::new()),
+            };
+            let spec = Arc::new(JobSpec {
+                demand: meta.demand.clone(),
+                inputs,
+                params,
+                policy: meta.policy.clone(),
+                metadata: meta.metadata.clone(),
+            });
             let events = log.inspect_events();
             return Ok(Some(JobInspection {
                 job,
@@ -2070,7 +2265,7 @@ impl Runtime {
         let receiver = {
             let mut st = self.inner.lock();
             let now = now_ms();
-            match st.jobs.get_mut(&scoped_id) {
+            match st.jobs.get_mut(scoped_id.as_str()) {
                 None => None,
                 Some(_) => Some(Self::start_cancel(
                     &self.inner,
@@ -2138,9 +2333,8 @@ impl Runtime {
             .sessions
             .values()
             .map(|session| {
-                let key = (session.namespace.clone(), session.worker_id.clone());
-                let first_seen = st.workers.get(&key).map(|r| r.first_seen_ms);
-                live_keys.insert(key);
+                let first_seen = st.workers.get(&session.worker_key).map(|r| r.first_seen_ms);
+                live_keys.insert(session.worker_key.clone());
                 session.worker_view(first_seen)
             })
             .collect();
@@ -2165,17 +2359,14 @@ impl Runtime {
         if let Some(session) = st
             .sessions
             .values()
-            .filter(|session| session.namespace == namespace && session.worker_id == worker_id)
+            .filter(|session| session.namespace() == namespace && session.worker_id() == worker_id)
             .min_by(|a, b| a.id.cmp(&b.id))
         {
-            let first_seen = st
-                .workers
-                .get(&(session.namespace.clone(), session.worker_id.clone()))
-                .map(|r| r.first_seen_ms);
+            let first_seen = st.workers.get(&session.worker_key).map(|r| r.first_seen_ms);
             return Some(session.worker_view(first_seen));
         }
         st.workers
-            .get(&(namespace.to_owned(), worker_id.to_owned()))
+            .get(&(Arc::from(namespace), Arc::from(worker_id)))
             .filter(|record| record.offline_since_ms.is_some())
             .map(state::offline_worker_view)
     }
@@ -2194,7 +2385,7 @@ impl Runtime {
         {
             return Err(RuntimeError::not_found("worker", worker_id));
         }
-        let key = (namespace.to_owned(), worker_id.to_owned());
+        let key: (Arc<str>, Arc<str>) = (Arc::from(namespace), Arc::from(worker_id));
         {
             let st = self.inner.lock();
             if st.has_live_session(namespace, worker_id) {
@@ -2245,7 +2436,7 @@ impl Runtime {
         let now = now_ms();
         let now_secs = now / 1000;
         let mut st = self.inner.lock();
-        let victims: Vec<String> = st
+        let victims: Vec<Arc<str>> = st
             .sessions
             .iter()
             .filter(|(_, session)| {
@@ -2255,7 +2446,7 @@ impl Runtime {
                     .is_some_and(|jti| auth.is_jti_revoked(jti))
                     || session.token_exp.is_some_and(|exp| exp <= now_secs)
             })
-            .map(|(id, _)| id.clone())
+            .map(|(id, _)| Arc::clone(id))
             .collect();
         let count = victims.len();
         for session_id in victims {
@@ -2294,8 +2485,8 @@ impl Runtime {
 
     pub fn stats(&self) -> RuntimeStats {
         let now = now_ms();
-        let st = self.inner.lock();
-        let (stats, _) = self.stats_locked(&st, now, None);
+        let mut st = self.inner.lock();
+        let (stats, _) = self.stats_locked(&mut st, now, None);
         drop(st);
         RuntimeStats {
             journal: self.inner.journal.as_ref().map(|journal| journal.stats()),
@@ -2308,9 +2499,9 @@ impl Runtime {
     pub fn snapshot(&self) -> RuntimeSnapshot {
         let journal = self.inner.journal_health();
         let now = now_ms();
-        let st = self.inner.lock();
+        let mut st = self.inner.lock();
         let health = self.health_locked(&st, journal);
-        let (mut stats, workers) = self.stats_locked(&st, now, None);
+        let (mut stats, workers) = self.stats_locked(&mut st, now, None);
         drop(st);
         stats.journal = self.inner.journal.as_ref().map(|journal| journal.stats());
         RuntimeSnapshot {
@@ -2325,9 +2516,9 @@ impl Runtime {
     pub fn snapshot_namespace(&self, namespace: &str) -> RuntimeSnapshot {
         let journal = self.inner.journal_health();
         let now = now_ms();
-        let st = self.inner.lock();
+        let mut st = self.inner.lock();
         let health = self.health_locked(&st, journal);
-        let (stats, workers) = self.stats_locked(&st, now, Some(namespace));
+        let (stats, workers) = self.stats_locked(&mut st, now, Some(namespace));
         RuntimeSnapshot {
             health,
             stats,
@@ -2337,21 +2528,29 @@ impl Runtime {
 
     fn stats_locked(
         &self,
-        st: &State,
+        st: &mut State,
         now: u64,
         namespace_filter: Option<&str>,
     ) -> (RuntimeStats, WorkerStats) {
         let (counts, mut interfaces, retained_jobs) = match namespace_filter {
             Some(ns) => {
+                if st.job_index.namespace_queued_count(ns) > 0 {
+                    st.ensure_job_index(now);
+                }
                 let (counts, interfaces) = st.job_index.namespace_snapshot(ns, now);
                 let retained = counts[2] + counts[3] + counts[4];
                 (counts, interfaces, retained)
             }
-            None => (
-                st.job_index.counts(),
-                st.job_index.interfaces(now),
-                st.terminal_order.len(),
-            ),
+            None => {
+                if st.job_index.counts()[0] > 0 {
+                    st.ensure_job_index(now);
+                }
+                (
+                    st.job_index.counts(),
+                    st.job_index.interfaces(now),
+                    st.terminal_order.len(),
+                )
+            }
         };
         let [queued, running, succeeded, failed, cancelled] = counts;
         let generation = st.generation;
@@ -2360,7 +2559,7 @@ impl Runtime {
         let mut session_lease_ifaces: AHashMap<&str, usize> = AHashMap::new();
         let mut workers = WorkerStats::default();
         for session in st.sessions.values() {
-            if namespace_filter.is_some_and(|ns| session.namespace != ns) {
+            if namespace_filter.is_some_and(|ns| session.namespace() != ns) {
                 continue;
             }
             sessions_count += 1;
@@ -2389,7 +2588,7 @@ impl Runtime {
                         .leases
                         .get(lease_id)
                         .and_then(|lease| st.jobs.get(&lease.job_id))
-                        .map(|job| job.spec.demand.interface.as_str())
+                        .map(|job| job.meta.demand.interface.as_str())
                     {
                         *session_lease_ifaces.entry(iface).or_insert(0) += 1;
                     }
@@ -2415,7 +2614,7 @@ impl Runtime {
                             st.leases
                                 .get(*lease_id)
                                 .and_then(|lease| st.jobs.get(&lease.job_id))
-                                .is_some_and(|job| job.spec.demand.interface == *interface)
+                                .is_some_and(|job| job.meta.demand.interface == *interface)
                         })
                         .count()
                 } else {
@@ -2427,7 +2626,7 @@ impl Runtime {
 
                 let pool_entry = pools_tmp
                     .entry((
-                        session.namespace.as_str(),
+                        session.namespace(),
                         interface.as_str(),
                         session.pool.as_str(),
                     ))
@@ -2441,7 +2640,7 @@ impl Runtime {
             if record.offline_since_ms.is_none() || st.has_live_session(ns, wid) {
                 continue;
             }
-            if namespace_filter.is_some_and(|filter| ns != filter) {
+            if namespace_filter.is_some_and(|filter| ns.as_ref() != filter) {
                 continue;
             }
             workers.offline += 1;
@@ -2538,7 +2737,7 @@ impl Runtime {
         }
         st.shutting_down = true;
         let now = now_ms();
-        let sessions: Vec<String> = st.sessions.keys().cloned().collect();
+        let sessions: Vec<Arc<str>> = st.sessions.keys().cloned().collect();
         for session_id in sessions {
             self.inner.send_locked(
                 &mut st,
@@ -2728,7 +2927,7 @@ mod tests {
     fn cancelled_timers_leave_the_heap_without_firing() {
         let timers = Timers::new();
         timers.schedule(10, TimerKey::Dispatch);
-        let dead: Vec<u64> = (0..TIMER_COMPACT_SLACK + 2)
+        let dead: Vec<u64> = (0..TIMER_COMPACT_MIN + 2)
             .map(|_| timers.schedule(5, TimerKey::Dispatch))
             .collect();
         timers.cancel(&dead);
@@ -2737,17 +2936,17 @@ mod tests {
             let inner = timers.lock();
             assert_eq!(inner.heap.len(), 1);
             assert_eq!(inner.keys.len(), 1);
-            assert!(inner.cancelled.is_empty());
+            assert_eq!(inner.dead, 0);
         }
         // Cancelling again is harmless, and a cancelled entry still in the
         // heap is skipped when its time comes.
         let late = timers.schedule(7, TimerKey::Dispatch);
         timers.cancel(&[late, dead[0]]);
-        assert_eq!(timers.lock().cancelled.len(), 1);
+        assert_eq!(timers.lock().dead, 1);
         let due = timers.pop_due(10);
         assert!(matches!(due.as_slice(), [TimerKey::Dispatch]), "{due:?}");
         let inner = timers.lock();
-        assert!(inner.heap.is_empty() && inner.keys.is_empty() && inner.cancelled.is_empty());
+        assert!(inner.heap.is_empty() && inner.keys.is_empty() && inner.dead == 0);
     }
 
     #[tokio::test]

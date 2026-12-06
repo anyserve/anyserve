@@ -4,18 +4,20 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeSet, BinaryHeap, Bound, VecDeque};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use ahash::{AHashMap, AHashSet};
 use anyserve_proto::v2 as pb;
+use bytes::Bytes;
 use parking_lot::Mutex;
 use tokio::sync::{mpsc, oneshot};
 
 use super::api::{
-    Capacity, Durability, ErrorInfo, JobSpec, JobState, JobView, Metadata, Object, WorkerLoad,
-    WorkerRecord, WorkerView,
+    Capacity, Demand, Durability, ErrorInfo, ExecutionPolicy, JobSpec, JobState, JobView, Metadata,
+    Object, WorkerLoad, WorkerRecord, WorkerView, metadata_bytes,
 };
-use super::events::{JobLog, LogEntry, Permit};
-use super::index::JobIndex;
+use super::events::{JobLog, LogEntry, PendingWakers, Permit};
+use super::index::{DroppedIndexTrees, JobIndex};
 use super::input::InputLog;
 use crate::error::RuntimeError;
 
@@ -35,7 +37,7 @@ pub(crate) enum FinishStatus {
 pub(crate) struct QueueKey {
     pub priority: Reverse<u32>,
     pub seq: u64,
-    pub job_id: String,
+    pub job_id: Arc<str>,
 }
 
 #[derive(Default)]
@@ -262,7 +264,7 @@ pub(crate) type NsIfaceMap<T> = AHashMap<String, AHashMap<String, T>>;
 #[derive(Default)]
 pub(crate) struct State {
     pub generation: u64,
-    pub jobs: AHashMap<String, Job>,
+    pub jobs: AHashMap<Arc<str>, Job>,
     pub job_index: JobIndex,
     /// Queued jobs per `namespace -> interface`, priority + round-robin fairness order.
     pub queues: NsIfaceMap<InterfaceQueue>,
@@ -275,22 +277,23 @@ pub(crate) struct State {
     pub unfinished_jobs: usize,
     /// Active in-flight attempts keyed by `namespace -> concurrency_key`.
     pub in_flight_concurrency: NsIfaceMap<usize>,
-    pub sessions: AHashMap<String, Session>,
-    pub sessions_by_interface: NsIfaceMap<AHashSet<String>>,
+    pub sessions: AHashMap<Arc<str>, Session>,
+    pub sessions_by_interface: NsIfaceMap<AHashSet<Arc<str>>>,
     /// Worker registrations keyed by `(namespace, worker_id)`, retained after
     /// sessions end so operators can inspect offline workers and historical jobs.
-    pub workers: AHashMap<(String, String), WorkerRecord>,
-    pub leases: AHashMap<String, Lease>,
+    pub workers: AHashMap<(Arc<str>, Arc<str>), WorkerRecord>,
+    pub leases: AHashMap<Arc<str>, Lease>,
     /// Completion receipts of jobs held in memory: lease id -> (scoped job id,
-    /// outcome digest). Receipts of evicted durable jobs are read from the
-    /// journal.
-    pub finished_leases: AHashMap<String, (String, String)>,
+    /// 32-byte SHA-256 outcome digest). Receipts of evicted durable jobs are
+    /// read from the journal.
+    pub finished_leases: AHashMap<Arc<str>, (Arc<str>, [u8; 32])>,
     pub terminal_order: VecDeque<(u64, Arc<str>)>,
     pub rng: u64,
     pub connection_seq: u64,
+    pub timer_batch_seq: u64,
     pub shutting_down: bool,
     pub counters: LifecycleCounters,
-    /// Taken out under the lock, freed once it is released.
+    /// Taken out under the lock, executed/freed once it is released.
     pub released: Released,
 }
 
@@ -402,15 +405,23 @@ impl State {
         &self,
         namespace: &str,
         interface: &str,
-    ) -> Option<&AHashSet<String>> {
+    ) -> Option<&AHashSet<Arc<str>>> {
         self.sessions_by_interface
             .get(namespace)
             .and_then(|m| m.get(interface))
     }
 
+    pub(crate) fn queued_jobs_empty(&self) -> bool {
+        self.job_index.counts()[0] == 0
+    }
+
+    pub(crate) fn ensure_job_index(&mut self, now: u64) {
+        self.job_index.ensure_built(&self.jobs, now);
+    }
+
     pub(crate) fn insert_job(&mut self, job: Job) {
-        self.job_index.insert(&job);
-        self.jobs.insert(job.id.clone(), job);
+        self.job_index.insert(&job, &mut self.released);
+        self.jobs.insert(Arc::clone(&job.id), job);
     }
 
     /// All changes to a job's public state or ordering timestamps go here.
@@ -421,26 +432,29 @@ impl State {
             // Internal phases often share a public state and millisecond
             // timestamp. Their identity and interface never change.
             if previous != JobIndex::position(job) {
-                self.job_index.move_position(job, previous);
+                self.job_index
+                    .move_position(job, previous, &mut self.released);
             }
         }
     }
 
     pub(crate) fn remove_job(&mut self, id: &str) -> Option<Job> {
         let job = self.jobs.remove(id)?;
-        self.job_index.remove(&job, true);
+        self.job_index.remove(&job, true, &mut self.released);
         Some(job)
     }
 
     pub(crate) fn index_session(&mut self, id: &str) {
-        let ns = self.sessions[id].namespace.clone();
+        let session = &self.sessions[id];
+        let session_id = Arc::clone(&session.id);
+        let ns = session.namespace().to_string();
         let ns_map = self.sessions_by_interface.entry(ns).or_default();
         for interface in &self.sessions[id].interfaces {
             if let Some(ids) = ns_map.get_mut(interface.as_str()) {
-                ids.insert(id.to_string());
+                ids.insert(Arc::clone(&session_id));
             } else {
                 let mut set = AHashSet::new();
-                set.insert(id.to_string());
+                set.insert(Arc::clone(&session_id));
                 ns_map.insert(interface.clone(), set);
             }
         }
@@ -448,8 +462,8 @@ impl State {
 
     pub(crate) fn unindex_session(&mut self, id: &str) {
         if let Some(session) = self.sessions.get(id) {
-            let ns = &session.namespace;
-            if let Some(ns_map) = self.sessions_by_interface.get_mut(ns.as_str()) {
+            let ns = session.namespace();
+            if let Some(ns_map) = self.sessions_by_interface.get_mut(ns) {
                 for interface in &session.interfaces {
                     if let Some(ids) = ns_map.get_mut(interface.as_str()) {
                         ids.remove(id);
@@ -459,7 +473,7 @@ impl State {
                     }
                 }
                 if ns_map.is_empty() {
-                    self.sessions_by_interface.remove(ns.as_str());
+                    self.sessions_by_interface.remove(ns);
                 }
             }
         }
@@ -473,7 +487,7 @@ impl State {
     pub(crate) fn has_live_session(&self, namespace: &str, worker_id: &str) -> bool {
         self.sessions
             .values()
-            .any(|s| s.namespace == namespace && s.worker_id == worker_id)
+            .any(|s| s.namespace() == namespace && s.worker_id() == worker_id)
     }
 
     pub(crate) fn upsert_live_worker(
@@ -482,7 +496,7 @@ impl State {
         now: u64,
     ) -> Option<WorkerRecord> {
         let session = self.sessions.get(session_id)?;
-        let key = (session.namespace.clone(), session.worker_id.clone());
+        let key = session.worker_key.clone();
         let record = worker_record_from_session(
             session,
             self.workers.get(&key),
@@ -501,13 +515,13 @@ impl State {
         now: u64,
         retain_offline: bool,
     ) -> Option<crate::journal::JournalOp> {
-        let key = (removed.namespace.clone(), removed.worker_id.clone());
+        let key = removed.worker_key.clone();
         if let Some(other) = self
             .sessions
             .values()
-            .filter(|s| s.namespace == removed.namespace && s.worker_id == removed.worker_id)
+            .filter(|s| s.worker_key == removed.worker_key)
             .max_by_key(|s| s.last_seen_ms)
-            .map(|s| s.id.clone())
+            .map(|s| Arc::clone(&s.id))
         {
             return self
                 .upsert_live_worker(&other, now)
@@ -517,8 +531,8 @@ impl State {
         if !retain_offline {
             self.workers.remove(&key);
             return Some(crate::journal::JournalOp::WorkerForget {
-                namespace: removed.namespace.clone(),
-                worker_id: removed.worker_id.clone(),
+                namespace: removed.namespace().to_string(),
+                worker_id: removed.worker_id().to_string(),
             });
         }
         let existing = self.workers.get(&key);
@@ -549,8 +563,8 @@ fn worker_record_from_session(
         .filter(|&ts| ts > 0)
         .unwrap_or(fallback_first_seen);
     WorkerRecord {
-        namespace: session.namespace.clone(),
-        worker_id: session.worker_id.clone(),
+        namespace: session.namespace().to_string(),
+        worker_id: session.worker_id().to_string(),
         pool: session.pool.clone(),
         interfaces: session.interfaces.iter().cloned().collect(),
         attributes: session.attributes.clone(),
@@ -558,7 +572,7 @@ fn worker_record_from_session(
         max_concurrency: session.max_concurrency,
         first_seen_ms,
         last_seen_ms,
-        last_session_id: session.id.clone(),
+        last_session_id: session.id.to_string(),
         last_connected_at_ms: session.connected_at_ms,
         offline_since_ms: offline.map(|(ts, _)| ts),
         offline_reason: offline.map(|(_, reason)| reason.to_owned()),
@@ -592,24 +606,137 @@ pub(crate) fn offline_worker_view(record: &WorkerRecord) -> WorkerView {
     }
 }
 
-/// What lock holders set aside instead of freeing it in place: freeing an
-/// evicted job or a compacted log is work nobody else has to wait for. The
-/// runtime's lock guard drops it right after unlocking.
+/// Immutable scheduling/routing/metadata portion of a `JobSpec`, shared across
+/// `Job`, `Lease`, and deferred `Assign` builders without cloning on transitions.
+#[derive(Clone, Debug)]
+pub(crate) struct JobMeta {
+    pub demand: Demand,
+    pub policy: ExecutionPolicy,
+    pub metadata: Metadata,
+}
+
+/// Input payload portion of a `JobSpec`, dropped cleanly via `Option::take()` on
+/// terminal transition without cloning `JobMeta`.
+#[derive(Clone, Debug)]
+pub(crate) struct JobPayload {
+    pub inputs: Vec<Object>,
+    pub params: Bytes,
+}
+
+impl JobMeta {
+    pub(crate) fn split_spec(spec: JobSpec) -> (Arc<Self>, Option<Arc<JobPayload>>) {
+        let payload = (!spec.inputs.is_empty() || !spec.params.is_empty()).then(|| {
+            Arc::new(JobPayload {
+                inputs: spec.inputs,
+                params: spec.params,
+            })
+        });
+        let meta = Arc::new(Self {
+            demand: spec.demand,
+            policy: spec.policy,
+            metadata: spec.metadata,
+        });
+        (meta, payload)
+    }
+
+    pub(crate) fn from_spec_without_payload(spec: JobSpec) -> Arc<Self> {
+        Arc::new(Self {
+            demand: spec.demand,
+            policy: spec.policy,
+            metadata: spec.metadata,
+        })
+    }
+}
+
+impl JobPayload {
+    pub(crate) fn payload_bytes(&self) -> u64 {
+        self.inputs
+            .iter()
+            .map(|o| o.inline_len() as u64)
+            .sum::<u64>()
+            + self.params.len() as u64
+    }
+
+    pub(crate) fn assign_inline_bytes(&self) -> u64 {
+        self.payload_bytes()
+            + self
+                .inputs
+                .iter()
+                .map(|o| metadata_bytes(o.metadata()) as u64)
+                .sum::<u64>()
+    }
+}
+
+pub(crate) enum TimerOp {
+    Schedule {
+        id: u64,
+        at_ms: u64,
+        key: super::TimerKey,
+    },
+    Cancel(u64),
+}
+
+pub(crate) struct DeferredAssign {
+    pub lease_id: Arc<str>,
+    pub attempt_id: Arc<str>,
+    pub raw_job_id: Arc<str>,
+    pub attempt_number: u32,
+    pub generation: u64,
+    pub meta: Arc<JobMeta>,
+    pub payload: Option<Arc<JobPayload>>,
+    pub inputs_via_attempt: bool,
+    pub streaming_input: bool,
+    pub started_at_ms: u64,
+    pub created_at_ms: u64,
+}
+
+pub(crate) enum DeferredControlMsg {
+    Assign(Box<DeferredAssign>),
+    Direct(Box<pb::server_message::Msg>),
+}
+
+pub(crate) struct DeferredSend {
+    pub session_id: Arc<str>,
+    pub connection: u64,
+    pub tx: mpsc::Sender<pb::ServerMessage>,
+    pub msg: DeferredControlMsg,
+    pub now: u64,
+}
+
+/// Side effects and deallocations deferred until `StateGuard` releases
+/// `Inner::state`: dropping evicted jobs/payloads, updating `Timers`, building
+/// and sending worker control frames, and waking `JobLog` followers.
 #[derive(Default)]
 pub(crate) struct Released {
     pub jobs: Vec<Job>,
     pub events: Vec<VecDeque<LogEntry>>,
-    /// Full specifications of jobs that just ended; their inputs go with them.
-    pub specs: Vec<Arc<JobSpec>>,
+    /// Input payloads of jobs that just ended; freed after the lock.
+    pub payloads: Vec<Arc<JobPayload>>,
     pub outputs: Vec<Vec<Object>>,
+    pub index_trees: Vec<DroppedIndexTrees>,
+    pub timer_ops: Vec<TimerOp>,
+    pub sends: Vec<DeferredSend>,
+    pub wakers: Vec<PendingWakers>,
+    pub consumed_notifies: Vec<Arc<JobLog>>,
 }
 
 impl Released {
     pub(crate) fn is_empty(&self) -> bool {
         self.jobs.is_empty()
             && self.events.is_empty()
-            && self.specs.is_empty()
+            && self.payloads.is_empty()
             && self.outputs.is_empty()
+            && self.index_trees.is_empty()
+            && self.timer_ops.is_empty()
+            && self.sends.is_empty()
+            && self.wakers.is_empty()
+            && self.consumed_notifies.is_empty()
+    }
+
+    pub(crate) fn push_wakers(&mut self, wakers: PendingWakers) {
+        if !wakers.is_empty() {
+            self.wakers.push(wakers);
+        }
     }
 }
 
@@ -633,11 +760,11 @@ pub(crate) struct TerminalPlan {
     pub outputs: Vec<Object>,
     pub error: Option<ErrorInfo>,
     /// Lease whose reservation ends with the commit.
-    pub release_lease: Option<String>,
+    pub release_lease: Option<Arc<str>>,
     /// Lease to cancel at the worker; its reservation ends on acknowledgement.
-    pub cancel_lease: Option<(String, String)>,
-    /// Lease and digest of the completion that produced this outcome.
-    pub finished: Option<(String, String)>,
+    pub cancel_lease: Option<(Arc<str>, String)>,
+    /// Lease and 32-byte digest of the completion that produced this outcome.
+    pub finished: Option<(Arc<str>, [u8; 32])>,
     /// Worker-measured monotonic handler execution time, when reported.
     pub handler_duration_ms: Option<u64>,
     /// Phase the job was in when the plan was made; `finish_job_locked` sets
@@ -676,16 +803,17 @@ pub(crate) struct AttemptStreamState {
 ///
 /// Lock ordering: always `State` -> `AttemptStream::state` -> `JobLog::inner`.
 pub(crate) struct AttemptStream {
-    pub job_id: String,
-    pub attempt_id: String,
+    pub job_id: Arc<str>,
+    pub attempt_id: Arc<str>,
     pub streamed: bool,
+    deactivated: AtomicBool,
     pub state: Mutex<AttemptStreamState>,
 }
 
 impl AttemptStream {
     pub(crate) fn new(
-        job_id: String,
-        attempt_id: String,
+        job_id: Arc<str>,
+        attempt_id: Arc<str>,
         streamed: bool,
         log: Arc<JobLog>,
     ) -> Self {
@@ -693,6 +821,7 @@ impl AttemptStream {
             job_id,
             attempt_id,
             streamed,
+            deactivated: AtomicBool::new(false),
             state: Mutex::new(AttemptStreamState {
                 active: true,
                 last_frame_seq: 0,
@@ -702,10 +831,39 @@ impl AttemptStream {
         }
     }
 
+    /// Pre-allocates an `AttemptStream` outside `Inner::state`; `attach_log_unique`
+    /// populates `log` without taking `self.state` while uniquely owned.
+    pub(crate) fn new_unattached(job_id: Arc<str>, attempt_id: Arc<str>, streamed: bool) -> Self {
+        Self {
+            job_id,
+            attempt_id,
+            streamed,
+            deactivated: AtomicBool::new(false),
+            state: Mutex::new(AttemptStreamState {
+                active: true,
+                last_frame_seq: 0,
+                exposed: false,
+                log: None,
+            }),
+        }
+    }
+
+    pub(crate) fn attach_log_unique(stream: &mut Arc<Self>, log: Arc<JobLog>) {
+        Arc::get_mut(stream)
+            .expect("preallocated stream is uniquely owned")
+            .state
+            .get_mut()
+            .log = Some(log);
+    }
+
     pub(crate) fn deactivate(&self) {
+        if self.deactivated.load(Ordering::Acquire) {
+            return;
+        }
         let log = {
             let mut st = self.state.lock();
             st.active = false;
+            self.deactivated.store(true, Ordering::Release);
             st.log.take()
         };
         drop(log);
@@ -717,6 +875,7 @@ impl AttemptStream {
         let (exposed, log) = {
             let mut st = self.state.lock();
             st.active = false;
+            self.deactivated.store(true, Ordering::Release);
             (st.exposed, st.log.take())
         };
         drop(log);
@@ -731,6 +890,7 @@ impl AttemptStream {
                 return false;
             }
             st.active = false;
+            self.deactivated.store(true, Ordering::Release);
             st.log.take()
         };
         drop(log);
@@ -743,11 +903,11 @@ impl AttemptStream {
 }
 
 pub(crate) struct Attempt {
-    pub attempt_id: String,
-    pub lease_id: String,
+    pub attempt_id: Arc<str>,
+    pub lease_id: Arc<str>,
     pub number: u32,
-    pub session_id: String,
-    pub worker_id: String,
+    pub session_id: Arc<str>,
+    pub worker_id: Arc<str>,
     pub started_at_ms: u64,
     pub inputs_via_attempt: bool,
     pub stream: Arc<AttemptStream>,
@@ -756,14 +916,12 @@ pub(crate) struct Attempt {
 
 pub(crate) struct Job {
     /// Internal scoped storage ID (`encode_scoped_id(namespace, raw_id)`).
-    pub id: String,
-    pub raw_id: String,
-    /// Reference-counted copies shared by `JobIndex` keys so state transitions
-    /// avoid heap-allocating `job_id` / `raw_id` strings.
-    pub index_id: Arc<str>,
-    pub raw_index_id: Arc<str>,
+    pub id: Arc<str>,
+    /// Unscoped caller job ID; shares `Arc::clone(&id)` in the default namespace.
+    pub raw_id: Arc<str>,
     pub namespace: String,
-    pub spec: Arc<JobSpec>,
+    pub meta: Arc<JobMeta>,
+    pub payload: Option<Arc<JobPayload>>,
     pub durability: Durability,
     pub spec_hash: String,
     pub max_attempts: u32,
@@ -772,8 +930,8 @@ pub(crate) struct Job {
     pub updated_at_ms: u64,
     pub attempt_count: u32,
     pub attempt: Option<Attempt>,
-    pub last_attempt_id: Option<String>,
-    pub last_worker_id: Option<String>,
+    pub last_attempt_id: Option<Arc<str>>,
+    pub last_worker_id: Option<Arc<str>>,
     pub queue_key: Option<QueueKey>,
     pub queued_since_ms: u64,
     pub not_before_ms: u64,
@@ -783,7 +941,7 @@ pub(crate) struct Job {
     /// `TotalDeadline` timer across the whole job lifetime; cancelled when terminal.
     pub total_timer: Option<u64>,
     /// Sessions that explicitly rejected this job (`AssignReply.accepted = false`).
-    pub rejected_sessions: AHashSet<String>,
+    pub rejected_sessions: AHashSet<Arc<str>>,
     /// Worker IDs that failed, timed out, crashed on, or rejected this job.
     pub failed_workers: BTreeSet<String>,
     pub cancel_requested: Option<String>,
@@ -810,10 +968,79 @@ pub(crate) struct Job {
     /// Callers waiting for the terminal state (cancellation).
     pub waiters: Vec<JobWaiter>,
     pub finish_waiters: Vec<FinishWaiter>,
-    pub finished_leases: Vec<String>,
+    pub finished_leases: Vec<Arc<str>>,
 }
 
 impl Job {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        id: Arc<str>,
+        raw_id: Arc<str>,
+        namespace: String,
+        meta: Arc<JobMeta>,
+        payload: Option<Arc<JobPayload>>,
+        durability: Durability,
+        spec_hash: String,
+        max_attempts: u32,
+        phase: Phase,
+        created_at_ms: u64,
+        updated_at_ms: u64,
+        log: Arc<JobLog>,
+    ) -> Self {
+        Self {
+            id,
+            raw_id,
+            namespace,
+            meta,
+            payload,
+            durability,
+            spec_hash,
+            max_attempts,
+            phase,
+            created_at_ms,
+            updated_at_ms,
+            attempt_count: 0,
+            attempt: None,
+            last_attempt_id: None,
+            last_worker_id: None,
+            queue_key: None,
+            queued_since_ms: created_at_ms,
+            not_before_ms: 0,
+            timers: Vec::new(),
+            total_timer: None,
+            rejected_sessions: AHashSet::new(),
+            failed_workers: BTreeSet::new(),
+            cancel_requested: None,
+            indeterminate: false,
+            cold_terminal: false,
+            outputs: None,
+            error: None,
+            log,
+            streamed: false,
+            input: None,
+            input_permit: None,
+            output_bytes: 0,
+            accept_waiters: Vec::new(),
+            waiters: Vec::new(),
+            finish_waiters: Vec::new(),
+            finished_leases: Vec::new(),
+        }
+    }
+
+    pub(crate) fn to_spec(&self) -> JobSpec {
+        let (inputs, params) = match &self.payload {
+            Some(payload) => (payload.inputs.clone(), payload.params.clone()),
+            None => (Vec::new(), Bytes::new()),
+        };
+        JobSpec {
+            demand: self.meta.demand.clone(),
+            inputs,
+            params,
+            policy: self.meta.policy.clone(),
+            metadata: self.meta.metadata.clone(),
+        }
+    }
+
     pub(crate) fn state(&self) -> JobState {
         match &self.phase {
             Phase::Accepting | Phase::Queued | Phase::Starting => JobState::Queued,
@@ -843,23 +1070,23 @@ impl Job {
     pub(crate) fn current_worker_id(&self) -> Option<&str> {
         self.attempt
             .as_ref()
-            .map(|attempt| attempt.worker_id.as_str())
+            .map(|attempt| attempt.worker_id.as_ref())
             .or(self.last_worker_id.as_deref())
     }
 
     pub(crate) fn view(&self, include_outputs: bool) -> JobView {
         JobView {
-            job_id: self.raw_id.clone(),
+            job_id: self.raw_id.to_string(),
             namespace: self.namespace.clone(),
             state: self.state(),
             durability: self.durability,
-            interface: self.spec.demand.interface.clone(),
+            interface: self.meta.demand.interface.clone(),
             attempt_count: self.attempt_count,
             current_attempt_id: self
                 .attempt
                 .as_ref()
-                .map(|attempt| attempt.attempt_id.clone())
-                .or_else(|| self.last_attempt_id.clone()),
+                .map(|attempt| attempt.attempt_id.to_string())
+                .or_else(|| self.last_attempt_id.as_deref().map(str::to_owned)),
             current_worker_id: self.current_worker_id().map(str::to_owned),
             created_at_ms: self.created_at_ms,
             updated_at_ms: self.updated_at_ms,
@@ -871,24 +1098,31 @@ impl Job {
                         .map(|outputs| outputs.as_ref().clone())
                 })
                 .flatten(),
-            metadata: self.spec.metadata.clone(),
+            metadata: self.meta.metadata.clone(),
             spec_hash: self.spec_hash.clone(),
         }
     }
 }
 
 pub(crate) struct Lease {
-    pub job_id: String,
-    pub session_id: String,
-    pub reserved: Capacity,
+    pub job_id: Arc<str>,
+    pub session_id: Arc<str>,
+    pub meta: Arc<JobMeta>,
     pub cancelling: bool,
     pub stream: Arc<AttemptStream>,
 }
 
+impl Lease {
+    pub(crate) fn reserved(&self) -> &Capacity {
+        &self.meta.demand.required_capacity
+    }
+}
+
 pub(crate) struct Session {
-    pub id: String,
-    pub worker_id: String,
-    pub namespace: String,
+    pub id: Arc<str>,
+    /// Shared `(namespace, worker_id)` key matching `State::workers` so
+    /// `session_message` updates `last_seen_ms` with zero heap allocations.
+    pub worker_key: (Arc<str>, Arc<str>),
     pub pool: String,
     pub forced_pool: Option<String>,
     pub token_jti: Option<String>,
@@ -902,7 +1136,7 @@ pub(crate) struct Session {
     pub assigned_since_report: u32,
     /// Leases holding this session's capacity; change only through
     /// `attach` / `detach` so `reserved` stays their sum.
-    pub active: BTreeSet<String>,
+    pub active: BTreeSet<Arc<str>>,
     /// Capacity reserved by `active`, kept incrementally so dispatch does not
     /// walk the leases.
     pub reserved: Capacity,
@@ -919,6 +1153,14 @@ pub(crate) struct Session {
 }
 
 impl Session {
+    pub(crate) fn namespace(&self) -> &str {
+        &self.worker_key.0
+    }
+
+    pub(crate) fn worker_id(&self) -> &str {
+        &self.worker_key.1
+    }
+
     pub(crate) fn free_slots(&self) -> u32 {
         if self.tx.is_none() || self.draining {
             return 0;
@@ -932,7 +1174,7 @@ impl Session {
         by_server.min(by_worker)
     }
 
-    pub(crate) fn attach(&mut self, lease_id: String, capacity: &Capacity) {
+    pub(crate) fn attach(&mut self, lease_id: Arc<str>, capacity: &Capacity) {
         if self.active.insert(lease_id) {
             for (name, value) in capacity {
                 if let Some(held) = self.reserved.get_mut(name) {
@@ -946,9 +1188,9 @@ impl Session {
 
     pub(crate) fn worker_view(&self, first_seen_ms: Option<u64>) -> WorkerView {
         WorkerView {
-            session_id: self.id.clone(),
-            worker_id: self.worker_id.clone(),
-            namespace: self.namespace.clone(),
+            session_id: self.id.to_string(),
+            worker_id: self.worker_id().to_string(),
+            namespace: self.namespace().to_string(),
             pool: self.pool.clone(),
             interfaces: self.interfaces.iter().cloned().collect(),
             attributes: self.attributes.clone(),
@@ -992,39 +1234,28 @@ impl Session {
                 })
         })
     }
-
-    /// Queues a control message without waiting. False means the worker is
-    /// not reading its control stream; the caller must disconnect it.
-    pub(crate) fn try_send(&self, message: pb::server_message::Msg) -> bool {
-        match &self.tx {
-            Some(tx) => tx
-                .try_send(pb::ServerMessage { msg: Some(message) })
-                .is_ok(),
-            None => true,
-        }
-    }
 }
 
 /// Test check: every session's `reserved` equals the sum over its leases.
 #[cfg(test)]
-pub(crate) fn assert_reservations(st: &State) {
+pub(crate) fn assert_reservations(st: &mut State) {
     super::index::assert_matches_jobs(st);
-    let mut expected_interfaces: NsIfaceMap<AHashSet<String>> = AHashMap::new();
+    let mut expected_interfaces: NsIfaceMap<AHashSet<Arc<str>>> = AHashMap::new();
     for session in st.sessions.values() {
         for interface in &session.interfaces {
             expected_interfaces
-                .entry(session.namespace.clone())
+                .entry(session.namespace().to_string())
                 .or_default()
                 .entry(interface.clone())
                 .or_default()
-                .insert(session.id.clone());
+                .insert(Arc::clone(&session.id));
         }
     }
     assert_eq!(st.sessions_by_interface, expected_interfaces);
     for session in st.sessions.values() {
         let mut expected = Capacity::new();
         for lease_id in &session.active {
-            for (name, value) in &st.leases[lease_id].reserved {
+            for (name, value) in st.leases[lease_id].reserved() {
                 *expected.entry(name.clone()).or_insert(0) += value;
             }
         }

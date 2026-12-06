@@ -43,7 +43,8 @@ impl Runtime {
             || query.from_ms.is_some()
             || query.to_ms.is_some();
 
-        let guard = self.inner.lock();
+        let mut guard = self.inner.lock();
+        guard.ensure_job_index(now_ms());
         let st = &*guard;
         if !has_extra_filters && query.histogram_buckets == 0 {
             let (ids, total) = st.job_index.page(
@@ -145,7 +146,7 @@ fn matches_job(
         return false;
     }
     if let Some(iface) = query.interface.as_deref()
-        && job.spec.demand.interface != iface
+        && job.meta.demand.interface != iface
     {
         return false;
     }
@@ -172,7 +173,7 @@ fn matches_job(
     if let Some(needle) = needle_lower {
         let hit =
             contains_ignore_case(&job.raw_id, needle)
-                || contains_ignore_case(&job.spec.demand.interface, needle)
+                || contains_ignore_case(&job.meta.demand.interface, needle)
                 || contains_ignore_case(&job.namespace, needle)
                 || job
                     .current_worker_id()
@@ -181,7 +182,7 @@ fn matches_job(
                     contains_ignore_case(&err.code, needle)
                         || contains_ignore_case(&err.message, needle)
                 })
-                || job.spec.metadata.iter().any(|(k, v)| {
+                || job.meta.metadata.iter().any(|(k, v)| {
                     contains_ignore_case(k, needle) || contains_ignore_case(v, needle)
                 });
         if !hit {
