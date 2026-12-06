@@ -2547,6 +2547,7 @@ mod tests {
                 spec: Arc::new(JobSpec::default()),
                 max_attempts: 3,
                 created_at_ms: 100,
+                initial_attempt: None,
             }))
         };
 
@@ -2668,6 +2669,7 @@ mod tests {
             spec: Arc::new(JobSpec::default()),
             max_attempts: 3,
             created_at_ms: 10,
+            initial_attempt: None,
         }));
         let start = JournalOp::AttemptStart(AttemptStartRecord {
             job_id: encode_scoped_id("ns1", "job-a"),

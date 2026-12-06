@@ -1835,6 +1835,7 @@ async fn postgres_v6_shards_isolate_leases_and_durable_rows() {
             spec: Arc::new(JobSpec::default()),
             max_attempts: 1,
             created_at_ms: crate::now_ms(),
+            initial_attempt: None,
         }));
         let reply = journal.enqueue(leader.term, op).unwrap();
         assert_eq!(reply.await.unwrap(), CommitOutcome::Committed);
@@ -1924,6 +1925,7 @@ async fn postgres_v5_to_v6_backfills_namespace_shards_after_stop_write() {
                 spec: Arc::new(JobSpec::default()),
                 max_attempts: 1,
                 created_at_ms: crate::now_ms(),
+                initial_attempt: None,
             })),
         )
         .unwrap();

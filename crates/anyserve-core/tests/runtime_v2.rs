@@ -3151,3 +3151,290 @@ async fn recent_terminal_durable_jobs_survive_restart_in_memory_index() {
 
     std::fs::remove_dir_all(journal.path.parent().unwrap()).unwrap();
 }
+
+#[tokio::test]
+async fn accept_and_start_coalesces_commits_and_recovers_across_restart() {
+    let path = journal_path("accept-and-start-recovery");
+    let durable_config = || RuntimeConfig {
+        journal: Some(JournalConfig::new(&path)),
+        max_offline_workers: 0,
+        ..config()
+    };
+
+    let server = serve(durable_config()).await;
+    let mut worker = TestWorker::connect(&server.url, "w1", &[]).await;
+
+    let before_ops = server.runtime.stats().journal.unwrap().committed_ops;
+    let done_job = server
+        .runtime
+        .submit(SubmitRequest {
+            job_id: Some("aas-done".to_string()),
+            spec: spec(b"hello"),
+            ..SubmitRequest::default()
+        })
+        .await
+        .unwrap()
+        .job;
+    let assign = worker.next_assign().await;
+    assert_eq!(assign.job_id, "aas-done");
+    assert_eq!(assign.attempt_number, 1);
+    let after_accept_ops = server.runtime.stats().journal.unwrap().committed_ops;
+    assert_eq!(
+        after_accept_ops - before_ops,
+        1,
+        "Accept + first AttemptStart must commit in a single journal op"
+    );
+    worker.reply(&assign.lease_id, true).await;
+    worker
+        .attempt(&assign.lease_id, assign.generation)
+        .await
+        .succeed(b"ok")
+        .await;
+    let finished = wait_state(&server.runtime, &done_job.job_id, JobState::Succeeded).await;
+    assert_eq!(finished.outputs.unwrap(), vec![Object::inline(&b"ok"[..])]);
+    let after_finish_ops = server.runtime.stats().journal.unwrap().committed_ops;
+    assert_eq!(
+        after_finish_ops - before_ops,
+        2,
+        "full durable submit-to-finish with idle worker must take exactly 2 journal ops"
+    );
+
+    // Submit two more jobs while w1 is idle, then crash/restart before either finishes.
+    let mut once_spec = spec(b"once");
+    once_spec.policy.max_attempts = Some(1);
+    let mut retry_spec = spec(b"retry");
+    retry_spec.policy.max_attempts = Some(2);
+
+    server
+        .runtime
+        .submit(SubmitRequest {
+            job_id: Some("aas-once".to_string()),
+            spec: once_spec,
+            ..SubmitRequest::default()
+        })
+        .await
+        .unwrap();
+    let a_once = worker.next_assign().await;
+    assert_eq!(a_once.job_id, "aas-once");
+    assert_eq!(a_once.attempt_number, 1);
+
+    server
+        .runtime
+        .submit(SubmitRequest {
+            job_id: Some("aas-retry".to_string()),
+            spec: retry_spec,
+            ..SubmitRequest::default()
+        })
+        .await
+        .unwrap();
+    let a_retry = worker.next_assign().await;
+    assert_eq!(a_retry.job_id, "aas-retry");
+    assert_eq!(a_retry.attempt_number, 1);
+
+    server.runtime.shutdown().await;
+    drop(worker);
+    drop(server);
+
+    // After restart, aas-once has exhausted its 1-attempt budget and aas-retry resumes on attempt 2.
+    let server = serve(durable_config()).await;
+    let exhausted = wait_state(&server.runtime, "aas-once", JobState::Failed).await;
+    assert_eq!(exhausted.error.unwrap().code, codes::ATTEMPTS_EXHAUSTED);
+    assert_eq!(exhausted.attempt_count, 1);
+
+    let recovered = server.runtime.get_job("aas-retry", false).await.unwrap();
+    assert_eq!(recovered.state, JobState::Queued);
+    assert_eq!(recovered.attempt_count, 1);
+
+    let mut worker2 = TestWorker::connect(&server.url, "w2", &[]).await;
+    let assign2 = worker2.next_assign().await;
+    assert_eq!(assign2.job_id, "aas-retry");
+    assert_eq!(assign2.attempt_number, 2);
+    worker2.reply(&assign2.lease_id, true).await;
+    worker2
+        .attempt(&assign2.lease_id, assign2.generation)
+        .await
+        .succeed(b"recovered-ok")
+        .await;
+    let done2 = wait_state(&server.runtime, "aas-retry", JobState::Succeeded).await;
+    assert_eq!(
+        done2.outputs.unwrap(),
+        vec![Object::inline(&b"recovered-ok"[..])]
+    );
+    server.runtime.shutdown().await;
+}
+
+#[tokio::test]
+async fn accept_and_start_handles_worker_disconnect_cancel_and_rollback_during_accept() {
+    // 1. Worker disconnects while AcceptAndStart is blocked on the journal lock:
+    //    once Accept commits, the runtime immediately retries attempt 2 on another worker.
+    let path = journal_path("aas-disconnect");
+    let server = serve(RuntimeConfig {
+        journal: Some(JournalConfig::new(&path)),
+        max_offline_workers: 0,
+        ..config()
+    })
+    .await;
+    let worker = TestWorker::connect(&server.url, "w-away", &[]).await;
+    let lock = lock_journal(&path).await;
+    let rt = server.runtime.clone();
+    let submit_task = tokio::spawn(async move {
+        rt.submit(SubmitRequest {
+            job_id: Some("aas-away-job".to_string()),
+            spec: spec(b"x"),
+            ..SubmitRequest::default()
+        })
+        .await
+    });
+    let deadline = tokio::time::Instant::now() + WAIT;
+    while server
+        .runtime
+        .list_workers()
+        .first()
+        .is_none_or(|w| w.active_leases != 1)
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "AcceptAndStart never reserved worker slot"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    drop(worker);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    unlock_journal(lock).await;
+
+    submit_task.await.unwrap().unwrap();
+    let mut other = TestWorker::connect(&server.url, "w-other", &[]).await;
+    let assign = other.next_assign().await;
+    assert_eq!(assign.job_id, "aas-away-job");
+    assert_eq!(assign.attempt_number, 2);
+    other.reply(&assign.lease_id, true).await;
+    other
+        .attempt(&assign.lease_id, assign.generation)
+        .await
+        .succeed(b"retried")
+        .await;
+    wait_state(&server.runtime, "aas-away-job", JobState::Succeeded).await;
+    drop(other);
+
+    // 2. Cancel requested while AcceptAndStart is blocked on the journal lock:
+    //    Assign is never sent to the worker, cancel commits, and the worker slot is freed.
+    let mut cancel_worker = TestWorker::connect(&server.url, "w-cancel", &[]).await;
+    let lock = lock_journal(&path).await;
+    let rt_submit = server.runtime.clone();
+    let submit_cancel_job = tokio::spawn(async move {
+        rt_submit
+            .submit(SubmitRequest {
+                job_id: Some("aas-cancel-job".to_string()),
+                spec: spec(b"y"),
+                ..SubmitRequest::default()
+            })
+            .await
+    });
+    let deadline = tokio::time::Instant::now() + WAIT;
+    while server
+        .runtime
+        .list_workers()
+        .iter()
+        .find(|w| w.worker_id == "w-cancel")
+        .is_none_or(|w| w.active_leases != 1)
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "AcceptAndStart never reserved cancel worker slot"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let rt_cancel = server.runtime.clone();
+    let cancel_task = tokio::spawn(async move {
+        rt_cancel
+            .cancel("aas-cancel-job", "cancel during accept".into())
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    unlock_journal(lock).await;
+
+    submit_cancel_job.await.unwrap().unwrap();
+    let cancelled = cancel_task.await.unwrap().unwrap();
+    assert_eq!(cancelled.state, JobState::Cancelled);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(150), cancel_worker.rx.message())
+            .await
+            .is_err(),
+        "worker must not receive Assign for a job cancelled while AcceptAndStart was in flight"
+    );
+    let w_view = server
+        .runtime
+        .list_workers()
+        .into_iter()
+        .find(|w| w.worker_id == "w-cancel")
+        .unwrap();
+    assert_eq!(
+        (w_view.active_leases, w_view.free_slots),
+        (0, w_view.max_concurrency)
+    );
+    server.runtime.shutdown().await;
+    drop(cancel_worker);
+    drop(server);
+
+    // 3. AcceptAndStart rollback (journal full) returns both the worker slot and concurrency key.
+    let full_path = journal_path("aas-rollback");
+    let mut full_journal = JournalConfig::new(&full_path);
+    full_journal.max_bytes = Some(256 * 1024);
+    let server = serve(RuntimeConfig {
+        journal: Some(full_journal),
+        default_max_in_flight_per_key: Some(1),
+        max_offline_workers: 0,
+        ..config()
+    })
+    .await;
+    let mut rb_worker = TestWorker::connect(&server.url, "w-rb", &[]).await;
+    let mut big_spec = spec(&vec![1u8; 512 * 1024]);
+    big_spec.policy.concurrency_key = "key-1".to_string();
+    let err = server
+        .runtime
+        .submit(SubmitRequest {
+            job_id: Some("aas-too-big".to_string()),
+            spec: big_spec,
+            ..SubmitRequest::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err.kind,
+        anyserve_core::error::ErrorKind::PersistenceUnavailable
+    );
+    let w_rb = &server.runtime.list_workers()[0];
+    assert_eq!(
+        (w_rb.active_leases, w_rb.free_slots),
+        (0, w_rb.max_concurrency)
+    );
+    // An ephemeral job with the same concurrency_key dispatches immediately, proving
+    // the concurrency slot was released on rollback.
+    let mut eph_spec = spec(b"ok");
+    eph_spec.policy.durability = Some(Durability::Ephemeral);
+    eph_spec.policy.concurrency_key = "key-1".to_string();
+    let exec = server
+        .runtime
+        .invoke(InvokeRequest {
+            spec: eph_spec,
+            ..InvokeRequest::default()
+        })
+        .await
+        .unwrap();
+    let assign = rb_worker.next_assign().await;
+    rb_worker.reply(&assign.lease_id, true).await;
+    rb_worker
+        .attempt(&assign.lease_id, assign.generation)
+        .await
+        .succeed(b"ok")
+        .await;
+    let events = collect(exec).await;
+    assert!(matches!(
+        events.last().unwrap(),
+        EventKind::Finished {
+            state: JobState::Succeeded,
+            ..
+        }
+    ));
+    server.runtime.shutdown().await;
+}

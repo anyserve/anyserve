@@ -6,6 +6,7 @@
 //! WAL transaction; callers never hold runtime locks while it waits on fsync.
 
 mod preview;
+mod sqlite_writer;
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -24,8 +25,8 @@ use sqlx::sqlite::{
     SqliteConnectOptions, SqliteConnection, SqliteJournalMode, SqlitePool, SqlitePoolOptions,
     SqliteSynchronous,
 };
-use sqlx::{Connection, QueryBuilder, Row, Sqlite, Transaction};
-use tokio::sync::{mpsc, oneshot, watch};
+use sqlx::{Connection, QueryBuilder, Row, Sqlite};
+use tokio::sync::{Notify, mpsc, oneshot, watch};
 
 use crate::error::RuntimeError;
 use crate::runtime::api::{
@@ -909,6 +910,12 @@ pub(crate) trait JournalBackend: Send + Sync {
         JournalStats::default()
     }
 
+    /// Whether `AcceptRecord::initial_attempt` is persisted atomically with
+    /// job acceptance, eliminating the separate `AttemptStart` commit.
+    fn supports_accept_and_start(&self) -> bool {
+        false
+    }
+
     /// Whether this backend persists live runtime settings across failovers.
     fn supports_cluster_settings(&self) -> bool {
         false
@@ -974,6 +981,12 @@ pub(crate) enum JournalOp {
     Probe,
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct InitialAttempt {
+    pub attempt_id: String,
+    pub worker_id: String,
+}
+
 #[derive(Debug)]
 pub(crate) struct AcceptRecord {
     pub job_id: String,
@@ -981,6 +994,7 @@ pub(crate) struct AcceptRecord {
     pub spec: Arc<JobSpec>,
     pub max_attempts: u32,
     pub created_at_ms: u64,
+    pub initial_attempt: Option<InitialAttempt>,
 }
 
 #[derive(Debug)]
@@ -1080,28 +1094,21 @@ pub(crate) fn metadata_to_json(metadata: &Metadata) -> Result<Cow<'_, str>> {
     }
 }
 
-enum Request {
-    Op {
-        op: JournalOp,
-        reply: oneshot::Sender<CommitOutcome>,
-    },
-    Purge {
-        before_ms: u64,
-        reply: oneshot::Sender<Result<usize>>,
-    },
-    PurgeOverCap {
-        reply: oneshot::Sender<Result<usize>>,
-    },
-    Close {
-        reply: oneshot::Sender<()>,
-    },
-}
-
 pub(crate) struct Journal {
-    tx: mpsc::Sender<Request>,
+    writer: sqlite_writer::SqliteWriter,
     read_pool: SqlitePool,
     metrics: Arc<BatchMetrics>,
     max_bytes: Option<u64>,
+    checkpoint_stop: watch::Sender<bool>,
+    checkpoint_notify: Arc<Notify>,
+    checkpoint_task: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+impl Drop for Journal {
+    fn drop(&mut self) {
+        let _ = self.checkpoint_stop.send_replace(true);
+        self.checkpoint_notify.notify_one();
+    }
 }
 
 const SCHEMA: &[&str] = &[
@@ -1278,7 +1285,7 @@ impl Journal {
             .pragma("cache_size", "-8192")
             .pragma("temp_store", "MEMORY")
             .pragma("mmap_size", "67108864")
-            .pragma("wal_autocheckpoint", "4000");
+            .pragma("wal_autocheckpoint", "0");
         let mut conn = SqliteConnection::connect_with(&options)
             .await
             .with_context(|| format!("open journal {}", config.path.display()))?;
@@ -1296,13 +1303,7 @@ impl Journal {
             .await
             .context("read SQLite page_size")?;
         let page_size = u64::try_from(page_size).unwrap_or(4096).max(512);
-        if let Some(max_bytes) = config.max_bytes {
-            let max_pages = (max_bytes / page_size).max(1);
-            sqlx::query(&format!("PRAGMA max_page_count = {max_pages}"))
-                .execute(&mut conn)
-                .await
-                .context("configure SQLite max_page_count")?;
-        }
+        let _ = conn.close().await;
         let read_pool = SqlitePoolOptions::new()
             .max_connections(4)
             .after_connect(|connection, _| {
@@ -1312,23 +1313,54 @@ impl Journal {
             .await
             .context("open journal read pool")?;
 
-        let (tx, rx) = mpsc::channel(config.queue_capacity.max(1));
         let metrics = Arc::new(BatchMetrics::default());
-        tokio::spawn(writer(
-            conn,
-            rx,
-            config.max_batch.max(1),
-            config.max_bytes,
-            page_size,
+        let checkpoint_notify = Arc::new(Notify::new());
+        let (checkpoint_stop, mut checkpoint_stop_rx) = watch::channel(false);
+        let writer = sqlite_writer::SqliteWriter::spawn(
+            sqlite_writer::SqliteWriterConfig {
+                path: config.path.clone(),
+                full_sync: config.full_sync,
+                queue_capacity: config.queue_capacity.max(1),
+                max_batch: config.max_batch.max(1),
+                max_bytes: config.max_bytes,
+                page_size,
+            },
             Arc::clone(&metrics),
+            Arc::clone(&checkpoint_notify),
             lock,
-        ));
+        )?;
+        let cp_pool = read_pool.clone();
+        let cp_notify = Arc::clone(&checkpoint_notify);
+        let checkpoint_task = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = cp_notify.notified() => {}
+                    res = checkpoint_stop_rx.changed() => {
+                        if res.is_err() || *checkpoint_stop_rx.borrow() {
+                            return;
+                        }
+                    }
+                }
+                if *checkpoint_stop_rx.borrow() {
+                    return;
+                }
+                if let Err(error) = sqlx::query("PRAGMA wal_checkpoint(PASSIVE)")
+                    .execute(&cp_pool)
+                    .await
+                {
+                    tracing::debug!(%error, "background SQLite passive WAL checkpoint failed");
+                }
+            }
+        });
         Ok((
             Journal {
-                tx,
+                writer,
                 read_pool,
                 metrics,
                 max_bytes: config.max_bytes,
+                checkpoint_stop,
+                checkpoint_notify,
+                checkpoint_task: tokio::sync::Mutex::new(Some(checkpoint_task)),
             },
             recovery,
         ))
@@ -1340,22 +1372,7 @@ impl Journal {
         &self,
         op: JournalOp,
     ) -> Result<oneshot::Receiver<CommitOutcome>, RuntimeError> {
-        let (reply, receiver) = oneshot::channel();
-        self.metrics.inc_pending();
-        match self.tx.try_send(Request::Op { op, reply }) {
-            Ok(()) => Ok(receiver),
-            Err(error) => {
-                self.metrics.dec_pending(1);
-                Err(match error {
-                    mpsc::error::TrySendError::Full(_) => {
-                        RuntimeError::exhausted("journal commit queue is full")
-                    }
-                    mpsc::error::TrySendError::Closed(_) => {
-                        RuntimeError::unavailable("journal is closed")
-                    }
-                })
-            }
-        }
+        self.writer.enqueue(op)
     }
 
     pub(crate) async fn load_job(
@@ -1479,25 +1496,15 @@ impl Journal {
     pub(crate) async fn purge(&self, before_ms: u64) -> Result<usize> {
         let mut removed = 0;
         loop {
-            let (reply, receiver) = oneshot::channel();
-            self.tx
-                .send(Request::Purge { before_ms, reply })
-                .await
-                .map_err(|_| anyhow!("journal is closed"))?;
-            let batch = receiver.await.map_err(|_| anyhow!("journal is closed"))??;
+            let batch = self.writer.purge_age(before_ms).await?;
             removed += batch;
-            if batch < PURGE_BATCH {
+            if batch < sqlite_writer::PURGE_BATCH {
                 break;
             }
         }
         if self.max_bytes.is_some() {
             loop {
-                let (reply, receiver) = oneshot::channel();
-                self.tx
-                    .send(Request::PurgeOverCap { reply })
-                    .await
-                    .map_err(|_| anyhow!("journal is closed"))?;
-                let batch = receiver.await.map_err(|_| anyhow!("journal is closed"))??;
+                let batch = self.writer.purge_over_cap().await?;
                 removed += batch;
                 if batch == 0 {
                     break;
@@ -1509,11 +1516,13 @@ impl Journal {
 
     /// Finishes queued operations, then closes the database and its lock.
     pub(crate) async fn close(&self) {
-        let (reply, receiver) = oneshot::channel();
-        if self.tx.send(Request::Close { reply }).await.is_ok() {
-            let _ = receiver.await;
+        let _ = self.checkpoint_stop.send_replace(true);
+        self.checkpoint_notify.notify_one();
+        if let Some(handle) = self.checkpoint_task.lock().await.take() {
+            let _ = handle.await;
         }
         self.read_pool.close().await;
+        self.writer.close().await;
     }
 
     pub(crate) fn stats(&self) -> JournalStats {
@@ -1620,6 +1629,10 @@ impl JournalBackend for SqliteJournal {
 
     fn stats(&self) -> JournalStats {
         self.inner.stats()
+    }
+
+    fn supports_accept_and_start(&self) -> bool {
+        true
     }
 
     fn close(&self) -> BoxFuture<'_, ()> {
@@ -1892,532 +1905,22 @@ where
     })
 }
 
-async fn insert_objects(
-    tx: &mut Transaction<'_, Sqlite>,
-    job_id: &str,
-    role: &str,
-    objects: &[Object],
-) -> Result<()> {
-    for (index, object) in objects.iter().enumerate() {
-        let (uri, content, metadata) = match object {
-            Object::Inline { data, metadata } => (None, Some(&data[..]), metadata),
-            Object::Uri { uri, metadata } => (Some(uri.as_str()), None, metadata),
-        };
-        let metadata_json = metadata_to_json(metadata)?;
-        sqlx::query(
-            "INSERT INTO journal_objects (job_id, role, idx, uri, content, metadata_json)
-             VALUES (?, ?, ?, ?, ?, ?)",
-        )
-        .bind(job_id)
-        .bind(role)
-        .bind(index as i64)
-        .bind(uri)
-        .bind(content)
-        .bind(metadata_json.as_ref())
-        .execute(&mut **tx)
-        .await?;
-    }
-    Ok(())
-}
-
-async fn apply_op(tx: &mut Transaction<'_, Sqlite>, op: &JournalOp) -> Result<()> {
-    match op {
-        JournalOp::Accept(record) => {
-            let spec = &record.spec;
-            let stored = StoredSpecRef {
-                demand: &spec.demand,
-                policy: &spec.policy,
-                metadata: &spec.metadata,
-            };
-            let namespace = crate::runtime::identity::decode_scoped_id(&record.job_id).0;
-            sqlx::query(
-                "INSERT INTO journal_jobs (job_id, namespace, state, spec_hash, spec_json, attempt_count,
-                    max_attempts, created_at_ms, updated_at_ms)
-                 VALUES (?, ?, 'queued', ?, ?, 0, ?, ?, ?)",
-            )
-            .bind(&record.job_id)
-            .bind(namespace)
-            .bind(&record.spec_hash)
-            .bind(serde_json::to_string(&stored)?)
-            .bind(record.max_attempts as i64)
-            .bind(record.created_at_ms as i64)
-            .bind(record.created_at_ms as i64)
-            .execute(&mut **tx)
-            .await?;
-            insert_objects(tx, &record.job_id, ROLE_INPUT, &spec.inputs).await?;
-            if !spec.params.is_empty() {
-                sqlx::query(
-                    "INSERT INTO journal_objects (job_id, role, idx, uri, content, metadata_json)
-                     VALUES (?, ?, 0, NULL, ?, '{}')",
-                )
-                .bind(&record.job_id)
-                .bind(ROLE_PARAMS)
-                .bind(&spec.params[..])
-                .execute(&mut **tx)
-                .await?;
-            }
-        }
-        JournalOp::AttemptStart(record) => {
-            let updated = sqlx::query(
-                "UPDATE journal_jobs
-                 SET attempt_count = attempt_count + 1,
-                     updated_at_ms = ?,
-                     last_attempt_id = COALESCE(?, last_attempt_id),
-                     last_worker_id = COALESCE(?, last_worker_id)
-                 WHERE job_id = ? AND state = 'queued'",
-            )
-            .bind(record.at_ms as i64)
-            .bind(&record.attempt_id)
-            .bind(&record.worker_id)
-            .bind(&record.job_id)
-            .execute(&mut **tx)
-            .await?;
-            if updated.rows_affected() != 1 {
-                return Err(anyhow!(
-                    "job '{}' is not open in the journal",
-                    record.job_id
-                ));
-            }
-        }
-        JournalOp::Terminal(record) => {
-            let updated = sqlx::query(
-                "UPDATE journal_jobs SET state = ?, updated_at_ms = ?, error_json = ?,
-                    winning_lease_id = ?, result_digest = ?, last_attempt_id = ?, last_worker_id = ?
-                 WHERE job_id = ? AND state = 'queued'",
-            )
-            .bind(state_text(record.state))
-            .bind(record.at_ms as i64)
-            .bind(
-                record
-                    .error
-                    .as_ref()
-                    .map(serde_json::to_string)
-                    .transpose()?,
-            )
-            .bind(&record.winning_lease_id)
-            .bind(&record.outcome_digest)
-            .bind(&record.attempt_id)
-            .bind(&record.worker_id)
-            .bind(&record.job_id)
-            .execute(&mut **tx)
-            .await?;
-            if updated.rows_affected() != 1 {
-                return Err(anyhow!(
-                    "job '{}' is not open in the journal",
-                    record.job_id
-                ));
-            }
-            insert_objects(tx, &record.job_id, ROLE_OUTPUT, &record.outputs).await?;
-        }
-        JournalOp::Probe => {
-            sqlx::query("UPDATE journal_meta SET value = value WHERE key = 'generation'")
-                .execute(&mut **tx)
-                .await?;
-        }
-        JournalOp::WorkerUpsert(record) => {
-            let record_json = serde_json::to_string(record.as_ref())?;
-            sqlx::query(
-                "INSERT INTO journal_workers (namespace, worker_id, record_json, updated_at_ms)
-                 VALUES (?, ?, ?, ?)
-                 ON CONFLICT(namespace, worker_id) DO UPDATE SET
-                    record_json = excluded.record_json,
-                    updated_at_ms = excluded.updated_at_ms",
-            )
-            .bind(&record.namespace)
-            .bind(&record.worker_id)
-            .bind(record_json)
-            .bind(record.updated_at_ms() as i64)
-            .execute(&mut **tx)
-            .await?;
-        }
-        JournalOp::WorkerForget {
-            namespace,
-            worker_id,
-        } => {
-            sqlx::query("DELETE FROM journal_workers WHERE namespace = ? AND worker_id = ?")
-                .bind(namespace)
-                .bind(worker_id)
-                .execute(&mut **tx)
-                .await?;
-        }
-    }
-    Ok(())
-}
-
-/// Whether `op` is visible in the database; used after an ambiguous commit.
-async fn verify(conn: &mut SqliteConnection, op: &JournalOp) -> Result<bool> {
-    Ok(match op {
-        JournalOp::Accept(record) => {
-            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM journal_jobs WHERE job_id = ?")
-                .bind(&record.job_id)
-                .fetch_one(&mut *conn)
-                .await?
-                > 0
-        }
-        // Only one start per job is ever in flight, and the count moves only
-        // when a start commits.
-        JournalOp::AttemptStart(record) => {
-            sqlx::query_scalar::<_, i64>("SELECT attempt_count FROM journal_jobs WHERE job_id = ?")
-                .bind(&record.job_id)
-                .fetch_optional(&mut *conn)
-                .await?
-                .is_some_and(|count| count >= i64::from(record.attempt_number))
-        }
-        JournalOp::Terminal(record) => {
-            sqlx::query_scalar::<_, String>("SELECT state FROM journal_jobs WHERE job_id = ?")
-                .bind(&record.job_id)
-                .fetch_optional(&mut *conn)
-                .await?
-                .is_some_and(|state| state == state_text(record.state))
-        }
-        JournalOp::Probe => false,
-        JournalOp::WorkerUpsert(record) => {
-            let expected = serde_json::to_string(record.as_ref())?;
-            sqlx::query_scalar::<_, String>(
-                "SELECT record_json FROM journal_workers WHERE namespace = ? AND worker_id = ?",
-            )
-            .bind(&record.namespace)
-            .bind(&record.worker_id)
-            .fetch_optional(&mut *conn)
-            .await?
-            .is_some_and(|stored| stored == expected)
-        }
-        JournalOp::WorkerForget {
-            namespace,
-            worker_id,
-        } => {
-            sqlx::query_scalar::<_, i64>(
-                "SELECT COUNT(*) FROM journal_workers WHERE namespace = ? AND worker_id = ?",
-            )
-            .bind(namespace)
-            .bind(worker_id)
-            .fetch_one(&mut *conn)
-            .await?
-                == 0
-        }
-    })
-}
-
-enum Failure {
-    /// A statement failed; the transaction never committed.
-    Statement(String),
-    /// COMMIT itself failed; the outcome must be verified.
-    Commit(String),
-}
-
-async fn apply_batch(conn: &mut SqliteConnection, ops: &[JournalOp]) -> Result<(), Failure> {
-    let mut tx = conn
-        .begin()
-        .await
-        .map_err(|error| Failure::Statement(error.to_string()))?;
-    for op in ops {
-        apply_op(&mut tx, op)
-            .await
-            .map_err(|error| Failure::Statement(format!("{error:#}")))?;
-    }
-    tx.commit()
-        .await
-        .map_err(|error| Failure::Commit(error.to_string()))
-}
-
-async fn resolve_commit_failure(
-    conn: &mut SqliteConnection,
-    ops: &[JournalOp],
-    error: &str,
-) -> Vec<CommitOutcome> {
-    let mut outcomes = Vec::with_capacity(ops.len());
-    for op in ops {
-        outcomes.push(match verify(conn, op).await {
-            Ok(true) => CommitOutcome::Committed,
-            Ok(false) => CommitOutcome::RolledBack(error.to_string()),
-            Err(verify_error) => CommitOutcome::Unknown(format!(
-                "commit failed ({error}) and could not be verified: {verify_error:#}"
-            )),
-        });
-    }
-    outcomes
-}
-
-async fn commit_batch(
-    conn: &mut SqliteConnection,
-    ops: &[JournalOp],
-) -> Option<Vec<CommitOutcome>> {
-    match apply_batch(conn, ops).await {
-        Ok(()) => None,
-        Err(Failure::Commit(error)) => Some(resolve_commit_failure(conn, ops, &error).await),
-        Err(Failure::Statement(error)) if ops.len() == 1 => {
-            Some(vec![CommitOutcome::RolledBack(error)])
-        }
-        // Isolate the failing operation so it cannot sink the others.
-        Err(Failure::Statement(_)) => {
-            let mut outcomes = Vec::with_capacity(ops.len());
-            for op in ops {
-                let single = std::slice::from_ref(op);
-                outcomes.push(match apply_batch(conn, single).await {
-                    Ok(()) => CommitOutcome::Committed,
-                    Err(Failure::Statement(error)) => CommitOutcome::RolledBack(error),
-                    Err(Failure::Commit(error)) => {
-                        resolve_commit_failure(conn, single, &error).await.remove(0)
-                    }
-                });
-            }
-            Some(outcomes)
-        }
-    }
-}
-
-/// Terminal jobs deleted per retention purge transaction.
-const PURGE_BATCH: usize = 500;
-/// Terminal jobs deleted per `max_bytes` eviction batch.
-const MAX_BYTES_PURGE_BATCH: usize = 32;
-/// Target utilization percentage of `max_bytes` after eviction.
-const MAX_BYTES_TARGET_PCT: u64 = 85;
-/// Cap emergency batches per `SQLITE_FULL` event so live commits are not starved.
-const EMERGENCY_PURGE_MAX_BATCHES: usize = 64;
-
-fn is_sqlite_full(reason: &str) -> bool {
-    reason.contains("database or disk is full")
-        || reason.contains("SQLITE_FULL")
-        || reason.contains("(code: 13)")
-}
-
-async fn db_used_bytes(conn: &mut SqliteConnection, page_size: u64) -> Result<u64> {
-    let page_count: i64 = sqlx::query_scalar("PRAGMA page_count")
-        .fetch_one(&mut *conn)
-        .await?;
-    let freelist_count: i64 = sqlx::query_scalar("PRAGMA freelist_count")
-        .fetch_one(&mut *conn)
-        .await?;
-    let used_pages = u64::try_from(page_count.saturating_sub(freelist_count).max(0)).unwrap_or(0);
-    Ok(used_pages.saturating_mul(page_size))
-}
-
-async fn delete_job_ids(tx: &mut Transaction<'_, Sqlite>, removed: &[String]) -> Result<()> {
-    for prefix in [
-        "DELETE FROM journal_objects WHERE job_id IN (",
-        "DELETE FROM journal_jobs WHERE job_id IN (",
-    ] {
-        let mut query = QueryBuilder::<Sqlite>::new(prefix);
-        let mut ids = query.separated(", ");
-        for job_id in removed {
-            ids.push_bind(job_id);
-        }
-        ids.push_unseparated(")");
-        query.build().execute(&mut **tx).await?;
-    }
-    Ok(())
-}
-
-async fn wal_checkpoint_passive(conn: &mut SqliteConnection) {
-    let _ = sqlx::query("PRAGMA wal_checkpoint(PASSIVE)")
-        .execute(&mut *conn)
-        .await;
-}
-
-async fn purge(conn: &mut SqliteConnection, before_ms: u64) -> Result<usize> {
-    let mut tx = conn.begin().await?;
-    let removed: Vec<String> = sqlx::query_scalar(
-        "SELECT job_id FROM journal_jobs
-         WHERE state IN ('succeeded', 'failed', 'cancelled') AND updated_at_ms < ?
-         LIMIT ?",
-    )
-    .bind(before_ms as i64)
-    .bind(PURGE_BATCH as i64)
-    .fetch_all(&mut *tx)
-    .await?;
-    if removed.is_empty() {
-        return Ok(0);
-    }
-    delete_job_ids(&mut tx, &removed).await?;
-    tx.commit().await?;
-    wal_checkpoint_passive(conn).await;
-    Ok(removed.len())
-}
-
-async fn purge_over_cap_batch(
-    conn: &mut SqliteConnection,
-    max_bytes: u64,
-    page_size: u64,
-    force: bool,
-) -> Result<usize> {
-    let target = max_bytes.saturating_mul(MAX_BYTES_TARGET_PCT) / 100;
-    if !force && db_used_bytes(conn, page_size).await? <= target {
-        return Ok(0);
-    }
-    let mut tx = conn.begin().await?;
-    let removed: Vec<String> = sqlx::query_scalar(
-        "SELECT job_id FROM journal_jobs
-         WHERE state IN ('succeeded', 'failed', 'cancelled')
-         ORDER BY updated_at_ms ASC, job_id ASC
-         LIMIT ?",
-    )
-    .bind(MAX_BYTES_PURGE_BATCH as i64)
-    .fetch_all(&mut *tx)
-    .await?;
-    if removed.is_empty() {
-        return Ok(0);
-    }
-    delete_job_ids(&mut tx, &removed).await?;
-    tx.commit().await?;
-    wal_checkpoint_passive(conn).await;
-    Ok(removed.len())
-}
-
-async fn emergency_purge_on_full(conn: &mut SqliteConnection, max_bytes: u64, page_size: u64) {
-    let mut total = 0usize;
-    for batch_idx in 0..EMERGENCY_PURGE_MAX_BATCHES {
-        match purge_over_cap_batch(conn, max_bytes, page_size, batch_idx == 0).await {
-            Ok(0) => break,
-            Ok(n) => total += n,
-            Err(error) => {
-                tracing::warn!(%error, "emergency SQLite max_bytes purge failed");
-                break;
-            }
-        }
-    }
-    if total > 0 {
-        tracing::info!(
-            removed = total,
-            "purged oldest terminal journal jobs after SQLITE_FULL"
-        );
-    }
-}
-
-async fn flush_batch(
-    conn: &mut SqliteConnection,
-    ops: &mut Vec<JournalOp>,
-    replies: &mut Vec<oneshot::Sender<CommitOutcome>>,
-    metrics: &BatchMetrics,
-) -> bool {
-    let started = Instant::now();
-    let outcomes = commit_batch(conn, ops).await;
-    ops.clear();
-    let elapsed = started.elapsed();
-    let hit_full = outcomes.as_ref().is_some_and(|outcomes| {
-        outcomes
-            .iter()
-            .any(|o| matches!(o, CommitOutcome::RolledBack(reason) if is_sqlite_full(reason)))
-    });
-    finish_batch(metrics, replies.drain(..), outcomes, elapsed);
-    hit_full
-}
-
-/// Brief adaptive group-commit coalesce window used only when concurrent
-/// writers are active (`prev_batch_size > 1`), leaving single-client latency
-/// untouched while amortizing WAL fsyncs under load.
-const GROUP_COMMIT_COALESCE: Duration = Duration::from_micros(500);
-
-fn drain_ready_ops(
-    rx: &mut mpsc::Receiver<Request>,
-    ops: &mut Vec<JournalOp>,
-    replies: &mut Vec<oneshot::Sender<CommitOutcome>>,
-    max_batch: usize,
-) -> Option<Request> {
-    while ops.len() < max_batch {
-        match rx.try_recv() {
-            Ok(Request::Op { op, reply }) => {
-                ops.push(op);
-                replies.push(reply);
-            }
-            Ok(other) => return Some(other),
-            Err(_) => break,
-        }
-    }
-    None
-}
-
-async fn writer(
-    mut conn: SqliteConnection,
-    mut rx: mpsc::Receiver<Request>,
-    max_batch: usize,
-    max_bytes: Option<u64>,
-    page_size: u64,
-    metrics: Arc<BatchMetrics>,
-    _lock: File,
-) {
-    let mut deferred = None;
-    let mut ops = Vec::with_capacity(max_batch.max(1));
-    let mut replies = Vec::with_capacity(max_batch.max(1));
-    let mut prev_batch_size = 0usize;
-    loop {
-        let request = match deferred.take() {
-            Some(request) => request,
-            None => match rx.recv().await {
-                Some(request) => request,
-                None => break,
-            },
-        };
-        match request {
-            Request::Close { reply } => {
-                // Finish everything queued before the close request, batched.
-                while let Ok(request) = rx.try_recv() {
-                    if let Request::Op { op, reply } = request {
-                        ops.push(op);
-                        replies.push(reply);
-                        if ops.len() >= max_batch {
-                            let _ = flush_batch(&mut conn, &mut ops, &mut replies, &metrics).await;
-                        }
-                    }
-                }
-                if !ops.is_empty() {
-                    let _ = flush_batch(&mut conn, &mut ops, &mut replies, &metrics).await;
-                }
-                rx.close();
-                let _ = conn.close().await;
-                let _ = reply.send(());
-                return;
-            }
-            Request::Purge { before_ms, reply } => {
-                let _ = reply.send(purge(&mut conn, before_ms).await);
-            }
-            Request::PurgeOverCap { reply } => {
-                let res = match max_bytes {
-                    Some(cap) => purge_over_cap_batch(&mut conn, cap, page_size, false).await,
-                    None => Ok(0),
-                };
-                let _ = reply.send(res);
-            }
-            Request::Op { op, reply } => {
-                ops.push(op);
-                replies.push(reply);
-                deferred = drain_ready_ops(&mut rx, &mut ops, &mut replies, max_batch);
-                if prev_batch_size > 1 && deferred.is_none() && ops.len() < max_batch {
-                    let deadline = tokio::time::Instant::now() + GROUP_COMMIT_COALESCE;
-                    while ops.len() < max_batch {
-                        match tokio::time::timeout_at(deadline, rx.recv()).await {
-                            Ok(Some(Request::Op { op, reply })) => {
-                                ops.push(op);
-                                replies.push(reply);
-                                deferred =
-                                    drain_ready_ops(&mut rx, &mut ops, &mut replies, max_batch);
-                                if deferred.is_some() {
-                                    break;
-                                }
-                            }
-                            Ok(Some(other)) => {
-                                deferred = Some(other);
-                                break;
-                            }
-                            Ok(None) | Err(_) => break,
-                        }
-                    }
-                }
-                let flushed = ops.len();
-                let hit_full = flush_batch(&mut conn, &mut ops, &mut replies, &metrics).await;
-                prev_batch_size = flushed;
-                if hit_full && let Some(cap) = max_bytes {
-                    emergency_purge_on_full(&mut conn, cap, page_size).await;
-                }
-            }
-        }
-    }
-    let _ = conn.close().await;
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::runtime::api::INSPECTION_PREVIEW_BYTES;
+
+    async fn db_used_bytes(conn: &mut SqliteConnection, page_size: u64) -> Result<u64> {
+        let page_count: i64 = sqlx::query_scalar("PRAGMA page_count")
+            .fetch_one(&mut *conn)
+            .await?;
+        let freelist_count: i64 = sqlx::query_scalar("PRAGMA freelist_count")
+            .fetch_one(&mut *conn)
+            .await?;
+        let used_pages =
+            u64::try_from(page_count.saturating_sub(freelist_count).max(0)).unwrap_or(0);
+        Ok(used_pages.saturating_mul(page_size))
+    }
 
     fn config(name: &str) -> JournalConfig {
         JournalConfig::new(
@@ -2458,18 +1961,17 @@ mod tests {
             spec: Arc::new(JobSpec::default()),
             max_attempts: 3,
             created_at_ms: 1,
+            initial_attempt: None,
         }));
         assert_eq!(commit(&journal, accept).await, CommitOutcome::Committed);
-        let mut conn = connect(&config).await;
-        assert!(!verify(&mut conn, &start("j", 1)).await.unwrap());
+        assert!(!sqlite_writer::verify_on_path(&config.path, start("j", 1)).unwrap());
         assert_eq!(
             commit(&journal, start("j", 1)).await,
             CommitOutcome::Committed
         );
-        assert!(verify(&mut conn, &start("j", 1)).await.unwrap());
-        assert!(!verify(&mut conn, &start("j", 2)).await.unwrap());
-        assert!(!verify(&mut conn, &start("missing", 1)).await.unwrap());
-        conn.close().await.unwrap();
+        assert!(sqlite_writer::verify_on_path(&config.path, start("j", 1)).unwrap());
+        assert!(!sqlite_writer::verify_on_path(&config.path, start("j", 2)).unwrap());
+        assert!(!sqlite_writer::verify_on_path(&config.path, start("missing", 1)).unwrap());
         journal.close().await;
     }
 
@@ -2484,6 +1986,7 @@ mod tests {
                     spec: Arc::new(JobSpec::default()),
                     max_attempts: 3,
                     created_at_ms: 1,
+                    initial_attempt: None,
                 }))
             )
             .await,
@@ -2743,9 +2246,8 @@ mod tests {
         let config = config("batched-recovery");
         let (journal, _) = Journal::open(&config).await.unwrap();
         journal.close().await;
-        let mut conn = connect(&config).await;
-        let mut tx = conn.begin().await.unwrap();
         let mut expected = Vec::new();
+        let mut ops = Vec::new();
         for i in (0..RECOVERY_BATCH * 2 + 37).rev() {
             let id = format!("job-{i:04}");
             let created = (i % 2) as u64;
@@ -2763,41 +2265,33 @@ mod tests {
                 ];
                 spec.params = Bytes::from(format!("params-{i}"));
             }
-            apply_op(
-                &mut tx,
-                &JournalOp::Accept(Box::new(AcceptRecord {
-                    job_id: id.clone(),
-                    spec_hash: format!("hash-{i}"),
-                    spec: Arc::new(spec.clone()),
-                    max_attempts: 5,
-                    created_at_ms: created,
-                })),
-            )
-            .await
-            .unwrap();
-            apply_op(&mut tx, &start(&id, 1)).await.unwrap();
+            ops.push(JournalOp::Accept(Box::new(AcceptRecord {
+                job_id: id.clone(),
+                spec_hash: format!("hash-{i}"),
+                spec: Arc::new(spec.clone()),
+                max_attempts: 5,
+                created_at_ms: created,
+                initial_attempt: None,
+            })));
+            ops.push(start(&id, 1));
             if i % 19 == 0 {
-                apply_op(
-                    &mut tx,
-                    &JournalOp::Terminal(Box::new(TerminalRecord {
-                        job_id: id,
-                        state: JobState::Cancelled,
-                        outputs: Vec::new(),
-                        error: None,
-                        attempt_id: None,
-                        worker_id: None,
-                        winning_lease_id: None,
-                        outcome_digest: None,
-                        at_ms: 3,
-                    })),
-                )
-                .await
-                .unwrap();
+                ops.push(JournalOp::Terminal(Box::new(TerminalRecord {
+                    job_id: id,
+                    state: JobState::Cancelled,
+                    outputs: Vec::new(),
+                    error: None,
+                    attempt_id: None,
+                    worker_id: None,
+                    winning_lease_id: None,
+                    outcome_digest: None,
+                    at_ms: 3,
+                })));
             } else {
                 expected.push((created, id, spec));
             }
         }
-        tx.commit().await.unwrap();
+        sqlite_writer::apply_ops_for_test(&config.path, ops).unwrap();
+        let mut conn = connect(&config).await;
         expected.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
         let recovery = load_recovery(&mut conn, 7, TerminalRecovery::default())
             .await
@@ -3033,7 +2527,7 @@ mod tests {
         let mut verify_conn = connect(&cfg).await;
         let used = db_used_bytes(&mut verify_conn, 4096).await.unwrap();
         assert!(
-            used <= 128 * 1024 * MAX_BYTES_TARGET_PCT / 100,
+            used <= 128 * 1024 * sqlite_writer::MAX_BYTES_TARGET_PCT / 100,
             "expected used bytes ({used}) <= 85% of 128 KiB"
         );
         verify_conn.close().await.unwrap();
@@ -3048,6 +2542,7 @@ mod tests {
                     spec: Arc::new(JobSpec::default()),
                     max_attempts: 1,
                     created_at_ms: 2000,
+                    initial_attempt: None,
                 }))
             )
             .await,
@@ -3209,27 +2704,23 @@ mod tests {
             CommitOutcome::Committed
         );
 
-        let mut verify_conn = connect(&cfg).await;
         assert!(
-            verify(
-                &mut verify_conn,
-                &JournalOp::WorkerUpsert(Box::new(w1_offline.clone()))
+            sqlite_writer::verify_on_path(
+                &cfg.path,
+                JournalOp::WorkerUpsert(Box::new(w1_offline.clone())),
             )
-            .await
             .unwrap()
         );
         assert!(
-            verify(
-                &mut verify_conn,
-                &JournalOp::WorkerForget {
+            sqlite_writer::verify_on_path(
+                &cfg.path,
+                JournalOp::WorkerForget {
                     namespace: "tenant-a".into(),
                     worker_id: "rk3588-02".into(),
-                }
+                },
             )
-            .await
             .unwrap()
         );
-        verify_conn.close().await.unwrap();
         journal.close().await;
 
         let (reopened, rec2) = Journal::open(&cfg).await.unwrap();
@@ -3368,5 +2859,54 @@ mod tests {
         assert_eq!(recorded, vec![1, 1, 2]);
         assert_eq!(queue.stats().committed_ops, 4);
         assert_eq!(queue.stats().committed_batches, 3);
+    }
+
+    #[tokio::test]
+    async fn sqlite_writer_persists_initial_attempt_and_truncates_wal_on_close() {
+        let cfg = config("initial-attempt-wal");
+        let (journal, _) = Journal::open(&cfg).await.unwrap();
+        let mut spec = JobSpec::default();
+        spec.demand.interface = "echo".into();
+        spec.inputs = vec![Object::inline(b"in".to_vec())];
+        spec.params = Bytes::from_static(b"p=1");
+        assert_eq!(
+            commit(
+                &journal,
+                JournalOp::Accept(Box::new(AcceptRecord {
+                    job_id: "j-aas".into(),
+                    spec_hash: "h-aas".into(),
+                    spec: Arc::new(spec.clone()),
+                    max_attempts: 2,
+                    created_at_ms: 42,
+                    initial_attempt: Some(InitialAttempt {
+                        attempt_id: "att-1".into(),
+                        worker_id: "worker-1".into(),
+                    }),
+                }))
+            )
+            .await,
+            CommitOutcome::Committed
+        );
+        assert!(sqlite_writer::verify_on_path(&cfg.path, start("j-aas", 1)).unwrap());
+        assert!(!sqlite_writer::verify_on_path(&cfg.path, start("j-aas", 2)).unwrap());
+        journal.close().await;
+
+        // Closing runs PRAGMA wal_checkpoint(TRUNCATE) so WAL is empty or removed.
+        let mut wal_path = cfg.path.as_os_str().to_os_string();
+        wal_path.push("-wal");
+        if let Ok(meta) = std::fs::metadata(&wal_path) {
+            assert_eq!(meta.len(), 0, "expected truncated WAL on clean close");
+        }
+
+        // Reopen and confirm recovery restores attempt_count=1, attempt/worker IDs, and payloads.
+        let (reopened, recovery) = Journal::open(&cfg).await.unwrap();
+        assert_eq!(recovery.active.len(), 1);
+        let recovered = &recovery.active[0];
+        assert_eq!(recovered.job_id, "j-aas");
+        assert_eq!(recovered.attempt_count, 1);
+        assert_eq!(recovered.last_attempt_id.as_deref(), Some("att-1"));
+        assert_eq!(recovered.last_worker_id.as_deref(), Some("worker-1"));
+        assert_eq!(recovered.spec, spec);
+        reopened.close().await;
     }
 }

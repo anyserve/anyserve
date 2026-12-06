@@ -413,6 +413,7 @@ pub(crate) struct Inner {
     state: Mutex<State>,
     pub(crate) journal: Option<Arc<dyn JournalBackend>>,
     pub(crate) journal_status: Mutex<JournalStatus>,
+    pub(crate) journal_healthy: AtomicBool,
     pub(crate) timers: Timers,
     /// Event log bytes across all jobs.
     pub(crate) event_budget: Arc<ByteBudget>,
@@ -692,7 +693,9 @@ impl Inner {
                 self.dispatch_locked(&mut st, now);
             }
         }
-        if matches!(*self.journal_status.lock(), JournalStatus::Degraded(_)) {
+        if !self.journal_healthy.load(Ordering::Acquire)
+            && matches!(*self.journal_status.lock(), JournalStatus::Degraded(_))
+        {
             let _ = self.commit(crate::journal::JournalOp::Probe, |_, _| {});
         }
     }
@@ -771,7 +774,7 @@ impl Inner {
                 });
                 return;
             }
-            *self.journal_status.lock() = JournalStatus::Healthy;
+            self.set_journal_status(JournalStatus::Healthy);
             self.leadership.activate(leadership.lease, deadline);
         }
         for op in pending_worker_ops {
@@ -847,7 +850,7 @@ impl Inner {
             return;
         }
         tracing::error!(reason = %reason, "control plane lost leadership lease; fencing local state");
-        *self.journal_status.lock() = JournalStatus::Failed(reason.to_string());
+        self.set_journal_status(JournalStatus::Failed(reason.to_string()));
         st.shutting_down = true;
         for lease in st.leases.values() {
             lease.stream.deactivate();
@@ -1312,6 +1315,7 @@ impl Runtime {
                 ..State::default()
             }),
             journal,
+            journal_healthy: AtomicBool::new(matches!(status, JournalStatus::Healthy)),
             journal_status: Mutex::new(status),
             timers: Timers::new(),
             event_budget: Arc::new(ByteBudget::new(event_budget)),

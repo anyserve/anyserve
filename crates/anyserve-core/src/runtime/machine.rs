@@ -28,7 +28,9 @@ use super::state::{
 };
 use super::{Inner, JournalStatus, TimerKey};
 use crate::error::RuntimeError;
-use crate::journal::{AcceptRecord, AttemptStartRecord, CommitOutcome, JournalOp, TerminalRecord};
+use crate::journal::{
+    AcceptRecord, AttemptStartRecord, CommitOutcome, InitialAttempt, JournalOp, TerminalRecord,
+};
 use crate::sharding::encode_lease_id;
 
 /// Jobs examined per interface on each dispatch pass.
@@ -159,8 +161,18 @@ fn notify_job_waiters(waiters: &mut Vec<JobWaiter>, job: &Job) {
 }
 
 impl Inner {
+    pub(crate) fn set_journal_status(&self, next: JournalStatus) {
+        let mut status = self.journal_status.lock();
+        self.journal_healthy.store(
+            matches!(next, JournalStatus::Healthy),
+            std::sync::atomic::Ordering::Release,
+        );
+        *status = next;
+    }
+
     pub(crate) fn journal_writable(&self) -> bool {
-        matches!(*self.journal_status.lock(), JournalStatus::Healthy)
+        self.journal_healthy
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     pub(crate) fn journal_health(&self) -> JournalHealth {
@@ -174,6 +186,13 @@ impl Inner {
     }
 
     fn record_commit(&self, outcome: &CommitOutcome) {
+        if matches!(outcome, CommitOutcome::Committed)
+            && self
+                .journal_healthy
+                .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return;
+        }
         if let CommitOutcome::Fenced(reason) = outcome {
             self.mark_lease_lost(reason);
             return;
@@ -184,6 +203,8 @@ impl Inner {
             CommitOutcome::Committed => {
                 if matches!(*status, JournalStatus::Degraded(_)) {
                     tracing::info!("journal writes succeed again");
+                    self.journal_healthy
+                        .store(true, std::sync::atomic::Ordering::Release);
                     *status = JournalStatus::Healthy;
                     // Durable jobs were held back from dispatch meanwhile.
                     self.timers.schedule(crate::now_ms(), TimerKey::Dispatch);
@@ -192,6 +213,8 @@ impl Inner {
             CommitOutcome::RolledBack(reason) => {
                 if !matches!(*status, JournalStatus::Failed(_)) {
                     tracing::warn!(reason = %reason, "journal commit rolled back");
+                    self.journal_healthy
+                        .store(false, std::sync::atomic::Ordering::Release);
                     *status = JournalStatus::Degraded(reason.clone());
                 }
             }
@@ -200,6 +223,8 @@ impl Inner {
                     reason = %reason,
                     "journal commit outcome unknown; durable work stops until restart"
                 );
+                self.journal_healthy
+                    .store(false, std::sync::atomic::Ordering::Release);
                 *status = JournalStatus::Failed(reason.clone());
             }
         }
@@ -588,55 +613,197 @@ impl Inner {
         }
     }
 
+    /// Marks an accepted job's metadata/events/total-deadline without queueing.
+    fn record_accepted_locked(&self, st: &mut State, job_id: &str, now: u64) {
+        let jobs = &mut st.jobs;
+        let accepting = &mut st.accepting;
+        let released = &mut st.released;
+        let Some(job) = jobs.get_mut(job_id) else {
+            return;
+        };
+        if job.durability == Durability::Durable {
+            State::dec_in(accepting, &job.namespace, &job.meta.demand.interface);
+        }
+        let (_, wakers) = job.log.append_deferred(None, EventKind::Accepted, now);
+        released.push_wakers(wakers);
+        if !job.meta.metadata.is_empty()
+            && let Some(tc) = job
+                .meta
+                .metadata
+                .get("traceparent")
+                .and_then(|v| crate::trace::parse_traceparent(v))
+        {
+            tracing::debug!(
+                job_id = %job.raw_id,
+                namespace = %job.namespace,
+                interface = %job.meta.demand.interface,
+                trace_id = %tc.trace_id,
+                parent_span_id = %tc.parent_id,
+                sampled = tc.sampled,
+                "job accepted"
+            );
+        }
+        if let Some(total) = job.meta.policy.total_timeout {
+            let timer = self.schedule_timer_into(
+                &mut released.timer_ops,
+                job.created_at_ms.saturating_add(ms(total)),
+                TimerKey::TotalDeadline {
+                    job_id: Arc::clone(&job.id),
+                },
+            );
+            job.total_timer = Some(timer);
+        }
+    }
+
     /// Makes an accepted job schedulable.
     pub(crate) fn accepted_locked(&self, st: &mut State, job_id: &str, now: u64) {
-        {
-            let jobs = &mut st.jobs;
-            let accepting = &mut st.accepting;
-            let released = &mut st.released;
-            let Some(job) = jobs.get_mut(job_id) else {
-                return;
-            };
-            if job.durability == Durability::Durable {
-                State::dec_in(accepting, &job.namespace, &job.meta.demand.interface);
-            }
-            let (_, wakers) = job.log.append_deferred(None, EventKind::Accepted, now);
-            released.push_wakers(wakers);
-            if !job.meta.metadata.is_empty()
-                && let Some(tc) = job
-                    .meta
-                    .metadata
-                    .get("traceparent")
-                    .and_then(|v| crate::trace::parse_traceparent(v))
-            {
-                tracing::debug!(
-                    job_id = %job.raw_id,
-                    namespace = %job.namespace,
-                    interface = %job.meta.demand.interface,
-                    trace_id = %tc.trace_id,
-                    parent_span_id = %tc.parent_id,
-                    sampled = tc.sampled,
-                    "job accepted"
-                );
-            }
-            if let Some(total) = job.meta.policy.total_timeout {
-                let timer = self.schedule_timer_into(
-                    &mut released.timer_ops,
-                    job.created_at_ms.saturating_add(ms(total)),
-                    TimerKey::TotalDeadline {
-                        job_id: Arc::clone(&job.id),
-                    },
-                );
-                job.total_timer = Some(timer);
-            }
-        }
+        self.record_accepted_locked(st, job_id, now);
         self.enqueue_locked(st, job_id, now);
         if st.jobs[job_id].cancel_requested.is_some() {
             self.cancel_locked(st, job_id, now);
         }
     }
 
+    fn undo_assigned_credit_locked(
+        st: &mut State,
+        lease_id: &str,
+        expected_connection: Option<u64>,
+    ) {
+        if let Some(session) = st
+            .leases
+            .get(lease_id)
+            .and_then(|lease| st.sessions.get_mut(&lease.session_id))
+            .filter(|s| expected_connection.is_none_or(|conn| s.connection == conn))
+        {
+            session.assigned_since_report = session.assigned_since_report.saturating_sub(1);
+        }
+    }
+
+    /// Reserves an idle worker session eagerly so `Accept` + first `AttemptStart`
+    /// commit in one atomic journal write when the backend supports it.
+    fn try_reserve_initial_attempt_locked(
+        &self,
+        st: &mut State,
+        job_id: &str,
+        now: u64,
+    ) -> Option<(InitialAttempt, Arc<str>, u64)> {
+        if !self
+            .journal
+            .as_ref()
+            .is_some_and(|j| j.supports_accept_and_start())
+            || !self.has_valid_lease_locked(st)
+        {
+            return None;
+        }
+        let session_id = {
+            let job = st.jobs.get(job_id)?;
+            if job.durability != Durability::Durable || job.not_before_ms > now {
+                return None;
+            }
+            if st
+                .queue(&job.namespace, &job.meta.demand.interface)
+                .is_some_and(|q| !q.is_empty())
+            {
+                return None;
+            }
+            let ckey = &job.meta.policy.concurrency_key;
+            if !ckey.is_empty() {
+                let cap = self
+                    .max_in_flight_per_key(&job.meta.demand.interface)
+                    .unwrap_or(1);
+                if st.in_flight_key_count(&job.namespace, ckey) >= cap {
+                    return None;
+                }
+            }
+            let live = self.live();
+            let policy = live.interfaces.get(&job.meta.demand.interface);
+            let mut rng = st.rng;
+            let picked = pick_direct_session(st, &job.namespace, &job.meta, policy, now, &mut rng);
+            drop(live);
+            st.rng = rng;
+            picked?
+        };
+
+        let lease_id = new_lease_id(self);
+        let attempt_id = new_id_arc();
+        let (job_arc_id, meta, ns) = {
+            let job = &st.jobs[job_id];
+            (
+                Arc::clone(&job.id),
+                Arc::clone(&job.meta),
+                job.namespace.clone(),
+            )
+        };
+        let (session_arc_id, worker_id, reserved_connection) = {
+            let session = st.sessions.get_mut(&session_id).expect("picked session");
+            let session_arc_id = Arc::clone(&session.id);
+            let worker_id = Arc::clone(&session.worker_key.1);
+            let reserved_connection = session.connection;
+            session.attach(Arc::clone(&lease_id), &meta.demand.required_capacity);
+            session.assigned_since_report += 1;
+            (session_arc_id, worker_id, reserved_connection)
+        };
+        let ckey = &meta.policy.concurrency_key;
+        let concurrency_counted = if !ckey.is_empty() {
+            st.inc_in_flight_key(&ns, ckey);
+            true
+        } else {
+            false
+        };
+        let limit = self.config.limits.assign_inline_limit as u64;
+        let job = st.jobs.get_mut(job_id).expect("accepting job");
+        job.attempt_count = 1;
+        let inline_bytes = job
+            .payload
+            .as_ref()
+            .map_or(0, |payload| payload.assign_inline_bytes());
+        let stream = Arc::new(AttemptStream::new(
+            Arc::clone(&job_arc_id),
+            Arc::clone(&attempt_id),
+            job.streamed,
+            Arc::clone(&job.log),
+        ));
+        job.attempt = Some(Attempt {
+            attempt_id: Arc::clone(&attempt_id),
+            lease_id: Arc::clone(&lease_id),
+            number: 1,
+            session_id: Arc::clone(&session_arc_id),
+            worker_id: Arc::clone(&worker_id),
+            started_at_ms: now,
+            inputs_via_attempt: job.input.is_some() || inline_bytes > limit,
+            stream: Arc::clone(&stream),
+            concurrency_counted,
+        });
+        job.last_attempt_id = Some(Arc::clone(&attempt_id));
+        job.last_worker_id = Some(Arc::clone(&worker_id));
+        st.leases.insert(
+            Arc::clone(&lease_id),
+            Lease {
+                job_id: job_arc_id,
+                session_id: session_arc_id,
+                meta,
+                cancelling: false,
+                stream,
+            },
+        );
+        Some((
+            InitialAttempt {
+                attempt_id: attempt_id.to_string(),
+                worker_id: worker_id.to_string(),
+            },
+            lease_id,
+            reserved_connection,
+        ))
+    }
+
     pub(crate) fn begin_accept(&self, st: &mut State, job_id: &str) -> Result<(), RuntimeError> {
+        let now = st.jobs[job_id].created_at_ms;
+        let (initial_attempt, eager_lease) = match self
+            .try_reserve_initial_attempt_locked(st, job_id, now)
+        {
+            Some((initial, lease_id, connection)) => (Some(initial), Some((lease_id, connection))),
+            None => (None, None),
+        };
         let job = &st.jobs[job_id];
         let op = JournalOp::Accept(Box::new(AcceptRecord {
             job_id: job.id.to_string(),
@@ -644,28 +811,114 @@ impl Inner {
             spec: Arc::new(job.to_spec()),
             max_attempts: job.max_attempts,
             created_at_ms: job.created_at_ms,
+            initial_attempt,
         }));
         let id = Arc::clone(&job.id);
         self.commit(op, move |inner, outcome| {
-            inner.on_accept_committed(&id, outcome)
+            inner.on_accept_committed(&id, eager_lease, outcome)
         })
     }
 
-    fn on_accept_committed(&self, job_id: &str, outcome: CommitOutcome) {
+    fn on_accept_committed(
+        &self,
+        job_id: &str,
+        eager_lease: Option<(Arc<str>, u64)>,
+        outcome: CommitOutcome,
+    ) {
         let mut st = self.lock();
         let now = crate::now_ms();
         let Some(job) = st.jobs.get(job_id) else {
+            if let Some((lease_id, _)) = eager_lease {
+                self.release_lease_locked(&mut st, &lease_id);
+            }
             return;
         };
         if !matches!(job.phase, Phase::Accepting) {
+            if let Some((lease_id, _)) = eager_lease {
+                self.release_lease_locked(&mut st, &lease_id);
+            }
             return;
         }
         match outcome {
             CommitOutcome::Fenced(reason) | CommitOutcome::RolledBack(reason) => {
+                let had_eager = eager_lease.is_some();
                 self.remove_unaccepted_locked(&mut st, job_id, &reason);
+                if had_eager && !st.queued_jobs_empty() {
+                    self.dispatch_locked(&mut st, now);
+                }
             }
             CommitOutcome::Committed => {
                 st.counters.jobs_submitted += 1;
+                if let Some((lease_id, reserved_connection)) = eager_lease {
+                    st.counters.attempts_started += 1;
+                    self.record_accepted_locked(&mut st, job_id, now);
+                    st.update_job(job_id, |job| {
+                        job.phase = Phase::Starting;
+                        job.updated_at_ms = now;
+                    });
+                    if !self.has_valid_lease_locked(&mut st) {
+                        Self::undo_assigned_credit_locked(
+                            &mut st,
+                            &lease_id,
+                            Some(reserved_connection),
+                        );
+                        self.release_attempt_concurrency_locked(&mut st, job_id);
+                        self.release_lease_locked(&mut st, &lease_id);
+                        let mut waiters = {
+                            let job = st.jobs.get_mut(job_id).expect("job exists");
+                            job.attempt = None;
+                            std::mem::take(&mut job.accept_waiters)
+                        };
+                        notify_job_waiters(&mut waiters, &st.jobs[job_id]);
+                        return;
+                    }
+                    let (ns, iface) = {
+                        let job = &st.jobs[job_id];
+                        (job.namespace.clone(), job.meta.demand.interface.clone())
+                    };
+                    let mut dispatch_retry = false;
+                    if st.jobs[job_id].cancel_requested.is_some() {
+                        Self::undo_assigned_credit_locked(
+                            &mut st,
+                            &lease_id,
+                            Some(reserved_connection),
+                        );
+                        self.cancel_locked(&mut st, job_id, now);
+                    } else if !st.leases.get(&lease_id).is_some_and(|lease| {
+                        st.sessions.get(&lease.session_id).is_some_and(|session| {
+                            session.tx.is_some() && session.connection == reserved_connection
+                        })
+                    }) {
+                        Self::undo_assigned_credit_locked(
+                            &mut st,
+                            &lease_id,
+                            Some(reserved_connection),
+                        );
+                        dispatch_retry = self.attempt_ended_locked(
+                            &mut st,
+                            job_id,
+                            ErrorInfo::new(codes::WORKER_LOST, "worker session ended", true),
+                            LeaseEnd::Release,
+                            None,
+                            now,
+                        );
+                    } else {
+                        if let Some(attempt) =
+                            st.jobs.get_mut(job_id).and_then(|job| job.attempt.as_mut())
+                        {
+                            attempt.started_at_ms = now;
+                        }
+                        self.send_assign_locked(&mut st, job_id, now);
+                    }
+                    let mut waiters = std::mem::take(
+                        &mut st.jobs.get_mut(job_id).expect("job exists").accept_waiters,
+                    );
+                    notify_job_waiters(&mut waiters, &st.jobs[job_id]);
+                    if dispatch_retry {
+                        self.dispatch_pair_locked(&mut st, &ns, &iface, now);
+                    }
+                    return;
+                }
                 self.accepted_locked(&mut st, job_id, now);
                 let (ns, iface, mut waiters) = {
                     let job = st.jobs.get_mut(job_id).expect("job exists");
@@ -679,7 +932,17 @@ impl Inner {
                 self.dispatch_pair_locked(&mut st, &ns, &iface, now);
             }
             // It may be on disk: keep the id reserved and the job frozen.
-            CommitOutcome::Unknown(reason) => self.freeze_locked(&mut st, job_id, &reason),
+            CommitOutcome::Unknown(reason) => {
+                if let Some((lease_id, reserved_connection)) = eager_lease {
+                    Self::undo_assigned_credit_locked(
+                        &mut st,
+                        &lease_id,
+                        Some(reserved_connection),
+                    );
+                    self.release_lease_locked(&mut st, &lease_id);
+                }
+                self.freeze_locked(&mut st, job_id, &reason);
+            }
         }
     }
 
@@ -741,7 +1004,12 @@ impl Inner {
     }
 
     pub(crate) fn remove_unaccepted_locked(&self, st: &mut State, job_id: &str, reason: &str) {
+        self.release_attempt_concurrency_locked(st, job_id);
         if let Some(mut job) = st.remove_job(job_id) {
+            if let Some(attempt) = job.attempt.take() {
+                Self::undo_assigned_credit_locked(st, &attempt.lease_id, None);
+                self.release_lease_locked(st, &attempt.lease_id);
+            }
             self.cancel_timers_locked(st, &std::mem::take(&mut job.timers));
             if let Some(timer) = job.total_timer.take() {
                 self.cancel_timers_locked(st, &[timer]);
