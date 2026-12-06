@@ -222,18 +222,6 @@ fn emit_outputs_to(outputs: &[v2::Object], out: &mut impl io::Write) -> Result<(
     Ok(())
 }
 
-struct StdoutWriter;
-
-impl io::Write for StdoutWriter {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        io::stdout().lock().write(buf)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        io::stdout().lock().flush()
-    }
-}
-
 async fn run_invoke_to_writer<W: io::Write>(
     endpoint: &str,
     args: InvokeArgs,
@@ -338,28 +326,29 @@ async fn run_invoke_to_writer<W: io::Write>(
 }
 
 pub(crate) async fn run_invoke_command(endpoint: &str, args: InvokeArgs) -> Result<()> {
-    run_invoke_to_writer(endpoint, args, &mut StdoutWriter).await
+    run_invoke_to_writer(endpoint, args, &mut io::stdout()).await
 }
 
 fn normalize_http_base(endpoint: &str) -> String {
     let trimmed = endpoint.trim().trim_end_matches('/');
-    let lower = trimmed.to_ascii_lowercase();
-    if lower.starts_with("wss://") {
-        format!("https://{}", &trimmed[6..])
-    } else if lower.starts_with("ws://") {
-        format!("http://{}", &trimmed[5..])
-    } else if lower.starts_with("https://") {
-        format!("https://{}", &trimmed[8..])
-    } else if lower.starts_with("http://") {
-        format!("http://{}", &trimmed[7..])
-    } else {
-        trimmed.to_owned()
+    if let Some((scheme, rest)) = trimmed.split_once("://") {
+        if scheme.eq_ignore_ascii_case("wss") || scheme.eq_ignore_ascii_case("https") {
+            return format!("https://{rest}");
+        }
+        if scheme.eq_ignore_ascii_case("ws") || scheme.eq_ignore_ascii_case("http") {
+            return format!("http://{rest}");
+        }
     }
+    trimmed.to_owned()
 }
 
 fn is_ws_scheme(endpoint: &str) -> bool {
-    let lower = endpoint.trim().to_ascii_lowercase();
-    lower.starts_with("ws://") || lower.starts_with("wss://")
+    endpoint
+        .trim()
+        .split_once("://")
+        .is_some_and(|(scheme, _)| {
+            scheme.eq_ignore_ascii_case("ws") || scheme.eq_ignore_ascii_case("wss")
+        })
 }
 
 /// Sends one probe: the response on 2xx, otherwise the failed check's JSON.
@@ -374,9 +363,13 @@ async fn probe(req: reqwest::RequestBuilder) -> Result<reqwest::Response, Value>
 async fn probe_grpc_health(endpoint: &str) -> Result<i32, String> {
     let mut ep = Endpoint::from_shared(endpoint.to_owned())
         .map_err(|e| format!("invalid gRPC endpoint: {e}"))?
+        .tcp_nodelay(true)
         .connect_timeout(Duration::from_secs(3))
         .timeout(Duration::from_secs(3));
-    if endpoint.starts_with("https://") {
+    if endpoint
+        .get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"))
+    {
         ep = ep
             .tls_config(ClientTlsConfig::new().with_webpki_roots())
             .map_err(|e| format!("configure gRPC TLS: {e}"))?;

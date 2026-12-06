@@ -6,7 +6,7 @@ use anyserve_core::auth::AuthPolicy;
 use serde::Deserialize;
 
 use super::{
-    AuthRevocationConfig, DEFAULT_CONSOLE_LISTEN, DEFAULT_REVOCATION_POLL_MS,
+    AuthRevocationConfig, DEFAULT_CONSOLE_LISTEN, DEFAULT_REVOCATION_POLL_MS, InterfacePolicyDto,
     MIN_REVOCATION_POLL_MS, ServeConsoleConfig,
 };
 use anyserve_core::runtime::api::{InterfacePolicy, JournalConfig, RuntimeConfig};
@@ -344,266 +344,6 @@ enum JournalBackend {
     Cloudflare,
 }
 
-#[cfg(test)]
-mod postgres_tests {
-    use super::*;
-
-    #[test]
-    fn postgres_config_uses_environment_and_redacts_the_url() {
-        let file: JournalConfigFile =
-            toml::from_str("backend='postgres'\nschema='cluster_a'\nlease_duration_ms=9000\nshard_count=4\nshard_id=2\nread_url_env='ANYSERVE_READ_DATABASE_URL'")
-                .unwrap();
-        let config = file
-            .resolve_with_env(None, |name| {
-                Some(
-                    match name {
-                        "ANYSERVE_DATABASE_URL" => "postgresql://user:secret@localhost/anyserve",
-                        "ANYSERVE_READ_DATABASE_URL" => {
-                            "postgresql://readonly:secret@replica/anyserve"
-                        }
-                        _ => panic!("unexpected env {name}"),
-                    }
-                    .into(),
-                )
-            })
-            .unwrap()
-            .unwrap();
-        assert_eq!(config.postgres.as_ref().unwrap().schema, "cluster_a");
-        assert_eq!(
-            config.postgres.as_ref().unwrap().lease_duration,
-            Duration::from_secs(9)
-        );
-        assert_eq!(config.postgres.as_ref().unwrap().shard_count, 4);
-        assert_eq!(config.postgres.as_ref().unwrap().shard_id, 2);
-        assert_eq!(
-            config.postgres.as_ref().unwrap().read_url.as_deref(),
-            Some("postgresql://readonly:secret@replica/anyserve")
-        );
-        assert!(!format!("{config:?}").contains("secret"));
-    }
-
-    #[test]
-    fn postgres_needs_an_explicit_url_but_overrides_do_not() {
-        let file: JournalConfigFile = toml::from_str("backend='postgres'").unwrap();
-        assert!(
-            file.clone()
-                .resolve_with_env(None, |_| None)
-                .unwrap_err()
-                .to_string()
-                .contains("ANYSERVE_DATABASE_URL")
-        );
-        assert!(
-            file.resolve_with_env(Some("local.sqlite".into()), |_| panic!(
-                "must not read PG env"
-            ))
-            .unwrap()
-            .unwrap()
-            .postgres
-            .is_none()
-        );
-        let file: JournalConfigFile = toml::from_str("backend='postgres'\nenabled=false").unwrap();
-        assert!(
-            file.resolve_with_env(None, |_| panic!("disabled"))
-                .unwrap()
-                .is_none()
-        );
-        assert!(toml::from_str::<JournalConfigFile>("backend='unknown'").is_err());
-    }
-
-    #[test]
-    fn cloudflare_journal_resolves_endpoint_token_and_rejects_sqlite_flags() {
-        let file: JournalConfigFile = toml::from_str(
-            "backend='cloudflare'\nendpoint='http://custom.internal'\nlease_duration_ms=9000\npoll_interval_ms=350\nr2_spill_threshold_bytes=2048",
-        )
-        .unwrap();
-        let cfg = file
-            .clone()
-            .resolve_with_env(None, |_| None)
-            .unwrap()
-            .unwrap();
-        let cf = cfg.cloudflare.as_ref().unwrap();
-        assert_eq!(cf.endpoint, "http://custom.internal");
-        assert_eq!(cf.auth_token, None);
-        assert_eq!(cf.lease_duration, Duration::from_secs(9));
-        assert_eq!(cf.poll_interval, Duration::from_millis(350));
-        assert_eq!(cf.r2_spill_threshold_bytes, 2048);
-
-        // Env var ANYSERVE_CLOUDFLARE_JOURNAL_URL overrides TOML endpoint and
-        // ANYSERVE_CLOUDFLARE_JOURNAL_TOKEN provides optional auth_token.
-        let cfg = file
-            .resolve_with_env(None, |name| match name {
-                "ANYSERVE_CLOUDFLARE_JOURNAL_URL" => Some("https://cf-override.test".into()),
-                "ANYSERVE_CLOUDFLARE_JOURNAL_TOKEN" => Some("secret-token".into()),
-                _ => None,
-            })
-            .unwrap()
-            .unwrap();
-        let cf = cfg.cloudflare.as_ref().unwrap();
-        assert_eq!(cf.endpoint, "https://cf-override.test");
-        assert_eq!(cf.auth_token.as_deref(), Some("secret-token"));
-        let debug = format!("{cfg:?}");
-        assert!(!debug.contains("secret-token"));
-        assert!(debug.contains("[redacted]"));
-
-        // Explicit token_env fails clearly when missing/empty; defaults endpoint to http://journal.internal.
-        let file: JournalConfigFile =
-            toml::from_str("backend='cloudflare'\ntoken_env='CF_SECRET'").unwrap();
-        assert!(
-            file.clone()
-                .resolve_with_env(None, |_| None)
-                .unwrap_err()
-                .to_string()
-                .contains("CF_SECRET")
-        );
-        let cfg = file
-            .resolve_with_env(None, |name| {
-                (name == "CF_SECRET").then(|| "tok-123".to_string())
-            })
-            .unwrap()
-            .unwrap();
-        let cf = cfg.cloudflare.as_ref().unwrap();
-        assert_eq!(cf.endpoint, "http://journal.internal");
-        assert_eq!(cf.auth_token.as_deref(), Some("tok-123"));
-
-        // Reject path or full_sync=false on cloudflare.
-        for bad in [
-            "backend='cloudflare'\npath='a.sqlite'",
-            "backend='cloudflare'\nfull_sync=false",
-            "backend='cloudflare'\ntoken_env=''",
-        ] {
-            let file: JournalConfigFile = toml::from_str(bad).unwrap();
-            assert!(file.resolve_with_env(None, |_| None).is_err(), "{bad}");
-        }
-    }
-
-    #[test]
-    fn console_public_endpoint_env_overrides_toml_and_falls_back_when_unset_or_empty() {
-        let empty: ServeConsoleConfigFile = toml::from_str("public_endpoint='   '").unwrap();
-        let resolved = empty
-            .resolve_with_env(|name| {
-                (name == "ANYSERVE_PUBLIC_ENDPOINT").then(|| "  wss://edge.example.com  ".into())
-            })
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            resolved.public_endpoint.as_deref(),
-            Some("wss://edge.example.com")
-        );
-        assert!(resolved.auth_portal_url.is_none());
-
-        let with_portal = ServeConsoleConfigFile::default()
-            .resolve_with_env(|name| {
-                (name == "ANYSERVE_CONSOLE_AUTH_PORTAL_URL")
-                    .then(|| " https://relay.example.com/tokens ".into())
-            })
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            with_portal.auth_portal_url.as_deref(),
-            Some("https://relay.example.com/tokens")
-        );
-
-        let explicit = || -> ServeConsoleConfigFile {
-            toml::from_str("public_endpoint='wss://toml.example.com'").unwrap()
-        };
-        let resolved = explicit()
-            .resolve_with_env(|name| {
-                (name == "ANYSERVE_PUBLIC_ENDPOINT").then(|| " wss://env.example.com ".into())
-            })
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            resolved.public_endpoint.as_deref(),
-            Some("wss://env.example.com")
-        );
-
-        for env_value in [None, Some("   ".to_string())] {
-            let resolved = explicit()
-                .resolve_with_env(|_| env_value.clone())
-                .unwrap()
-                .unwrap();
-            assert_eq!(
-                resolved.public_endpoint.as_deref(),
-                Some("wss://toml.example.com")
-            );
-        }
-    }
-
-    #[test]
-    fn auth_env_fallbacks_explicit_overrides_and_cli_merging() {
-        use anyserve_core::auth::Role;
-
-        let empty = AuthConfigFile::default();
-        let (disabled, rev) = empty.resolve_with_env(&[], &[], |_| None).unwrap();
-        assert!(!disabled.is_enabled());
-        assert!(rev.is_none());
-
-        // Automatic fallback to ANYSERVE_CLIENT_TOKENS / ANYSERVE_WORKER_TOKENS when unset in TOML.
-        let (env_only, rev) = AuthConfigFile::default()
-            .resolve_with_env(&[], &[], |name| match name {
-                "ANYSERVE_CLIENT_TOKENS" => Some(" c1 , c2 ,, ".into()),
-                "ANYSERVE_WORKER_TOKENS" => Some("w1, w2".into()),
-                _ => None,
-            })
-            .unwrap();
-        assert!(rev.is_none());
-        assert!(env_only.is_enabled());
-        assert_eq!(env_only.role_for_token("c1"), Some(Role::Client));
-        assert_eq!(env_only.role_for_token("c2"), Some(Role::Client));
-        assert_eq!(env_only.role_for_token("w1"), Some(Role::Worker));
-        assert_eq!(env_only.role_for_token("w2"), Some(Role::Worker));
-        assert_eq!(env_only.role_for_token("other"), None);
-
-        // Explicit TOML client_tokens_env / worker_tokens_env overrides the default env var name.
-        let explicit_toml: AuthConfigFile =
-            toml::from_str("client_tokens_env='CUSTOM_C'\nworker_tokens_env='CUSTOM_W'").unwrap();
-        let err = explicit_toml
-            .resolve_with_env(&[], &[], |name| match name {
-                "ANYSERVE_CLIENT_TOKENS" => Some("ignored-default".into()),
-                "ANYSERVE_WORKER_TOKENS" => Some("ignored-default-w".into()),
-                _ => None,
-            })
-            .unwrap_err();
-        assert!(err.to_string().contains("CUSTOM_C"), "{err:#}");
-
-        let explicit_toml: AuthConfigFile = toml::from_str(
-            "client_tokens=['toml-c']\nclient_tokens_env='CUSTOM_C'\nworker_tokens_env='CUSTOM_W'\nrevocation_poll_interval_ms=50",
-        )
-        .unwrap();
-        let (merged, rev) = explicit_toml
-            .resolve_with_env(
-                &["cli-c1, cli-c2".into()],
-                &["cli-w1".into(), " , cli-w2 ".into()],
-                |name| match name {
-                    "CUSTOM_C" => Some("env-c".into()),
-                    "CUSTOM_W" => Some("env-w".into()),
-                    "ANYSERVE_TOKEN_SIGNING_KEY" => Some("sign-key-1,sign-key-old".into()),
-                    "ANYSERVE_AUTH_REVOCATION_URL" => {
-                        Some("http://127.0.0.1:3002/internal/revocations".into())
-                    }
-                    "ANYSERVE_CLIENT_TOKENS" => Some("must-not-load-c".into()),
-                    "ANYSERVE_WORKER_TOKENS" => Some("must-not-load-w".into()),
-                    _ => None,
-                },
-            )
-            .unwrap();
-        for tok in ["toml-c", "env-c", "cli-c1", "cli-c2"] {
-            assert_eq!(merged.role_for_token(tok), Some(Role::Client), "{tok}");
-        }
-        for tok in ["env-w", "cli-w1", "cli-w2"] {
-            assert_eq!(merged.role_for_token(tok), Some(Role::Worker), "{tok}");
-        }
-        assert_eq!(merged.role_for_token("must-not-load-c"), None);
-        assert_eq!(merged.role_for_token("must-not-load-w"), None);
-        let rev = rev.expect("revocation config");
-        assert_eq!(rev.url, "http://127.0.0.1:3002/internal/revocations");
-        assert_eq!(rev.poll_interval, Duration::from_millis(250));
-        assert!(!format!("{rev:?}").contains(&rev.bearer_token));
-        assert!(!format!("{rev:?}").contains("sign-key-1"));
-        assert!(format!("{rev:?}").contains("[redacted]"));
-    }
-}
-
 impl JournalConfigFile {
     pub(super) fn resolve_with_env(
         self,
@@ -780,25 +520,7 @@ pub(super) struct RuntimeConfigFile {
     event_log_max_bytes: Option<usize>,
     tenant_quotas: Option<TenantQuotasFile>,
     #[serde(default)]
-    interfaces: BTreeMap<String, InterfaceConfigFile>,
-}
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PoolTierFile {
-    pool: String,
-    #[serde(default)]
-    spillover_after_ms: u64,
-    reconnect_grace_ms: Option<u64>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct InterfaceConfigFile {
-    max_queue: Option<usize>,
-    queue_timeout_ms: Option<u64>,
-    max_in_flight_per_key: Option<usize>,
-    #[serde(default)]
-    pool_tiers: Vec<PoolTierFile>,
+    interfaces: BTreeMap<String, InterfacePolicyDto>,
 }
 impl RuntimeConfigFile {
     /// `memory_limit_mb` scales the byte budgets; explicit TOML budgets below still win.
@@ -813,69 +535,45 @@ impl RuntimeConfigFile {
             config.max_result_bytes = config.max_pending_bytes;
             config.max_event_bytes = (total / 10).max(1024 * 1024);
         }
-        if let Some(value) = self.heartbeat_interval_ms {
-            config.heartbeat_interval = Duration::from_millis(value);
+        macro_rules! set_opt {
+            ($src:expr => $dst:expr) => {
+                if let Some(v) = $src {
+                    $dst = v;
+                }
+            };
+            ($src:expr => $dst:expr, ms) => {
+                if let Some(v) = $src {
+                    $dst = Duration::from_millis(v);
+                }
+            };
         }
-        if let Some(value) = self.heartbeat_timeout_ms {
-            config.heartbeat_timeout = Duration::from_millis(value);
-        }
+        set_opt!(self.heartbeat_interval_ms => config.heartbeat_interval, ms);
+        set_opt!(self.heartbeat_timeout_ms => config.heartbeat_timeout, ms);
         if let Some(value) = self.reconnect_grace_ms {
             config.reconnect_grace = Some(Duration::from_millis(value));
         }
-        if let Some(value) = self.max_attempts {
-            config.default_max_attempts = value;
-        }
-        if let Some(value) = self.default_initial_backoff_ms {
-            config.default_initial_backoff = Duration::from_millis(value);
-        }
-        if let Some(value) = self.default_max_backoff_ms {
-            config.default_max_backoff = Duration::from_millis(value);
-        }
-        if let Some(value) = self.max_queue {
-            config.default_max_queue = value;
-        }
+        set_opt!(self.max_attempts => config.default_max_attempts);
+        set_opt!(self.default_initial_backoff_ms => config.default_initial_backoff, ms);
+        set_opt!(self.default_max_backoff_ms => config.default_max_backoff, ms);
+        set_opt!(self.max_queue => config.default_max_queue);
         if let Some(value) = self.default_max_in_flight_per_key {
             config.default_max_in_flight_per_key = Some(value);
         }
-        if let Some(value) = self.max_pending_bytes {
-            config.max_pending_bytes = value;
-        }
-        if let Some(value) = self.max_pending_jobs {
-            config.max_pending_jobs = value;
-        }
-        if let Some(value) = self.max_event_bytes {
-            config.max_event_bytes = value;
-        }
-        if let Some(value) = self.max_result_bytes {
-            config.max_result_bytes = value;
-        }
-        if let Some(value) = self.max_inline_object_bytes {
-            config.limits.max_inline_object_bytes = value;
-        }
-        if let Some(value) = self.max_inline_total_bytes {
-            config.limits.max_inline_total_bytes = value;
-        }
-        if let Some(value) = self.max_sessions {
-            config.max_sessions = value;
-        }
-        if let Some(value) = self.consumer_stall_timeout_ms {
-            config.consumer_stall_timeout = Duration::from_millis(value);
-        }
-        if let Some(value) = self.cancel_grace_ms {
-            config.cancel_grace = Duration::from_millis(value);
-        }
+        set_opt!(self.max_pending_bytes => config.max_pending_bytes);
+        set_opt!(self.max_pending_jobs => config.max_pending_jobs);
+        set_opt!(self.max_event_bytes => config.max_event_bytes);
+        set_opt!(self.max_result_bytes => config.max_result_bytes);
+        set_opt!(self.max_inline_object_bytes => config.limits.max_inline_object_bytes);
+        set_opt!(self.max_inline_total_bytes => config.limits.max_inline_total_bytes);
+        set_opt!(self.max_sessions => config.max_sessions);
+        set_opt!(self.consumer_stall_timeout_ms => config.consumer_stall_timeout, ms);
+        set_opt!(self.cancel_grace_ms => config.cancel_grace, ms);
         if let Some(value) = self.terminal_retention_secs {
             config.terminal_retention = Duration::from_secs(value);
         }
-        if let Some(value) = self.max_terminal_jobs {
-            config.max_terminal_jobs = value;
-        }
-        if let Some(value) = self.event_log_max_events {
-            config.event_log_max_events = value;
-        }
-        if let Some(value) = self.event_log_max_bytes {
-            config.event_log_max_bytes = value;
-        }
+        set_opt!(self.max_terminal_jobs => config.max_terminal_jobs);
+        set_opt!(self.event_log_max_events => config.event_log_max_events);
+        set_opt!(self.event_log_max_bytes => config.event_log_max_bytes);
         if memory_limit_mb.is_some() {
             let inline_cap = config.max_pending_bytes.min(config.max_result_bytes);
             if self.max_inline_total_bytes.is_none() {
@@ -936,25 +634,7 @@ impl RuntimeConfigFile {
         config.interfaces = self
             .interfaces
             .into_iter()
-            .map(|(name, policy)| {
-                (
-                    name,
-                    InterfacePolicy {
-                        max_queue: policy.max_queue,
-                        queue_timeout: policy.queue_timeout_ms.map(Duration::from_millis),
-                        max_in_flight_per_key: policy.max_in_flight_per_key,
-                        pool_tiers: policy
-                            .pool_tiers
-                            .into_iter()
-                            .map(|tier| anyserve_core::runtime::api::PoolTier {
-                                pool: tier.pool,
-                                spillover_after: Duration::from_millis(tier.spillover_after_ms),
-                                reconnect_grace: tier.reconnect_grace_ms.map(Duration::from_millis),
-                            })
-                            .collect(),
-                    },
-                )
-            })
+            .map(|(name, policy)| (name, InterfacePolicy::from(policy)))
             .collect();
         Ok(config)
     }

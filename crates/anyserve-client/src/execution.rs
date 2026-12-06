@@ -6,12 +6,13 @@
 //! the active leader, never spraying RPCs with client-side round-robin.
 //! The generated protocol types are public so custom engines need no core crate.
 
+use std::hash::BuildHasher;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::Result;
 use futures::StreamExt;
-use tokio::sync::mpsc;
+use tokio::sync::{OnceCell, mpsc};
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::service::interceptor::InterceptedService;
 use tonic::transport::Channel;
@@ -23,7 +24,7 @@ use v2::worker_client::WorkerClient;
 
 use crate::{
     BearerAuth, NAMESPACE_ENV, TOKEN_ENV, connect_channel, is_ws_endpoint, parse_endpoints,
-    ws_transport::{self, HttpWsClient},
+    ws_transport::{self, HttpWsClient, WsEndpoint, WsHeaders},
 };
 
 mod attempt;
@@ -47,45 +48,200 @@ fn default_failover_timeout() -> Duration {
         .unwrap_or(Duration::ZERO)
 }
 
+pub(crate) struct JitteredBackoff {
+    next_ms: u64,
+    max_ms: u64,
+}
+
+impl JitteredBackoff {
+    pub(crate) fn new(initial_ms: u64, max_ms: u64) -> Self {
+        Self {
+            next_ms: initial_ms,
+            max_ms,
+        }
+    }
+
+    pub(crate) fn delay(&mut self) -> Duration {
+        let base = self.next_ms;
+        self.next_ms = base.saturating_mul(2).min(self.max_ms);
+        let half = base / 2;
+        let random = std::collections::hash_map::RandomState::new().hash_one(());
+        Duration::from_millis(half + random % (half + 1))
+    }
+
+    pub(crate) async fn wait(&mut self, deadline: tokio::time::Instant) -> Result<(), Status> {
+        tokio::time::timeout_at(deadline, tokio::time::sleep(self.delay()))
+            .await
+            .map_err(|_| Status::deadline_exceeded("attempt delivery deadline elapsed"))
+    }
+}
+
+#[derive(Clone)]
+struct StickyEndpointPool<T> {
+    endpoints: Arc<Vec<String>>,
+    slot: Arc<Mutex<(usize, T)>>,
+}
+
+impl<T: Clone> StickyEndpointPool<T> {
+    fn from_slot(endpoints: Arc<Vec<String>>, idx: usize, client: T) -> Self {
+        Self {
+            endpoints,
+            slot: Arc::new(Mutex::new((idx, client))),
+        }
+    }
+
+    async fn connect<C, CFut>(endpoints: Arc<Vec<String>>, mut connect: C) -> Result<Self>
+    where
+        C: FnMut(String) -> CFut,
+        CFut: std::future::Future<Output = Result<T>>,
+    {
+        let mut last_err = None;
+        for (idx, ep) in endpoints.iter().enumerate() {
+            match connect(ep.clone()).await {
+                Ok(client) => return Ok(Self::from_slot(endpoints, idx, client)),
+                Err(err) => last_err = Some(err),
+            }
+        }
+        Err(last_err.expect("endpoints is non-empty"))
+    }
+
+    async fn call_with<R, Out, C, CFut, Op, OpFut>(
+        &self,
+        req: R,
+        failover_timeout: Duration,
+        connect: C,
+        mut op: Op,
+    ) -> Result<Out, Status>
+    where
+        R: Clone,
+        C: FnMut(String) -> CFut,
+        CFut: std::future::Future<Output = Result<T>>,
+        Op: FnMut(T, R) -> OpFut,
+        OpFut: std::future::Future<Output = Result<Out, Status>>,
+    {
+        self.call_with_retry(req, failover_timeout, connect, |slot, r| {
+            let fut = op(slot, r);
+            async move {
+                fut.await.map_err(|status| {
+                    let retryable = status.code() == Code::Unavailable;
+                    (status, retryable)
+                })
+            }
+        })
+        .await
+    }
+
+    async fn call_with_retry<R, Out, C, CFut, Op, OpFut>(
+        &self,
+        req: R,
+        failover_timeout: Duration,
+        mut connect: C,
+        mut op: Op,
+    ) -> Result<Out, Status>
+    where
+        R: Clone,
+        C: FnMut(String) -> CFut,
+        CFut: std::future::Future<Output = Result<T>>,
+        Op: FnMut(T, R) -> OpFut,
+        OpFut: std::future::Future<Output = Result<Out, (Status, bool)>>,
+    {
+        if self.endpoints.len() == 1 && failover_timeout.is_zero() {
+            let (_, primary) = self.slot.lock().expect("endpoint slot poisoned").clone();
+            return op(primary, req).await.map_err(|(status, _)| status);
+        }
+
+        let deadline =
+            (!failover_timeout.is_zero()).then(|| tokio::time::Instant::now() + failover_timeout);
+        let mut backoff = JitteredBackoff::new(100, 1_000);
+        let mut round = 0u32;
+
+        loop {
+            let (start_idx, primary) = self.slot.lock().expect("endpoint slot poisoned").clone();
+            let mut last_status = match op(primary, req.clone()).await {
+                Ok(val) => return Ok(val),
+                Err((status, true)) => status,
+                Err((status, false)) => return Err(status),
+            };
+
+            let n = self.endpoints.len();
+            for offset in usize::from(round == 0)..n {
+                let idx = (start_idx + offset) % n;
+                let Ok(candidate) = connect(self.endpoints[idx].clone()).await else {
+                    continue;
+                };
+                match op(candidate.clone(), req.clone()).await {
+                    Ok(val) => {
+                        *self.slot.lock().expect("endpoint slot poisoned") = (idx, candidate);
+                        return Ok(val);
+                    }
+                    Err((status, true)) => last_status = status,
+                    Err((status, false)) => {
+                        *self.slot.lock().expect("endpoint slot poisoned") = (idx, candidate);
+                        return Err(status);
+                    }
+                }
+            }
+
+            let Some(until) = deadline else {
+                return Err(last_status);
+            };
+            let now = tokio::time::Instant::now();
+            if now >= until {
+                return Err(last_status);
+            }
+            let sleep_for = backoff.delay().min(until.saturating_duration_since(now));
+            if !sleep_for.is_zero() {
+                tokio::time::sleep(sleep_for).await;
+            }
+            round = round.saturating_add(1);
+        }
+    }
+}
+
 #[derive(Clone)]
 enum SlotClient {
-    Grpc(ClientClient<Transport>),
+    Grpc(Arc<ClientClient<Transport>>),
     HttpWs(HttpWsClient),
+}
+
+struct SlotConnector {
+    auth: BearerAuth,
+    ws_headers: WsHeaders,
+    http: OnceCell<reqwest::Client>,
+}
+
+impl SlotConnector {
+    async fn connect(&self, endpoint: &str) -> Result<SlotClient> {
+        if is_ws_endpoint(endpoint) {
+            ws_transport::probe_tcp(endpoint).await?;
+            let client = self
+                .http
+                .get_or_try_init(|| async { ws_transport::build_http_client(&self.ws_headers) })
+                .await?
+                .clone();
+            Ok(SlotClient::HttpWs(HttpWsClient::new(
+                endpoint,
+                self.ws_headers.clone(),
+                client,
+            )?))
+        } else {
+            let ch = connect_channel(endpoint).await?;
+            Ok(SlotClient::Grpc(Arc::new(
+                ClientClient::with_interceptor(ch, self.auth.clone())
+                    .max_decoding_message_size(anyserve_proto::MAX_MESSAGE_SIZE)
+                    .max_encoding_message_size(anyserve_proto::MAX_MESSAGE_SIZE),
+            )))
+        }
+    }
 }
 
 #[derive(Clone)]
 pub struct ExecutionClient {
-    endpoints: Arc<Vec<String>>,
-    auth: BearerAuth,
-    http: reqwest::Client,
-    slot: Arc<Mutex<(usize, SlotClient)>>,
+    pool: StickyEndpointPool<SlotClient>,
+    connector: Arc<SlotConnector>,
     failover_timeout: Duration,
     #[cfg(feature = "direct")]
     direct: Option<Arc<crate::direct::LazyDirectEndpoint>>,
-}
-
-fn build_client(channel: Channel, auth: BearerAuth) -> ClientClient<Transport> {
-    ClientClient::with_interceptor(channel, auth)
-        .max_decoding_message_size(anyserve_proto::MAX_MESSAGE_SIZE)
-        .max_encoding_message_size(anyserve_proto::MAX_MESSAGE_SIZE)
-}
-
-async fn connect_slot(
-    endpoint: &str,
-    auth: &BearerAuth,
-    http: &reqwest::Client,
-) -> Result<SlotClient> {
-    if is_ws_endpoint(endpoint) {
-        ws_transport::probe_tcp(endpoint).await?;
-        Ok(SlotClient::HttpWs(HttpWsClient::new(
-            endpoint,
-            auth.clone(),
-            http.clone(),
-        )?))
-    } else {
-        let ch = connect_channel(endpoint).await?;
-        Ok(SlotClient::Grpc(build_client(ch, auth.clone())))
-    }
 }
 
 impl ExecutionClient {
@@ -104,27 +260,26 @@ impl ExecutionClient {
         token: Option<&str>,
         namespace: Option<&str>,
     ) -> Result<Self> {
-        let endpoints = parse_endpoints(endpoint)?;
+        let endpoints = Arc::new(parse_endpoints(endpoint)?);
         let auth = BearerAuth::with_namespace(token, namespace)?;
-        let http = ws_transport::build_http_client()?;
-        let mut last_err = None;
-        for (idx, ep) in endpoints.iter().enumerate() {
-            match connect_slot(ep, &auth, &http).await {
-                Ok(client) => {
-                    return Ok(Self {
-                        endpoints: Arc::new(endpoints),
-                        auth,
-                        http,
-                        slot: Arc::new(Mutex::new((idx, client))),
-                        failover_timeout: default_failover_timeout(),
-                        #[cfg(feature = "direct")]
-                        direct: None,
-                    });
-                }
-                Err(err) => last_err = Some(err),
-            }
-        }
-        Err(last_err.expect("endpoints is non-empty"))
+        let ws_headers = WsHeaders::from_auth(&auth)?;
+        let connector = Arc::new(SlotConnector {
+            auth,
+            ws_headers,
+            http: OnceCell::new(),
+        });
+        let pool = StickyEndpointPool::connect(endpoints, |ep| {
+            let connector = Arc::clone(&connector);
+            async move { connector.connect(&ep).await }
+        })
+        .await?;
+        Ok(Self {
+            pool,
+            connector,
+            failover_timeout: default_failover_timeout(),
+            #[cfg(feature = "direct")]
+            direct: None,
+        })
     }
 
     /// Configures a bounded retry window for `Unavailable` / failover gaps
@@ -134,85 +289,43 @@ impl ExecutionClient {
         self
     }
 
-    async fn call_with<R: Clone, T, F, Fut>(&self, req: R, mut op: F) -> Result<T, Status>
+    async fn call_with<R: Clone, T, F, Fut>(&self, req: R, op: F) -> Result<T, Status>
     where
         F: FnMut(SlotClient, R) -> Fut,
         Fut: std::future::Future<Output = Result<T, Status>>,
     {
-        self.call_with_retry(req, |slot, r| {
-            let fut = op(slot, r);
-            async move {
-                fut.await.map_err(|status| {
-                    let retryable = status.code() == Code::Unavailable;
-                    (status, retryable)
-                })
+        self.pool
+            .call_with(
+                req,
+                self.failover_timeout,
+                |ep| {
+                    let connector = Arc::clone(&self.connector);
+                    async move { connector.connect(&ep).await }
+                },
+                op,
+            )
+            .await
+    }
+
+    async fn call_unary<Req, Resp, F, Fut>(
+        &self,
+        req: Req,
+        ws_path: &'static str,
+        grpc: F,
+    ) -> Result<Resp, Status>
+    where
+        Req: prost::Message + Clone,
+        Resp: prost::Message + Default,
+        F: Fn(ClientClient<Transport>, Req) -> Fut + Copy,
+        Fut: std::future::Future<Output = Result<tonic::Response<Resp>, Status>>,
+    {
+        self.call_with(req, move |slot, r| async move {
+            match slot {
+                SlotClient::Grpc(c) => Ok(grpc((*c).clone(), r).await?.into_inner()),
+                SlotClient::HttpWs(ws) => ws.unary(ws_path, &r).await,
             }
         })
         .await
-    }
-
-    async fn call_with_retry<R: Clone, T, F, Fut>(&self, req: R, mut op: F) -> Result<T, Status>
-    where
-        F: FnMut(SlotClient, R) -> Fut,
-        Fut: std::future::Future<Output = Result<T, (Status, bool)>>,
-    {
-        let deadline =
-            (!self.failover_timeout.is_zero()).then(|| Instant::now() + self.failover_timeout);
-        let mut backoff = Duration::from_millis(100);
-        let mut round = 0u32;
-
-        loop {
-            let (start_idx, primary) = self.slot.lock().expect("client slot poisoned").clone();
-            let mut last_status = match op(primary, req.clone()).await {
-                Ok(val) => return Ok(val),
-                Err((status, true)) => status,
-                Err((status, false)) => return Err(status),
-            };
-
-            let n = self.endpoints.len();
-            let sweep_start = if round == 0 { 1 } else { 0 };
-            for offset in sweep_start..n {
-                let idx = (start_idx + offset) % n;
-                let Ok(candidate) =
-                    connect_slot(&self.endpoints[idx], &self.auth, &self.http).await
-                else {
-                    continue;
-                };
-                match op(candidate.clone(), req.clone()).await {
-                    Ok(val) => {
-                        *self.slot.lock().expect("client slot poisoned") = (idx, candidate);
-                        return Ok(val);
-                    }
-                    Err((status, true)) => {
-                        last_status = status;
-                    }
-                    Err((status, false)) => {
-                        *self.slot.lock().expect("client slot poisoned") = (idx, candidate);
-                        return Err(status);
-                    }
-                }
-            }
-
-            let Some(until) = deadline else {
-                return Err(last_status);
-            };
-            let now = Instant::now();
-            if now >= until {
-                return Err(last_status);
-            }
-            // Equal jitter within [backoff/2, backoff] without adding an RNG crate dependency.
-            let half_ms = (backoff.as_millis() as u64 / 2).max(1);
-            let jitter_seed =
-                now.elapsed().subsec_nanos() as u64 ^ u64::from(round.wrapping_mul(2_654_435_761));
-            let sleep_ms = half_ms + (jitter_seed % half_ms);
-            let sleep_for =
-                Duration::from_millis(sleep_ms).min(until.saturating_duration_since(now));
-            if !sleep_for.is_zero() {
-                tokio::time::sleep(sleep_for).await;
-            }
-            backoff = (backoff * 2).min(Duration::from_secs(1));
-            round = round.saturating_add(1);
-        }
     }
 
     /// Acknowledgement means durable input was committed. Reuse the job ID to
@@ -238,15 +351,11 @@ impl ExecutionClient {
             conflict_policy: conflict_policy as i32,
             spec: Some(spec),
         };
-        self.call_with(req, |slot, r| async move {
-            match slot {
-                SlotClient::Grpc(mut c) => Ok(c.submit(r).await?.into_inner()),
-                SlotClient::HttpWs(ws) => {
-                    ws.unary(anyserve_proto::wire::RPC_CLIENT_SUBMIT_PATH, &r)
-                        .await
-                }
-            }
-        })
+        self.call_unary(
+            req,
+            anyserve_proto::wire::RPC_CLIENT_SUBMIT_PATH,
+            |mut c, r| async move { c.submit(r).await },
+        )
         .await
     }
 
@@ -261,40 +370,55 @@ impl ExecutionClient {
             streaming_input: false,
         };
         let mut events = self
-            .call_with_retry(start, |slot, s| async move {
-                match slot {
-                    SlotClient::HttpWs(ws) => match ws.execute(&s).await {
-                        Ok(event) => Ok(Ok(event)),
-                        Err(ws_transport::ExecuteError::Retryable(status)) => Err((status, true)),
-                        Err(ws_transport::ExecuteError::Fatal(status))
-                            if matches!(status.code(), Code::Unimplemented | Code::NotFound) =>
-                        {
+            .pool
+            .call_with_retry(
+                start,
+                self.failover_timeout,
+                |ep| {
+                    let connector = Arc::clone(&self.connector);
+                    async move { connector.connect(&ep).await }
+                },
+                |slot, s| async move {
+                    match slot {
+                        SlotClient::HttpWs(ws) => match ws.execute(&s).await {
+                            Ok(event) => Ok(Ok(event)),
+                            Err(ws_transport::ExecuteError::Retryable(status)) => {
+                                Err((status, true))
+                            }
+                            Err(ws_transport::ExecuteError::Fatal(status))
+                                if matches!(
+                                    status.code(),
+                                    Code::Unimplemented | Code::NotFound
+                                ) =>
+                            {
+                                let req = v2::InvokeRequest {
+                                    msg: Some(v2::invoke_request::Msg::Start(s)),
+                                };
+                                ws.invoke(req)
+                                    .await
+                                    .map(Err)
+                                    .map_err(|status| (status, false))
+                            }
+                            Err(ws_transport::ExecuteError::Fatal(status)) => Err((status, false)),
+                        },
+                        SlotClient::Grpc(c) => {
                             let req = v2::InvokeRequest {
                                 msg: Some(v2::invoke_request::Msg::Start(s)),
                             };
-                            ws.invoke(req)
+                            let stream = (*c)
+                                .clone()
+                                .invoke(tokio_stream::iter([req]))
                                 .await
-                                .map(Err)
-                                .map_err(|status| (status, false))
+                                .map_err(|status| {
+                                    let retryable = status.code() == Code::Unavailable;
+                                    (status, retryable)
+                                })?
+                                .into_inner();
+                            Ok(Err(ExecutionEvents::new(RpcStream::Grpc(stream))))
                         }
-                        Err(ws_transport::ExecuteError::Fatal(status)) => Err((status, false)),
-                    },
-                    SlotClient::Grpc(mut c) => {
-                        let req = v2::InvokeRequest {
-                            msg: Some(v2::invoke_request::Msg::Start(s)),
-                        };
-                        let stream = c
-                            .invoke(tokio_stream::iter([req]))
-                            .await
-                            .map_err(|status| {
-                                let retryable = status.code() == Code::Unavailable;
-                                (status, retryable)
-                            })?
-                            .into_inner();
-                        Ok(Err(ExecutionEvents::new(RpcStream::Grpc(stream))))
                     }
-                }
-            })
+                },
+            )
             .await?;
         match events {
             Ok(terminal) => Ok(terminal),
@@ -323,8 +447,11 @@ impl ExecutionClient {
         };
         self.call_with(request, |slot, r| async move {
             match slot {
-                SlotClient::Grpc(mut c) => Ok(ExecutionEvents::new(RpcStream::Grpc(
-                    c.invoke(tokio_stream::iter([r])).await?.into_inner(),
+                SlotClient::Grpc(c) => Ok(ExecutionEvents::new(RpcStream::Grpc(
+                    (*c).clone()
+                        .invoke(tokio_stream::iter([r]))
+                        .await?
+                        .into_inner(),
                 ))),
                 SlotClient::HttpWs(ws) => ws.invoke(r).await,
             }
@@ -341,13 +468,17 @@ impl ExecutionClient {
                 })),
             };
             match slot {
-                SlotClient::Grpc(mut c) => {
+                SlotClient::Grpc(c) => {
                     let (input, requests) = mpsc::channel(SEND_QUEUE);
                     input
                         .send(start)
                         .await
                         .map_err(|_| Status::unavailable("invocation input closed"))?;
-                    let events = c.invoke(ReceiverStream::new(requests)).await?.into_inner();
+                    let events = (*c)
+                        .clone()
+                        .invoke(ReceiverStream::new(requests))
+                        .await?
+                        .into_inner();
                     Ok(Invocation {
                         input,
                         events: ExecutionEvents::new(RpcStream::Grpc(events)),
@@ -370,8 +501,8 @@ impl ExecutionClient {
         };
         self.call_with(req, |slot, r| async move {
             match slot {
-                SlotClient::Grpc(mut c) => Ok(ExecutionEvents::new(RpcStream::Grpc(
-                    c.watch(r).await?.into_inner(),
+                SlotClient::Grpc(c) => Ok(ExecutionEvents::new(RpcStream::Grpc(
+                    (*c).clone().watch(r).await?.into_inner(),
                 ))),
                 SlotClient::HttpWs(ws) => ws.watch(r).await,
             }
@@ -388,15 +519,11 @@ impl ExecutionClient {
             job_id: job_id.into(),
             include_outputs,
         };
-        self.call_with(req, |slot, r| async move {
-            match slot {
-                SlotClient::Grpc(mut c) => Ok(c.get_job(r).await?.into_inner()),
-                SlotClient::HttpWs(ws) => {
-                    ws.unary(anyserve_proto::wire::RPC_CLIENT_GET_JOB_PATH, &r)
-                        .await
-                }
-            }
-        })
+        self.call_unary(
+            req,
+            anyserve_proto::wire::RPC_CLIENT_GET_JOB_PATH,
+            |mut c, r| async move { c.get_job(r).await },
+        )
         .await
     }
 
@@ -409,15 +536,11 @@ impl ExecutionClient {
             job_id: job_id.into(),
             reason: reason.into(),
         };
-        self.call_with(req, |slot, r| async move {
-            match slot {
-                SlotClient::Grpc(mut c) => Ok(c.cancel(r).await?.into_inner()),
-                SlotClient::HttpWs(ws) => {
-                    ws.unary(anyserve_proto::wire::RPC_CLIENT_CANCEL_PATH, &r)
-                        .await
-                }
-            }
-        })
+        self.call_unary(
+            req,
+            anyserve_proto::wire::RPC_CLIENT_CANCEL_PATH,
+            |mut c, r| async move { c.cancel(r).await },
+        )
         .await
     }
 
@@ -574,15 +697,11 @@ impl ExecutionClient {
         &mut self,
         request: v2::ListJobsRequest,
     ) -> Result<v2::ListJobsResponse, Status> {
-        self.call_with(request, |slot, r| async move {
-            match slot {
-                SlotClient::Grpc(mut c) => Ok(c.list_jobs(r).await?.into_inner()),
-                SlotClient::HttpWs(ws) => {
-                    ws.unary(anyserve_proto::wire::RPC_CLIENT_LIST_JOBS_PATH, &r)
-                        .await
-                }
-            }
-        })
+        self.call_unary(
+            request,
+            anyserve_proto::wire::RPC_CLIENT_LIST_JOBS_PATH,
+            |mut c, r| async move { c.list_jobs(r).await },
+        )
         .await
     }
 }
@@ -739,6 +858,20 @@ impl Invocation {
     }
 }
 
+async fn send_draining(
+    control: &mpsc::Sender<v2::WorkerMessage>,
+    preempting: bool,
+) -> Result<(), Status> {
+    control
+        .send(v2::WorkerMessage {
+            msg: Some(v2::worker_message::Msg::Draining(v2::Draining {
+                preempting,
+            })),
+        })
+        .await
+        .map_err(|_| Status::unavailable("worker control stream closed"))
+}
+
 pub struct WorkerSession {
     pub control: mpsc::Sender<v2::WorkerMessage>,
     pub messages: RpcStream<v2::ServerMessage>,
@@ -758,13 +891,20 @@ impl WorkerSession {
     ) -> Result<Self> {
         let endpoints = Arc::new(parse_endpoints(endpoint)?);
         let auth = BearerAuth::with_namespace(token, namespace)?;
+        let ws_headers = WsHeaders::from_auth(&auth)?;
         let mut last_err = None;
         for (idx, ep) in endpoints.iter().enumerate() {
             if is_ws_endpoint(ep) {
-                match ws_transport::open_worker_session(ep, &auth, &hello, SEND_QUEUE).await {
+                let ws_ep = Arc::new(WsEndpoint::new(ep, ws_headers.clone()));
+                match ws_transport::open_worker_session(&ws_ep, &hello, SEND_QUEUE).await {
                     Ok((control, messages)) => {
-                        let data =
-                            AttemptClient::from_ws_endpoints(Arc::clone(&endpoints), idx, ep, auth);
+                        let data = AttemptClient::from_transport(
+                            endpoints,
+                            idx,
+                            AttemptTransport::HttpWs(ws_ep),
+                            auth,
+                            ws_headers,
+                        );
                         return Ok(Self {
                             control,
                             messages: RpcStream::Ws(messages),
@@ -804,11 +944,15 @@ impl WorkerSession {
                         }
                         Err(err) => return Err(err),
                     };
-                    let data = AttemptClient::from_channel_endpoints(
-                        Arc::clone(&endpoints),
+                    let data = AttemptClient::from_transport(
+                        endpoints,
                         idx,
-                        data_channel,
+                        AttemptTransport::Grpc(Arc::new(build_worker_client(
+                            data_channel,
+                            auth.clone(),
+                        ))),
                         auth,
+                        ws_headers,
                     );
                     return Ok(Self {
                         control,
@@ -826,14 +970,7 @@ impl WorkerSession {
     }
 
     pub async fn drain(&self, preempting: bool) -> Result<(), Status> {
-        self.control
-            .send(v2::WorkerMessage {
-                msg: Some(v2::worker_message::Msg::Draining(v2::Draining {
-                    preempting,
-                })),
-            })
-            .await
-            .map_err(|_| Status::unavailable("worker control stream closed"))
+        send_draining(&self.control, preempting).await
     }
 }
 
@@ -902,78 +1039,82 @@ impl DirectWorkerSession {
         preempting: bool,
     ) -> impl std::future::Future<Output = Result<(), Status>> + Send + 'static {
         let control = self.session.control.clone();
-        async move {
-            control
-                .send(v2::WorkerMessage {
-                    msg: Some(v2::worker_message::Msg::Draining(v2::Draining {
-                        preempting,
-                    })),
+        async move { send_draining(&control, preempting).await }
+    }
+}
+
+fn build_worker_client(channel: Channel, auth: BearerAuth) -> WorkerClient<Transport> {
+    WorkerClient::with_interceptor(channel, auth)
+        .max_decoding_message_size(anyserve_proto::MAX_MESSAGE_SIZE)
+        .max_encoding_message_size(anyserve_proto::MAX_MESSAGE_SIZE)
+}
+
+#[derive(Clone)]
+enum AttemptTransport {
+    Grpc(Arc<WorkerClient<Transport>>),
+    HttpWs(Arc<WsEndpoint>),
+}
+
+impl AttemptTransport {
+    async fn open(&self, open: v2::AttemptOpen) -> Result<AttemptLink, Status> {
+        match self {
+            Self::Grpc(inner) => {
+                let (send, requests) = mpsc::channel(SEND_QUEUE);
+                send.send(v2::AttemptUp {
+                    msg: Some(v2::attempt_up::Msg::Open(open)),
                 })
                 .await
-                .map_err(|_| Status::unavailable("worker control stream closed"))
+                .map_err(|_| Status::unavailable("attempt data link closed"))?;
+                let events = (**inner)
+                    .clone()
+                    .attempt(ReceiverStream::new(requests))
+                    .await?
+                    .into_inner();
+                Ok(AttemptLink {
+                    send,
+                    events: RpcStream::Grpc(events),
+                })
+            }
+            Self::HttpWs(ws) => {
+                let (send, events) =
+                    ws_transport::open_worker_attempt(ws, open, SEND_QUEUE).await?;
+                Ok(AttemptLink {
+                    send,
+                    events: RpcStream::Ws(events),
+                })
+            }
         }
     }
 }
 
 #[derive(Clone)]
-enum AttemptTransport {
-    Grpc(WorkerClient<Transport>),
-    HttpWs { ws_base: String, auth: BearerAuth },
+struct AttemptConnector {
+    auth: BearerAuth,
+    ws_headers: WsHeaders,
 }
 
-async fn connect_attempt_transport(endpoint: &str, auth: &BearerAuth) -> Result<AttemptTransport> {
-    if is_ws_endpoint(endpoint) {
-        ws_transport::probe_tcp(endpoint).await?;
-        Ok(AttemptTransport::HttpWs {
-            ws_base: endpoint.trim_end_matches('/').to_owned(),
-            auth: auth.clone(),
-        })
-    } else {
-        let ch = connect_channel(endpoint).await?;
-        let inner = WorkerClient::with_interceptor(ch, auth.clone())
-            .max_decoding_message_size(anyserve_proto::MAX_MESSAGE_SIZE)
-            .max_encoding_message_size(anyserve_proto::MAX_MESSAGE_SIZE);
-        Ok(AttemptTransport::Grpc(inner))
-    }
-}
-
-async fn open_attempt_on(
-    transport: &mut AttemptTransport,
-    open: v2::AttemptOpen,
-) -> Result<AttemptLink, Status> {
-    match transport {
-        AttemptTransport::Grpc(inner) => {
-            let (send, requests) = mpsc::channel(SEND_QUEUE);
-            send.send(v2::AttemptUp {
-                msg: Some(v2::attempt_up::Msg::Open(open)),
-            })
-            .await
-            .map_err(|_| Status::unavailable("attempt data link closed"))?;
-            let events = inner
-                .attempt(ReceiverStream::new(requests))
-                .await?
-                .into_inner();
-            Ok(AttemptLink {
-                send,
-                events: RpcStream::Grpc(events),
-            })
-        }
-        AttemptTransport::HttpWs { ws_base, auth } => {
-            let (send, events) =
-                ws_transport::open_worker_attempt(ws_base, auth, open, SEND_QUEUE).await?;
-            Ok(AttemptLink {
-                send,
-                events: RpcStream::Ws(events),
-            })
+impl AttemptConnector {
+    async fn connect(&self, endpoint: &str) -> Result<AttemptTransport> {
+        if is_ws_endpoint(endpoint) {
+            ws_transport::probe_tcp(endpoint).await?;
+            Ok(AttemptTransport::HttpWs(Arc::new(WsEndpoint::new(
+                endpoint,
+                self.ws_headers.clone(),
+            ))))
+        } else {
+            let ch = connect_channel(endpoint).await?;
+            Ok(AttemptTransport::Grpc(Arc::new(build_worker_client(
+                ch,
+                self.auth.clone(),
+            ))))
         }
     }
 }
 
 #[derive(Clone)]
 pub struct AttemptClient {
-    endpoints: Arc<Vec<String>>,
-    auth: BearerAuth,
-    slot: Arc<Mutex<(usize, AttemptTransport)>>,
+    pool: StickyEndpointPool<AttemptTransport>,
+    connector: Arc<AttemptConnector>,
 }
 
 impl AttemptClient {
@@ -988,52 +1129,26 @@ impl AttemptClient {
     ) -> Result<Self> {
         let endpoints = Arc::new(parse_endpoints(endpoint)?);
         let auth = BearerAuth::with_namespace(token, namespace)?;
-        let mut last_err = None;
-        for (idx, ep) in endpoints.iter().enumerate() {
-            match connect_attempt_transport(ep, &auth).await {
-                Ok(transport) => {
-                    return Ok(Self {
-                        endpoints,
-                        auth,
-                        slot: Arc::new(Mutex::new((idx, transport))),
-                    });
-                }
-                Err(err) => last_err = Some(err),
-            }
-        }
-        Err(last_err.expect("endpoints is non-empty"))
+        let ws_headers = WsHeaders::from_auth(&auth)?;
+        let connector = Arc::new(AttemptConnector { auth, ws_headers });
+        let pool = StickyEndpointPool::connect(endpoints, |ep| {
+            let connector = Arc::clone(&connector);
+            async move { connector.connect(&ep).await }
+        })
+        .await?;
+        Ok(Self { pool, connector })
     }
 
-    fn from_channel_endpoints(
+    fn from_transport(
         endpoints: Arc<Vec<String>>,
         idx: usize,
-        channel: Channel,
+        transport: AttemptTransport,
         auth: BearerAuth,
+        ws_headers: WsHeaders,
     ) -> Self {
-        let inner = WorkerClient::with_interceptor(channel, auth.clone())
-            .max_decoding_message_size(anyserve_proto::MAX_MESSAGE_SIZE)
-            .max_encoding_message_size(anyserve_proto::MAX_MESSAGE_SIZE);
         Self {
-            endpoints,
-            auth,
-            slot: Arc::new(Mutex::new((idx, AttemptTransport::Grpc(inner)))),
-        }
-    }
-
-    fn from_ws_endpoints(
-        endpoints: Arc<Vec<String>>,
-        idx: usize,
-        endpoint: &str,
-        auth: BearerAuth,
-    ) -> Self {
-        let transport = AttemptTransport::HttpWs {
-            ws_base: endpoint.trim_end_matches('/').to_owned(),
-            auth: auth.clone(),
-        };
-        Self {
-            endpoints,
-            auth,
-            slot: Arc::new(Mutex::new((idx, transport))),
+            pool: StickyEndpointPool::from_slot(endpoints, idx, transport),
+            connector: Arc::new(AttemptConnector { auth, ws_headers }),
         }
     }
 
@@ -1048,35 +1163,17 @@ impl AttemptClient {
             generation,
             resume_after_sequence,
         };
-        let (start_idx, mut primary) = self.slot.lock().expect("attempt slot poisoned").clone();
-        let mut last_status = match open_attempt_on(&mut primary, open.clone()).await {
-            Ok(link) => return Ok(link),
-            Err(status) if status.code() == Code::Unavailable && self.endpoints.len() > 1 => status,
-            Err(status) => return Err(status),
-        };
-        let n = self.endpoints.len();
-        for offset in 1..n {
-            let idx = (start_idx + offset) % n;
-            let Ok(mut candidate) =
-                connect_attempt_transport(&self.endpoints[idx], &self.auth).await
-            else {
-                continue;
-            };
-            match open_attempt_on(&mut candidate, open.clone()).await {
-                Ok(link) => {
-                    *self.slot.lock().expect("attempt slot poisoned") = (idx, candidate);
-                    return Ok(link);
-                }
-                Err(status) if status.code() == Code::Unavailable => {
-                    last_status = status;
-                }
-                Err(status) => {
-                    *self.slot.lock().expect("attempt slot poisoned") = (idx, candidate);
-                    return Err(status);
-                }
-            }
-        }
-        Err(last_status)
+        self.pool
+            .call_with(
+                open,
+                Duration::ZERO,
+                |ep| {
+                    let connector = Arc::clone(&self.connector);
+                    async move { connector.connect(&ep).await }
+                },
+                |transport, req| async move { transport.open(req).await },
+            )
+            .await
     }
 }
 

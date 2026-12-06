@@ -1,4 +1,3 @@
-use std::net::{SocketAddr, ToSocketAddrs};
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
@@ -7,9 +6,12 @@ use anyserve_core::gateway_service::GatewayService;
 use anyserve_core::relay::RedisRelay;
 use anyserve_proto::v2::{client_server::ClientServer, worker_server::WorkerServer};
 use clap::Args;
-use tonic::transport::Server;
 use tonic_health::server::health_reporter;
 use tracing::info;
+
+use crate::serve_console::format_host_port;
+use crate::serve_runtime::{grpc_server_builder, resolve_socket_addr, shutdown_signal};
+use crate::{arg_or_env, process_env};
 
 #[derive(Args, Debug)]
 pub(crate) struct GatewayArgs {
@@ -28,29 +30,28 @@ pub(crate) struct GatewayArgs {
     pub(crate) relay_redis_url: Option<String>,
 }
 
-fn bind_addr(host: &str, port: u16) -> Result<SocketAddr> {
-    (host, port)
-        .to_socket_addrs()
-        .with_context(|| format!("resolve gateway address {host}:{port}"))?
-        .next()
-        .ok_or_else(|| anyhow::anyhow!("no gateway address resolved"))
-}
-
 pub(crate) async fn run(args: GatewayArgs) -> Result<()> {
-    let peers = if args.peer_endpoints.is_empty() {
-        std::env::var("ANYSERVE_PEER_ENDPOINTS")
-            .ok()
+    let raw_peers = if args.peer_endpoints.is_empty() {
+        arg_or_env(None, "ANYSERVE_PEER_ENDPOINTS", process_env)
             .map(|value| value.split(',').map(str::to_owned).collect::<Vec<_>>())
-            .filter(|peers| !peers.is_empty())
-            .ok_or_else(|| {
-                anyhow::anyhow!("gateway requires --peer-endpoint or ANYSERVE_PEER_ENDPOINTS")
-            })?
+            .unwrap_or_default()
     } else {
         args.peer_endpoints
     };
-    let relay_url = args
-        .relay_redis_url
-        .or_else(|| std::env::var("ANYSERVE_RELAY_REDIS_URL").ok());
+    let peers: Vec<String> = raw_peers
+        .into_iter()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .collect();
+    anyhow::ensure!(
+        !peers.is_empty(),
+        "gateway requires --peer-endpoint or ANYSERVE_PEER_ENDPOINTS"
+    );
+    let relay_url = arg_or_env(
+        args.relay_redis_url,
+        "ANYSERVE_RELAY_REDIS_URL",
+        process_env,
+    );
     let relay = relay_url
         .as_deref()
         .map(|url| RedisRelay::open(url, "anyserve-relay", 4096))
@@ -59,7 +60,7 @@ pub(crate) async fn run(args: GatewayArgs) -> Result<()> {
         .map(Arc::new);
     let gateway = GatewayService::with_relay(peers, relay)
         .map_err(|status| anyhow::anyhow!(status.message().to_owned()))?;
-    let auth = Arc::new(AuthPolicy::new(args.client_tokens, args.worker_tokens));
+    let auth = AuthPolicy::new(args.client_tokens, args.worker_tokens);
     let (mut health_reporter, health_service) = health_reporter();
     health_reporter
         .set_service_status("", tonic_health::ServingStatus::Serving)
@@ -70,17 +71,14 @@ pub(crate) async fn run(args: GatewayArgs) -> Result<()> {
     health_reporter
         .set_serving::<WorkerServer<GatewayService>>()
         .await;
-    let listener =
-        tokio::net::TcpListener::bind(bind_addr(&args.grpc_host, args.grpc_port)?).await?;
+    let bind = resolve_socket_addr(&format_host_port(&args.grpc_host, args.grpc_port))?;
+    let listener = tokio::net::TcpListener::bind(bind).await?;
     let addr = listener.local_addr()?;
     info!(%addr, "stateless gateway started");
     let incoming = tonic::transport::server::TcpIncoming::from_listener(listener, true, None)
         .map_err(|error| anyhow::anyhow!("configure gateway listener: {error}"))?;
-    let shutdown = async {
-        let _ = tokio::signal::ctrl_c().await;
-    };
-    Server::builder()
-        .layer(AuthLayer::new(auth.as_ref().clone()))
+    grpc_server_builder()
+        .layer(AuthLayer::new(auth))
         .add_service(health_service)
         .add_service(
             ClientServer::new(gateway.clone())
@@ -92,7 +90,9 @@ pub(crate) async fn run(args: GatewayArgs) -> Result<()> {
                 .max_decoding_message_size(anyserve_proto::MAX_MESSAGE_SIZE)
                 .max_encoding_message_size(anyserve_proto::MAX_MESSAGE_SIZE),
         )
-        .serve_with_incoming_shutdown(incoming, shutdown)
+        .serve_with_incoming_shutdown(incoming, async {
+            let _ = shutdown_signal().await;
+        })
         .await
         .context("run stateless gateway")
 }

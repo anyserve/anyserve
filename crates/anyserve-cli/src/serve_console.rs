@@ -20,6 +20,7 @@ use tokio::sync::watch;
 
 use anyserve_core::auth::AuthPolicy;
 use anyserve_core::router::RuntimeRouter;
+#[cfg(test)]
 use anyserve_core::runtime::Runtime;
 
 use crate::serve_config::{RuntimeMode, ServeConsoleConfig};
@@ -60,28 +61,6 @@ pub async fn run_server(
     let listener = tokio::net::TcpListener::bind(addr)
         .await
         .with_context(|| format!("bind console listener {addr}"))?;
-    run_server_with_listener(
-        listener,
-        runtime,
-        config,
-        control_plane,
-        runtime_mode,
-        auth,
-        shutdown,
-    )
-    .await
-}
-
-#[allow(dead_code)]
-pub async fn run_server_with_listener(
-    listener: tokio::net::TcpListener,
-    runtime: Runtime,
-    config: ServeConsoleConfig,
-    control_plane: ControlPlaneMetadata,
-    runtime_mode: RuntimeMode,
-    auth: Arc<AuthPolicy>,
-    shutdown: watch::Receiver<bool>,
-) -> Result<()> {
     run_server_with_router(
         listener,
         RuntimeRouter::single(runtime),
@@ -103,16 +82,12 @@ pub async fn run_server_with_router(
     auth: Arc<AuthPolicy>,
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<()> {
-    let runtime = router
-        .runtime_for_shard(0)
-        .expect("runtime router always contains shard zero");
     let console_listen = listener
         .local_addr()
         .map(|local| local.to_string())
         .unwrap_or(config.listen);
 
     let state = AppState {
-        runtime,
         router,
         auth,
         revocation_sync_ok: control_plane.revocation_sync_ok,

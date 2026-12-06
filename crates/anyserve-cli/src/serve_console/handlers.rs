@@ -6,6 +6,7 @@ use anyserve_core::auth::{AuthPolicy, DEFAULT_NAMESPACE, Principal};
 use anyserve_core::error::{ErrorKind, RuntimeError};
 use anyserve_core::http_ws_service::GRPC_CODE_HEADER;
 use anyserve_core::now_ms;
+use anyserve_core::router::RuntimeRouter;
 use anyserve_core::runtime::api::{JobQuery, JobScan, JobState};
 use axum::body::Body;
 use axum::extract::{Extension, Path, Query, State};
@@ -30,9 +31,9 @@ use super::settings::{
     RuntimeSettingsDto, SettingsLimitsMeta, SettingsResponse, render_server_toml_snippet,
 };
 use super::snapshot::{
-    duration_ms, health_summary, interface_policy_summary, job_detail_response, job_summary,
-    jobs_histogram_summary, journal_stats_summary, worker_rollup, worker_summary,
+    health_summary, job_detail_response, job_summary, worker_rollup, worker_summary,
 };
+use crate::serve_config::{InterfacePolicyDto, duration_ms, nonempty_trimmed};
 
 pub(crate) fn router(state: AppState) -> Router {
     let auth = Arc::clone(&state.auth);
@@ -71,6 +72,17 @@ pub(crate) fn router(state: AppState) -> Router {
     ))
 }
 
+fn ensure_any_active_leader(router: &RuntimeRouter) -> Result<(), ApiError> {
+    if router
+        .runtimes()
+        .iter()
+        .any(|rt| rt.ensure_active_leader().is_ok())
+    {
+        return Ok(());
+    }
+    router.primary().ensure_active_leader().map_err(api_error)
+}
+
 async fn analytics_jobs(
     State(state): State<AppState>,
     Extension(principal): Extension<Principal>,
@@ -80,14 +92,14 @@ async fn analytics_jobs(
     let runtime = namespace
         .as_deref()
         .map(|namespace| state.router.runtime_for_namespace(namespace))
-        .unwrap_or_else(|| state.runtime.clone());
+        .unwrap_or_else(|| state.router.primary());
     let page = runtime
         .scan_job_metadata(JobScan {
             archived: matches!(query.source, AnalyticsSource::Archive),
             from_ms: query.from_ms,
             to_ms: query.to_ms,
             limit: query.limit.unwrap_or(250),
-            cursor: normalize_optional_filter(query.cursor),
+            cursor: nonempty_trimmed(query.cursor),
             namespace,
         })
         .await
@@ -138,7 +150,7 @@ async fn readyz(State(state): State<AppState>) -> Response {
         response
             .headers_mut()
             .insert("retry-after", HeaderValue::from_static("1"));
-        if let Some(leader) = state.runtime.leader_endpoint().await
+        if let Some(leader) = state.router.primary().leader_endpoint().await
             && let Ok(val) = HeaderValue::from_str(&leader)
         {
             response.headers_mut().insert("x-anyserve-leader", val);
@@ -161,7 +173,7 @@ async fn metrics(State(state): State<AppState>) -> impl IntoResponse {
             axum::http::header::CONTENT_TYPE,
             "text/plain; version=0.0.4",
         )],
-        super::metrics::render(&state.runtime, &state.auth, revocation_sync_ok),
+        super::metrics::render(&state.router, &state.auth, revocation_sync_ok),
     )
 }
 
@@ -178,16 +190,19 @@ async fn overview(
     State(state): State<AppState>,
     Extension(principal): Extension<Principal>,
 ) -> Result<Json<OverviewResponse>, ApiError> {
-    state.runtime.ensure_active_leader().map_err(api_error)?;
-    let snapshot = if principal.is_operator {
-        state.router.snapshot()
+    let (snapshot, runtime) = if principal.is_operator {
+        ensure_any_active_leader(&state.router)?;
+        (state.router.snapshot(), state.router.primary())
     } else {
-        state.runtime.snapshot_namespace(&principal.namespace)
+        let runtime = state.router.runtime_for_namespace(&principal.namespace);
+        runtime.ensure_active_leader().map_err(api_error)?;
+        let snapshot = runtime.snapshot_namespace(&principal.namespace);
+        (snapshot, runtime)
     };
     let health = snapshot.health;
     let stats = snapshot.stats;
-    let config = state.runtime.config();
-    let live = state.runtime.live_settings();
+    let config = runtime.config();
+    let live = runtime.live_settings();
 
     let interface_names: BTreeSet<&str> = if principal.is_operator {
         stats
@@ -214,7 +229,7 @@ async fn overview(
                 last_seen_at_ms: current.and_then(|s| s.last_seen_at_ms),
                 policy: principal
                     .is_operator
-                    .then(|| live.interfaces.get(name).map(interface_policy_summary))
+                    .then(|| live.interfaces.get(name).map(InterfacePolicyDto::from))
                     .flatten(),
             }
         })
@@ -298,7 +313,7 @@ async fn overview(
         },
         scope,
         budgets,
-        journal_stats: stats.journal.map(journal_stats_summary),
+        journal_stats: stats.journal,
         queue: QueueSummary {
             queued: stats.queued,
             running: stats.running,
@@ -323,13 +338,13 @@ async fn list_jobs(
     Query(query): Query<JobsQuery>,
 ) -> Result<Json<JobsResponse>, ApiError> {
     let namespace = enforce_namespace(&state.auth, &principal, query.namespace, true)?;
-    let page_token = normalize_optional_filter(query.page_token).or_else(|| {
+    let page_token = nonempty_trimmed(query.page_token).or_else(|| {
         query
             .offset
             .filter(|o| *o > 0)
             .map(|offset| offset.to_string())
     });
-    let search = normalize_optional_filter(query.q);
+    let search = nonempty_trimmed(query.q);
     if search.as_ref().is_some_and(|s| s.len() > 256) {
         return Err(ApiError::bad_request("search query exceeds 256 bytes"));
     }
@@ -348,10 +363,10 @@ async fn list_jobs(
     } else {
         (None, None)
     };
-    let worker_id = normalize_optional_filter(query.worker)
-        .filter(|worker| !worker.eq_ignore_ascii_case("all"));
-    let interface = normalize_optional_filter(query.interface)
-        .filter(|iface| !iface.eq_ignore_ascii_case("all"));
+    let worker_id =
+        nonempty_trimmed(query.worker).filter(|worker| !worker.eq_ignore_ascii_case("all"));
+    let interface =
+        nonempty_trimmed(query.interface).filter(|iface| !iface.eq_ignore_ascii_case("all"));
     if let Some(ref iface) = interface
         && !anyserve_core::runtime::api::is_valid_interface_name(iface)
     {
@@ -363,7 +378,7 @@ async fn list_jobs(
     let runtime = namespace
         .as_deref()
         .map(|namespace| state.router.runtime_for_namespace(namespace))
-        .unwrap_or_else(|| state.runtime.clone());
+        .unwrap_or_else(|| state.router.primary());
     let result = runtime
         .query_jobs(JobQuery {
             states: parse_states(query.states.as_deref())?,
@@ -382,7 +397,7 @@ async fn list_jobs(
         jobs: result.jobs.into_iter().map(job_summary).collect(),
         total: result.total,
         next_page_token: result.next_page_token,
-        histogram: result.histogram.map(jobs_histogram_summary),
+        histogram: result.histogram,
     }))
 }
 
@@ -426,13 +441,19 @@ async fn list_workers(
     State(state): State<AppState>,
     Extension(principal): Extension<Principal>,
 ) -> Result<Json<WorkersResponse>, ApiError> {
-    let runtime = if principal.is_operator {
-        state.runtime.clone()
+    let workers_view: Vec<_> = if principal.is_operator {
+        ensure_any_active_leader(&state.router)?;
+        state
+            .router
+            .runtimes()
+            .iter()
+            .flat_map(|runtime| runtime.list_workers())
+            .collect()
     } else {
-        state.router.runtime_for_namespace(&principal.namespace)
+        let runtime = state.router.runtime_for_namespace(&principal.namespace);
+        runtime.ensure_active_leader().map_err(api_error)?;
+        runtime.list_workers()
     };
-    runtime.ensure_active_leader().map_err(api_error)?;
-    let workers_view = runtime.list_workers();
     let mut live_total = 0usize;
     let mut healthy = 0usize;
     let mut draining = 0usize;
@@ -475,11 +496,28 @@ async fn drain_worker(
     Extension(principal): Extension<Principal>,
     Path(session_id): Path<String>,
 ) -> Result<Json<DrainWorkerResponse>, ApiError> {
-    let scope_ns = (!principal.is_operator).then_some(principal.namespace.as_str());
-    state
-        .runtime
-        .drain_session(scope_ns, &session_id)
-        .map_err(api_error)?;
+    if !principal.is_operator {
+        state
+            .router
+            .runtime_for_namespace(&principal.namespace)
+            .drain_session(Some(&principal.namespace), &session_id)
+            .map_err(api_error)?;
+    } else {
+        let mut last_not_found = None;
+        for runtime in state.router.runtimes().iter() {
+            match runtime.drain_session(None, &session_id) {
+                Ok(()) => {
+                    last_not_found = None;
+                    break;
+                }
+                Err(err) if err.kind == ErrorKind::NotFound => last_not_found = Some(err),
+                Err(err) => return Err(api_error(err)),
+            }
+        }
+        if let Some(err) = last_not_found {
+            return Err(api_error(err));
+        }
+    }
     Ok(Json(DrainWorkerResponse {
         session_id,
         draining: true,
@@ -496,7 +534,8 @@ async fn forget_worker(
         .unwrap_or_else(|| DEFAULT_NAMESPACE.to_owned());
     let scope_ns = (!principal.is_operator).then_some(principal.namespace.as_str());
     state
-        .runtime
+        .router
+        .runtime_for_namespace(&ns)
         .forget_worker(scope_ns, &ns, &worker_id)
         .await
         .map_err(api_error)?;
@@ -508,13 +547,13 @@ async fn forget_worker(
 }
 
 async fn build_settings_response(state: &AppState) -> Result<SettingsResponse, ApiError> {
-    let config = state.runtime.config();
-    let live = state.runtime.live_settings();
-    let baseline = state.runtime.baseline_settings();
+    let primary = state.router.primary();
+    let config = primary.config();
+    let live = primary.live_settings();
+    let baseline = primary.baseline_settings();
     let storage_path = state.settings.path().map(|p| p.display().to_string());
-    let cluster_persisted = state.runtime.supports_cluster_settings();
-    let version = state
-        .runtime
+    let cluster_persisted = primary.supports_cluster_settings();
+    let version = primary
         .cluster_settings_version()
         .await
         .map_err(api_error)?;
@@ -536,7 +575,11 @@ async fn build_settings_response(state: &AppState) -> Result<SettingsResponse, A
 }
 
 async fn get_settings(State(state): State<AppState>) -> Result<Json<SettingsResponse>, ApiError> {
-    state.runtime.ensure_active_leader().map_err(api_error)?;
+    state
+        .router
+        .primary()
+        .ensure_active_leader()
+        .map_err(api_error)?;
     Ok(Json(build_settings_response(&state).await?))
 }
 
@@ -545,58 +588,74 @@ async fn update_settings(
     headers: HeaderMap,
     Json(payload): Json<RuntimeSettingsDto>,
 ) -> Result<Json<SettingsResponse>, ApiError> {
-    state.runtime.ensure_active_leader().map_err(api_error)?;
-    let expected_version = parse_expected_settings_version(&headers)?;
-    let previous = state.runtime.live_settings();
-    let next = payload.into_live();
-    let applied = state
-        .runtime
-        .update_live_settings(next)
-        .map_err(api_error)?;
-    if state.runtime.supports_cluster_settings() {
-        state
-            .runtime
-            .persist_live_settings_if_version(&applied, expected_version)
-            .await
-            .map_err(|error| {
-                let _ = state.runtime.update_live_settings(previous.clone());
-                api_error(error)
-            })?;
-    } else if let Err(err) = state.settings.save(&applied) {
-        return Err(ApiError {
-            status: StatusCode::INTERNAL_SERVER_ERROR,
-            message: format!("settings applied in memory but failed to persist: {err:#}"),
-        });
-    }
-    Ok(Json(build_settings_response(&state).await?))
+    mutate_settings(&state, &headers, Some(payload)).await
 }
 
 async fn reset_settings(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<SettingsResponse>, ApiError> {
-    state.runtime.ensure_active_leader().map_err(api_error)?;
-    let expected_version = parse_expected_settings_version(&headers)?;
-    let previous = state.runtime.live_settings();
-    let _ = state.runtime.reset_live_settings();
-    if state.runtime.supports_cluster_settings() {
-        state
-            .runtime
-            .clear_persisted_live_settings_if_version(expected_version)
-            .await
-            .map_err(|error| {
-                let _ = state.runtime.update_live_settings(previous.clone());
-                api_error(error)
-            })?;
-    } else if let Err(err) = state.settings.remove() {
-        return Err(ApiError {
+    mutate_settings(&state, &headers, None).await
+}
+
+async fn mutate_settings(
+    state: &AppState,
+    headers: &HeaderMap,
+    payload: Option<RuntimeSettingsDto>,
+) -> Result<Json<SettingsResponse>, ApiError> {
+    let primary = state.router.primary();
+    primary.ensure_active_leader().map_err(api_error)?;
+    let expected = parse_expected_settings_version(headers)?;
+    let previous = primary.live_settings();
+    let applied = match payload {
+        Some(dto) => Some(
+            primary
+                .update_live_settings(dto.into_live())
+                .map_err(api_error)?,
+        ),
+        None => {
+            let _ = primary.reset_live_settings();
+            None
+        }
+    };
+    if primary.supports_cluster_settings() {
+        let persisted = match &applied {
+            Some(next) => {
+                primary
+                    .persist_live_settings_if_version(next, expected)
+                    .await
+            }
+            None => {
+                primary
+                    .clear_persisted_live_settings_if_version(expected)
+                    .await
+            }
+        };
+        persisted.map_err(|err| {
+            let _ = primary.update_live_settings(previous);
+            api_error(err)
+        })?;
+    } else if let Some(next) = &applied {
+        state.settings.save(next).map_err(|err| ApiError {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            message: format!("settings applied in memory but failed to persist: {err:#}"),
+        })?;
+    } else {
+        state.settings.remove().map_err(|err| ApiError {
             status: StatusCode::INTERNAL_SERVER_ERROR,
             message: format!(
                 "settings reset in memory but failed to remove override file: {err:#}"
             ),
-        });
+        })?;
     }
-    Ok(Json(build_settings_response(&state).await?))
+    for rt in state.router.runtimes().iter().skip(1) {
+        if let Some(next) = &applied {
+            let _ = rt.update_live_settings(next.clone());
+        } else {
+            let _ = rt.reset_live_settings();
+        }
+    }
+    Ok(Json(build_settings_response(state).await?))
 }
 
 fn parse_expected_settings_version(headers: &HeaderMap) -> Result<Option<u64>, ApiError> {
@@ -674,7 +733,7 @@ fn enforce_namespace(
     requested: Option<String>,
     allow_all_keyword: bool,
 ) -> Result<Option<String>, ApiError> {
-    let normalized = normalize_optional_filter(requested);
+    let normalized = nonempty_trimmed(requested);
     if principal.is_operator {
         return Ok(normalized.filter(|ns| !(allow_all_keyword && ns.eq_ignore_ascii_case("all"))));
     }
@@ -686,13 +745,6 @@ fn enforce_namespace(
         return Err(ApiError::forbidden("token cannot access another namespace"));
     }
     Ok(Some(principal.namespace.clone()))
-}
-
-fn normalize_optional_filter(raw: Option<String>) -> Option<String> {
-    raw.and_then(|value| {
-        let trimmed = value.trim();
-        (!trimmed.is_empty()).then(|| trimmed.to_owned())
-    })
 }
 
 pub(super) fn parse_states(raw: Option<&str>) -> Result<Vec<JobState>, ApiError> {

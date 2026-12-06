@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -25,30 +25,20 @@ pub(crate) enum EntryKind {
     Output,
 }
 
-struct InputEntry {
+struct StoredEntry {
     token: String,
     data: Bytes,
-    sha256: String,
     fetches: u32,
-    max_fetches: u32,
+    max_fetches: Option<u32>,
     in_flight: u32,
     expires_at: Instant,
-}
-
-struct OutputEntry {
-    token: String,
-    data: Bytes,
-    sha256: String,
-    in_flight: u32,
-    expires_at: Instant,
-    seq: u64,
 }
 
 struct StoreInner {
-    inputs: HashMap<TokenDigest, InputEntry>,
-    outputs: HashMap<TokenDigest, OutputEntry>,
+    inputs: HashMap<TokenDigest, StoredEntry>,
+    outputs: HashMap<TokenDigest, StoredEntry>,
+    output_order: VecDeque<TokenDigest>,
     output_bytes: usize,
-    output_seq: u64,
     output_cache_max_bytes: usize,
     max_concurrent_fetches_per_token: u32,
 }
@@ -66,31 +56,78 @@ impl StoreInner {
             }
         });
         self.output_bytes = self.output_bytes.saturating_sub(removed_bytes);
+        self.compact_output_order();
+    }
+
+    fn compact_output_order(&mut self) {
+        if self.outputs.is_empty() {
+            self.output_order.clear();
+            return;
+        }
+        while self
+            .output_order
+            .front()
+            .is_some_and(|key| !self.outputs.contains_key(key))
+        {
+            self.output_order.pop_front();
+        }
+        if self.output_order.len() > self.outputs.len().saturating_mul(2) + 16 {
+            self.output_order
+                .retain(|key| self.outputs.contains_key(key));
+        }
     }
 
     fn evict_oldest_output(&mut self) -> bool {
-        let Some((oldest_key, oldest_len)) = self
-            .outputs
-            .iter()
-            .min_by_key(|(_, entry)| entry.seq)
-            .map(|(k, entry)| (*k, entry.data.len()))
-        else {
-            return false;
-        };
-        if self.outputs.remove(&oldest_key).is_some() {
-            self.output_bytes = self.output_bytes.saturating_sub(oldest_len);
-            true
-        } else {
-            false
+        while let Some(oldest_key) = self.output_order.pop_front() {
+            if let Some(entry) = self.outputs.remove(&oldest_key) {
+                self.output_bytes = self.output_bytes.saturating_sub(entry.data.len());
+                return true;
+            }
         }
+        false
     }
+}
+
+fn checkout_from(
+    map: &mut HashMap<TokenDigest, StoredEntry>,
+    digest: &TokenDigest,
+    token: &str,
+    now: Instant,
+    max_conc: u32,
+    tracked_bytes: Option<&mut usize>,
+) -> Option<Result<Bytes, DirectError>> {
+    let entry = map.get_mut(digest)?;
+    if entry.expires_at <= now {
+        let len = entry.data.len();
+        map.remove(digest);
+        if let Some(bytes) = tracked_bytes {
+            *bytes = bytes.saturating_sub(len);
+        }
+        return Some(Err(DirectError::NotFoundOrExpired));
+    }
+    if !bool::from(entry.token.as_bytes().ct_eq(token.as_bytes())) {
+        return Some(Err(DirectError::NotFoundOrExpired));
+    }
+    if let Some(max) = entry.max_fetches
+        && entry.fetches >= max
+    {
+        return Some(Err(DirectError::FetchLimitExceeded));
+    }
+    if entry.in_flight >= max_conc {
+        return Some(Err(DirectError::ConcurrencyLimitExceeded));
+    }
+    if entry.max_fetches.is_some() {
+        entry.fetches += 1;
+    }
+    entry.in_flight += 1;
+    Some(Ok(entry.data.clone()))
 }
 
 /// Thread-safe, bounded object store shared by a [`super::DirectEndpoint`].
 ///
 /// - Input entries are multi-fetchable across retries up to `max_fetches` and
 ///   revoked immediately when their [`InputLeaseGuard`] drops or TTL expires.
-/// - Output entries live in a bounded LRU cache evicted on capacity overflow,
+/// - Output entries live in a bounded FIFO cache evicted on capacity overflow,
 ///   TTL expiration, or immediately upon peer `ACK`.
 #[derive(Clone)]
 pub struct DirectObjectStore {
@@ -103,8 +140,8 @@ impl DirectObjectStore {
             inner: Arc::new(Mutex::new(StoreInner {
                 inputs: HashMap::new(),
                 outputs: HashMap::new(),
+                output_order: VecDeque::new(),
                 output_bytes: 0,
-                output_seq: 0,
                 output_cache_max_bytes,
                 max_concurrent_fetches_per_token: max_concurrent_fetches_per_token.max(1),
             })),
@@ -116,7 +153,6 @@ impl DirectObjectStore {
     pub fn stage_input(
         &self,
         data: Bytes,
-        sha256: String,
         max_fetches: u32,
         ttl: Duration,
     ) -> (String, InputLeaseGuard) {
@@ -127,12 +163,11 @@ impl DirectObjectStore {
         st.purge_expired(now);
         st.inputs.insert(
             digest,
-            InputEntry {
+            StoredEntry {
                 token: token.clone(),
                 data,
-                sha256,
                 fetches: 0,
-                max_fetches: max_fetches.max(1),
+                max_fetches: Some(max_fetches.max(1)),
                 in_flight: 0,
                 expires_at: now + ttl,
             },
@@ -144,15 +179,10 @@ impl DirectObjectStore {
         (token, guard)
     }
 
-    /// Stages a worker output object into the post-finish bounded LRU cache,
+    /// Stages a worker output object into the post-finish bounded cache,
     /// evicting expired and oldest entries as needed to stay within
     /// `output_cache_max_bytes`.
-    pub fn stage_output(
-        &self,
-        data: Bytes,
-        sha256: String,
-        ttl: Duration,
-    ) -> Result<String, DirectError> {
+    pub fn stage_output(&self, data: Bytes, ttl: Duration) -> Result<String, DirectError> {
         let len = data.len();
         let now = Instant::now();
         let mut st = self.inner.lock().expect("direct store poisoned");
@@ -170,20 +200,19 @@ impl DirectObjectStore {
         }
         let token = generate_token();
         let digest = token_digest(&token);
-        st.output_seq = st.output_seq.wrapping_add(1);
-        let seq = st.output_seq;
         st.output_bytes += len;
         st.outputs.insert(
             digest,
-            OutputEntry {
+            StoredEntry {
                 token: token.clone(),
                 data,
-                sha256,
+                fetches: 0,
+                max_fetches: None,
                 in_flight: 0,
                 expires_at: now + ttl,
-                seq,
             },
         );
+        st.output_order.push_back(digest);
         Ok(token)
     }
 
@@ -195,51 +224,27 @@ impl DirectObjectStore {
         let mut st = self.inner.lock().expect("direct store poisoned");
         let max_conc = st.max_concurrent_fetches_per_token;
 
-        if let Some(entry) = st.inputs.get_mut(&digest) {
-            if entry.expires_at <= now {
-                st.inputs.remove(&digest);
-                return Err(DirectError::NotFoundOrExpired);
-            }
-            if !bool::from(entry.token.as_bytes().ct_eq(token.as_bytes())) {
-                return Err(DirectError::NotFoundOrExpired);
-            }
-            if entry.fetches >= entry.max_fetches {
-                return Err(DirectError::FetchLimitExceeded);
-            }
-            if entry.in_flight >= max_conc {
-                return Err(DirectError::ConcurrencyLimitExceeded);
-            }
-            entry.fetches += 1;
-            entry.in_flight += 1;
-            return Ok(CheckedOutObject {
+        if let Some(res) = checkout_from(&mut st.inputs, &digest, token, now, max_conc, None) {
+            return res.map(|data| CheckedOutObject {
                 store: self.clone(),
                 digest,
                 kind: EntryKind::Input,
-                data: entry.data.clone(),
-                _sha256: entry.sha256.clone(),
+                data,
             });
         }
 
-        if let Some(entry) = st.outputs.get_mut(&digest) {
-            if entry.expires_at <= now {
-                let len = entry.data.len();
-                st.outputs.remove(&digest);
-                st.output_bytes = st.output_bytes.saturating_sub(len);
-                return Err(DirectError::NotFoundOrExpired);
-            }
-            if !bool::from(entry.token.as_bytes().ct_eq(token.as_bytes())) {
-                return Err(DirectError::NotFoundOrExpired);
-            }
-            if entry.in_flight >= max_conc {
-                return Err(DirectError::ConcurrencyLimitExceeded);
-            }
-            entry.in_flight += 1;
-            return Ok(CheckedOutObject {
+        let StoreInner {
+            outputs,
+            output_bytes,
+            ..
+        } = &mut *st;
+        if let Some(res) = checkout_from(outputs, &digest, token, now, max_conc, Some(output_bytes))
+        {
+            return res.map(|data| CheckedOutObject {
                 store: self.clone(),
                 digest,
                 kind: EntryKind::Output,
-                data: entry.data.clone(),
-                _sha256: entry.sha256.clone(),
+                data,
             });
         }
 
@@ -252,6 +257,7 @@ impl DirectObjectStore {
         let mut st = self.inner.lock().expect("direct store poisoned");
         if let Some(entry) = st.outputs.remove(&digest) {
             st.output_bytes = st.output_bytes.saturating_sub(entry.data.len());
+            st.compact_output_order();
             true
         } else {
             false
@@ -272,17 +278,12 @@ impl DirectObjectStore {
 
     fn release_in_flight(&self, digest: TokenDigest, kind: EntryKind) {
         let mut st = self.inner.lock().expect("direct store poisoned");
-        match kind {
-            EntryKind::Input => {
-                if let Some(entry) = st.inputs.get_mut(&digest) {
-                    entry.in_flight = entry.in_flight.saturating_sub(1);
-                }
-            }
-            EntryKind::Output => {
-                if let Some(entry) = st.outputs.get_mut(&digest) {
-                    entry.in_flight = entry.in_flight.saturating_sub(1);
-                }
-            }
+        let map = match kind {
+            EntryKind::Input => &mut st.inputs,
+            EntryKind::Output => &mut st.outputs,
+        };
+        if let Some(entry) = map.get_mut(&digest) {
+            entry.in_flight = entry.in_flight.saturating_sub(1);
         }
     }
 }
@@ -313,7 +314,6 @@ pub(crate) struct CheckedOutObject {
     pub(crate) digest: TokenDigest,
     pub(crate) kind: EntryKind,
     pub(crate) data: Bytes,
-    _sha256: String,
 }
 
 impl Drop for CheckedOutObject {

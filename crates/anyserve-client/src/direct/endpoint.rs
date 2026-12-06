@@ -232,12 +232,9 @@ impl DirectEndpoint {
     ) -> Result<(String, String, u64, InputLeaseGuard), DirectError> {
         let size_bytes = data.len() as u64;
         let sha256 = sha256_hex(&data);
-        let (token, guard) = self.store.stage_input(
-            data,
-            sha256.clone(),
-            max_fetches,
-            self.config.input_token_ttl,
-        );
+        let (token, guard) = self
+            .store
+            .stage_input(data, max_fetches, self.config.input_token_ttl);
         let uri = encode_direct_uri(
             &self.endpoint.addr(),
             &token,
@@ -253,7 +250,7 @@ impl DirectEndpoint {
         let sha256 = sha256_hex(&data);
         let token = self
             .store
-            .stage_output(data, sha256.clone(), self.config.output_cache_ttl)?;
+            .stage_output(data, self.config.output_cache_ttl)?;
         let uri = encode_direct_uri(
             &self.endpoint.addr(),
             &token,
@@ -320,17 +317,15 @@ impl DirectEndpoint {
             }
         };
 
-        let (mut send, mut recv) = tokio::select! {
-            _ = cancel.cancelled() => {
-                conn.close(CANCEL_VARINT_CODE.into(), b"cancelled");
-                return Err(DirectError::Cancelled);
-            }
-            res = tokio::time::timeout(self.config.idle_timeout, conn.open_bi()) => match res {
-                Ok(Ok(pair)) => pair,
-                Ok(Err(e)) => return Err(map_stream_error(e.to_string())),
-                Err(_) => return Err(DirectError::IdleTimeout),
-            }
-        };
+        let (mut send, mut recv) =
+            match io_checked(conn.open_bi(), self.config.idle_timeout, cancel).await {
+                Ok(pair) => pair,
+                Err(err @ DirectError::Cancelled) => {
+                    conn.close(CANCEL_VARINT_CODE.into(), b"cancelled");
+                    return Err(err);
+                }
+                Err(err) => return Err(err),
+            };
 
         let result = self
             .exchange_object(
@@ -405,10 +400,15 @@ impl DirectEndpoint {
         req_buf.extend_from_slice(tok_bytes);
         req_buf.extend_from_slice(&0u64.to_be_bytes()); // offset = 0
 
-        write_all_checked(send, &req_buf, self.config.idle_timeout, cancel).await?;
+        io_checked(send.write_all(&req_buf), self.config.idle_timeout, cancel).await?;
 
         let mut status_buf = [0u8; 1];
-        read_exact_checked(recv, &mut status_buf, self.config.idle_timeout, cancel).await?;
+        io_checked(
+            recv.read_exact(&mut status_buf),
+            self.config.idle_timeout,
+            cancel,
+        )
+        .await?;
         match status_buf[0] {
             STATUS_OK => {}
             STATUS_NOT_FOUND_OR_EXPIRED => return Err(DirectError::NotFoundOrExpired),
@@ -427,7 +427,12 @@ impl DirectEndpoint {
         }
 
         let mut len_buf = [0u8; 8];
-        read_exact_checked(recv, &mut len_buf, self.config.idle_timeout, cancel).await?;
+        io_checked(
+            recv.read_exact(&mut len_buf),
+            self.config.idle_timeout,
+            cancel,
+        )
+        .await?;
         let total_len = u64::from_be_bytes(len_buf);
         if let Some(exp) = expected_size
             && total_len != exp
@@ -444,33 +449,40 @@ impl DirectEndpoint {
             });
         }
 
-        let mut out = Vec::with_capacity(total_len as usize);
+        let target = total_len as usize;
+        let mut out = Vec::with_capacity(target);
         let mut hasher = Sha256::new();
-        let mut chunk = vec![0u8; CHUNK_BYTES];
-        loop {
-            let n = tokio::select! {
-                _ = cancel.cancelled() => return Err(DirectError::Cancelled),
-                res = tokio::time::timeout(self.config.idle_timeout, recv.read(&mut chunk)) => match res {
-                    Ok(Ok(Some(n))) => n,
-                    Ok(Ok(None)) => break,
-                    Ok(Err(e)) => return Err(map_stream_error(e.to_string())),
-                    Err(_) => return Err(DirectError::IdleTimeout),
-                }
-            };
-            if (out.len() as u64).saturating_add(n as u64) > total_len {
-                return Err(DirectError::SizeMismatch {
-                    expected: total_len,
-                    actual: (out.len() as u64).saturating_add(n as u64),
-                });
+        let mut written = 0usize;
+        while written < target {
+            if written == out.len() {
+                out.resize((written + CHUNK_BYTES).min(target), 0);
             }
-            hasher.update(&chunk[..n]);
-            out.extend_from_slice(&chunk[..n]);
+            let Some(n) = io_checked(
+                recv.read(&mut out[written..]),
+                self.config.idle_timeout,
+                cancel,
+            )
+            .await?
+            else {
+                break;
+            };
+            hasher.update(&out[written..written + n]);
+            written += n;
         }
-
-        if out.len() as u64 != total_len {
+        out.truncate(written);
+        if written as u64 != total_len {
             return Err(DirectError::SizeMismatch {
                 expected: total_len,
-                actual: out.len() as u64,
+                actual: written as u64,
+            });
+        }
+        let mut extra = [0u8; 1];
+        if let Some(n) = io_checked(recv.read(&mut extra), self.config.idle_timeout, cancel).await?
+            && n > 0
+        {
+            return Err(DirectError::SizeMismatch {
+                expected: total_len,
+                actual: total_len.saturating_add(n as u64),
             });
         }
 
@@ -485,7 +497,7 @@ impl DirectEndpoint {
         }
 
         // Acknowledge verified receipt so worker post-finish output cache evicts immediately.
-        let _ = write_all_checked(send, &[ACK_VERIFIED], ACK_WAIT_TIMEOUT, cancel).await;
+        let _ = io_checked(send.write_all(&[ACK_VERIFIED]), ACK_WAIT_TIMEOUT, cancel).await;
         let _ = send.finish();
 
         Ok((
@@ -537,6 +549,18 @@ impl LazyDirectEndpoint {
     }
 }
 
+async fn send_status_and_finish(send: &mut SendStream, status: u8) {
+    let _ = send.write_all(&[status]).await;
+    let _ = send.finish();
+}
+
+async fn io_ok<T, E>(
+    fut: impl std::future::Future<Output = Result<T, E>>,
+    timeout: Duration,
+) -> bool {
+    matches!(tokio::time::timeout(timeout, fut).await, Ok(Ok(_)))
+}
+
 async fn serve_connection(
     conn: Connection,
     store: DirectObjectStore,
@@ -544,11 +568,9 @@ async fn serve_connection(
     idle_timeout: Duration,
 ) {
     let stream_sem = Arc::new(Semaphore::new(max_streams));
-    while let Ok((send, recv)) = conn.accept_bi().await {
+    while let Ok((mut send, recv)) = conn.accept_bi().await {
         let Ok(permit) = stream_sem.clone().try_acquire_owned() else {
-            let mut s = send;
-            let _ = s.write_all(&[STATUS_CONCURRENCY_LIMIT_EXCEEDED]).await;
-            let _ = s.finish();
+            send_status_and_finish(&mut send, STATUS_CONCURRENCY_LIMIT_EXCEEDED).await;
             continue;
         };
         let store = store.clone();
@@ -566,68 +588,45 @@ async fn serve_stream(
     idle_timeout: Duration,
 ) {
     let mut head = [0u8; 3];
-    if !matches!(
-        tokio::time::timeout(idle_timeout, recv.read_exact(&mut head)).await,
-        Ok(Ok(()))
-    ) {
+    if !io_ok(recv.read_exact(&mut head), idle_timeout).await {
         return;
     }
     let version = head[0];
     let tok_len = u16::from_be_bytes([head[1], head[2]]) as usize;
     if version != PROTO_VERSION || tok_len == 0 || tok_len > MAX_TOKEN_WIRE_LEN {
-        let _ = send.write_all(&[STATUS_INVALID_REQUEST]).await;
-        let _ = send.finish();
+        send_status_and_finish(&mut send, STATUS_INVALID_REQUEST).await;
         return;
     }
 
     let mut tok_buf = vec![0u8; tok_len];
-    if !matches!(
-        tokio::time::timeout(idle_timeout, recv.read_exact(&mut tok_buf)).await,
-        Ok(Ok(()))
-    ) {
-        return;
-    }
     let mut offset_buf = [0u8; 8];
-    if !matches!(
-        tokio::time::timeout(idle_timeout, recv.read_exact(&mut offset_buf)).await,
-        Ok(Ok(()))
-    ) {
+    if !io_ok(recv.read_exact(&mut tok_buf), idle_timeout).await
+        || !io_ok(recv.read_exact(&mut offset_buf), idle_timeout).await
+    {
         return;
     }
     let Ok(token) = std::str::from_utf8(&tok_buf) else {
-        let _ = send.write_all(&[STATUS_INVALID_REQUEST]).await;
-        let _ = send.finish();
+        send_status_and_finish(&mut send, STATUS_INVALID_REQUEST).await;
         return;
     };
     let offset = u64::from_be_bytes(offset_buf) as usize;
 
     let checked = match store.checkout(token) {
         Ok(obj) => obj,
-        Err(DirectError::NotFoundOrExpired) => {
-            let _ = send.write_all(&[STATUS_NOT_FOUND_OR_EXPIRED]).await;
-            let _ = send.finish();
-            return;
-        }
-        Err(DirectError::FetchLimitExceeded) => {
-            let _ = send.write_all(&[STATUS_FETCH_LIMIT_EXCEEDED]).await;
-            let _ = send.finish();
-            return;
-        }
-        Err(DirectError::ConcurrencyLimitExceeded) => {
-            let _ = send.write_all(&[STATUS_CONCURRENCY_LIMIT_EXCEEDED]).await;
-            let _ = send.finish();
-            return;
-        }
-        Err(_) => {
-            let _ = send.write_all(&[STATUS_INVALID_REQUEST]).await;
-            let _ = send.finish();
+        Err(err) => {
+            let status = match err {
+                DirectError::NotFoundOrExpired => STATUS_NOT_FOUND_OR_EXPIRED,
+                DirectError::FetchLimitExceeded => STATUS_FETCH_LIMIT_EXCEEDED,
+                DirectError::ConcurrencyLimitExceeded => STATUS_CONCURRENCY_LIMIT_EXCEEDED,
+                _ => STATUS_INVALID_REQUEST,
+            };
+            send_status_and_finish(&mut send, status).await;
             return;
         }
     };
 
     if offset > checked.data.len() {
-        let _ = send.write_all(&[STATUS_INVALID_REQUEST]).await;
-        let _ = send.finish();
+        send_status_and_finish(&mut send, STATUS_INVALID_REQUEST).await;
         return;
     }
 
@@ -635,17 +634,11 @@ async fn serve_stream(
     let mut resp_head = [0u8; 9];
     resp_head[0] = STATUS_OK;
     resp_head[1..9].copy_from_slice(&(slice.len() as u64).to_be_bytes());
-    if !matches!(
-        tokio::time::timeout(idle_timeout, send.write_all(&resp_head)).await,
-        Ok(Ok(()))
-    ) {
+    if !io_ok(send.write_all(&resp_head), idle_timeout).await {
         return;
     }
     for chunk in slice.chunks(CHUNK_BYTES) {
-        if !matches!(
-            tokio::time::timeout(idle_timeout, send.write_all(chunk)).await,
-            Ok(Ok(()))
-        ) {
+        if !io_ok(send.write_all(chunk), idle_timeout).await {
             return;
         }
     }
@@ -653,42 +646,21 @@ async fn serve_stream(
 
     if checked.kind == EntryKind::Output {
         let mut ack = [0u8; 1];
-        if matches!(
-            tokio::time::timeout(ACK_WAIT_TIMEOUT, recv.read_exact(&mut ack)).await,
-            Ok(Ok(()))
-        ) && ack[0] == ACK_VERIFIED
-        {
+        if io_ok(recv.read_exact(&mut ack), ACK_WAIT_TIMEOUT).await && ack[0] == ACK_VERIFIED {
             store.ack_output(checked.digest);
         }
     }
 }
 
-async fn write_all_checked(
-    send: &mut SendStream,
-    buf: &[u8],
+async fn io_checked<T, E: std::fmt::Display>(
+    fut: impl std::future::Future<Output = Result<T, E>>,
     timeout: Duration,
     cancel: &DirectCancel,
-) -> Result<(), DirectError> {
+) -> Result<T, DirectError> {
     tokio::select! {
         _ = cancel.cancelled() => Err(DirectError::Cancelled),
-        res = tokio::time::timeout(timeout, send.write_all(buf)) => match res {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(e)) => Err(map_stream_error(e.to_string())),
-            Err(_) => Err(DirectError::IdleTimeout),
-        }
-    }
-}
-
-async fn read_exact_checked(
-    recv: &mut RecvStream,
-    buf: &mut [u8],
-    timeout: Duration,
-    cancel: &DirectCancel,
-) -> Result<(), DirectError> {
-    tokio::select! {
-        _ = cancel.cancelled() => Err(DirectError::Cancelled),
-        res = tokio::time::timeout(timeout, recv.read_exact(buf)) => match res {
-            Ok(Ok(())) => Ok(()),
+        res = tokio::time::timeout(timeout, fut) => match res {
+            Ok(Ok(val)) => Ok(val),
             Ok(Err(e)) => Err(map_stream_error(e.to_string())),
             Err(_) => Err(DirectError::IdleTimeout),
         }

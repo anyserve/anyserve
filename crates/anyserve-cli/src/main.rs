@@ -2,7 +2,7 @@ use std::fmt;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
-use serde_json::{Map, Value};
+use serde::ser::{SerializeMap as _, Serializer as _};
 use tracing::field::{Field, Visit};
 use tracing::{Event, Subscriber};
 use tracing_subscriber::EnvFilter;
@@ -121,42 +121,57 @@ async fn main() -> Result<()> {
     }
 }
 
-#[derive(Default)]
-struct JsonFieldVisitor {
-    fields: Map<String, Value>,
+struct DebugStr<'a>(&'a dyn fmt::Debug);
+
+impl serde::Serialize for DebugStr<'_> {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        s.collect_str(&format_args!("{:?}", self.0))
+    }
 }
 
-impl Visit for JsonFieldVisitor {
-    fn record_str(&mut self, field: &Field, value: &str) {
-        self.fields
-            .insert(field.name().to_owned(), Value::String(value.to_owned()));
-    }
+struct JsonFieldVisitor<M: serde::ser::SerializeMap> {
+    map: M,
+    err: Option<M::Error>,
+    seen: u8,
+}
 
-    fn record_bool(&mut self, field: &Field, value: bool) {
-        self.fields
-            .insert(field.name().to_owned(), Value::Bool(value));
-    }
-
-    fn record_i64(&mut self, field: &Field, value: i64) {
-        self.fields
-            .insert(field.name().to_owned(), Value::Number(value.into()));
-    }
-
-    fn record_u64(&mut self, field: &Field, value: u64) {
-        self.fields
-            .insert(field.name().to_owned(), Value::Number(value.into()));
-    }
-
-    fn record_f64(&mut self, field: &Field, value: f64) {
-        if let Some(n) = serde_json::Number::from_f64(value) {
-            self.fields
-                .insert(field.name().to_owned(), Value::Number(n));
+impl<M: serde::ser::SerializeMap> JsonFieldVisitor<M> {
+    fn entry<T: serde::Serialize + ?Sized>(&mut self, name: &str, value: &T) {
+        if self.err.is_some() {
+            return;
+        }
+        match name {
+            "timestamp" => self.seen |= 1,
+            "level" => self.seen |= 2,
+            "target" => self.seen |= 4,
+            _ => {}
+        }
+        if let Err(err) = self.map.serialize_entry(name, value) {
+            self.err = Some(err);
         }
     }
+}
 
+impl<M: serde::ser::SerializeMap> Visit for JsonFieldVisitor<M> {
+    fn record_str(&mut self, field: &Field, value: &str) {
+        self.entry(field.name(), value);
+    }
+    fn record_bool(&mut self, field: &Field, value: bool) {
+        self.entry(field.name(), &value);
+    }
+    fn record_i64(&mut self, field: &Field, value: i64) {
+        self.entry(field.name(), &value);
+    }
+    fn record_u64(&mut self, field: &Field, value: u64) {
+        self.entry(field.name(), &value);
+    }
+    fn record_f64(&mut self, field: &Field, value: f64) {
+        if value.is_finite() {
+            self.entry(field.name(), &value);
+        }
+    }
     fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
-        self.fields
-            .insert(field.name().to_owned(), Value::String(format!("{value:?}")));
+        self.entry(field.name(), &DebugStr(value));
     }
 }
 
@@ -174,23 +189,32 @@ where
         event: &Event<'_>,
     ) -> fmt::Result {
         let meta = event.metadata();
-        let mut visitor = JsonFieldVisitor::default();
+        let mut buf = Vec::with_capacity(256);
+        let mut ser = serde_json::Serializer::new(&mut buf);
+        let mut visitor = JsonFieldVisitor {
+            map: ser.serialize_map(None).map_err(|_| fmt::Error)?,
+            err: None,
+            seen: 0,
+        };
         event.record(&mut visitor);
-
-        let mut root = Map::new();
-        root.insert(
-            "timestamp".to_owned(),
-            Value::Number(anyserve_core::now_ms().into()),
-        );
-        root.insert(
-            "level".to_owned(),
-            Value::String(meta.level().as_str().to_owned()),
-        );
-        root.insert("target".to_owned(), Value::String(meta.target().to_owned()));
-        // serde_json's `Map` is sorted, so keys print alphabetically; fields override root keys.
-        root.extend(visitor.fields);
-        let encoded = serde_json::to_string(&Value::Object(root)).map_err(|_| fmt::Error)?;
-        writeln!(writer, "{encoded}")
+        if visitor.seen & 1 == 0 {
+            visitor.entry("timestamp", &anyserve_core::now_ms());
+        }
+        if visitor.seen & 2 == 0 {
+            visitor.entry("level", meta.level().as_str());
+        }
+        if visitor.seen & 4 == 0 {
+            visitor.entry("target", meta.target());
+        }
+        if visitor.err.is_some() {
+            return Err(fmt::Error);
+        }
+        visitor.map.end().map_err(|_| fmt::Error)?;
+        writeln!(
+            writer,
+            "{}",
+            std::str::from_utf8(&buf).map_err(|_| fmt::Error)?
+        )
     }
 }
 

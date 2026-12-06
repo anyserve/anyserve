@@ -5,23 +5,22 @@ use std::fmt::Write;
 
 use anyserve_core::auth::AuthPolicy;
 use anyserve_core::now_ms;
-use anyserve_core::runtime::Runtime;
+use anyserve_core::router::RuntimeRouter;
 use anyserve_core::runtime::api::{InterfaceStats, PoolStats};
 
 const MAX_METRIC_SERIES: usize = 100;
 const OTHER_LABEL: &str = "_other";
 
-type PoolKey<'a> = (&'a str, &'a str, &'a str);
-
 pub(super) fn render(
-    runtime: &Runtime,
+    router: &RuntimeRouter,
     auth: &AuthPolicy,
     revocation_sync_ok: Option<bool>,
 ) -> String {
-    let snapshot = runtime.snapshot();
+    let snapshot = router.snapshot();
     let health = snapshot.health;
     let stats = snapshot.stats;
-    let config = runtime.config();
+    let primary = router.primary();
+    let config = primary.config();
     let live_workers = snapshot.workers.healthy;
     let active_leases = snapshot.workers.active_leases;
 
@@ -258,73 +257,61 @@ fn write_header(out: &mut String, name: &str, kind: &str, help: &str) {
     let _ = writeln!(out, "# TYPE {name} {kind}");
 }
 
-fn cap_interfaces(
-    interfaces: &BTreeMap<String, InterfaceStats>,
-) -> (Vec<(&str, &InterfaceStats)>, Option<InterfaceStats>) {
-    if interfaces.len() <= MAX_METRIC_SERIES {
-        return (
-            interfaces.iter().map(|(k, v)| (k.as_str(), v)).collect(),
-            None,
-        );
+fn cap_series<K, V: Default>(
+    map: &BTreeMap<K, V>,
+    is_other: impl Fn(&K) -> bool,
+    merge: impl Fn(&mut V, &V),
+) -> (Vec<(&K, &V)>, Option<V>) {
+    if map.len() <= MAX_METRIC_SERIES {
+        return (map.iter().collect(), None);
     }
     let mut explicit = Vec::with_capacity(MAX_METRIC_SERIES);
-    let mut other: Option<InterfaceStats> = None;
-    for (name, current) in interfaces {
-        if name != OTHER_LABEL && explicit.len() < MAX_METRIC_SERIES {
-            explicit.push((name.as_str(), current));
+    let mut other: Option<V> = None;
+    for (key, value) in map {
+        if !is_other(key) && explicit.len() < MAX_METRIC_SERIES {
+            explicit.push((key, value));
         } else {
-            let acc = other.get_or_insert_with(InterfaceStats::default);
+            merge(other.get_or_insert_with(V::default), value);
+        }
+    }
+    (explicit, other)
+}
+
+fn write_interface_family<T: std::fmt::Display>(
+    out: &mut String,
+    name: &str,
+    help: &str,
+    explicit: &[(&String, &InterfaceStats)],
+    other: Option<&InterfaceStats>,
+    value: impl Fn(&InterfaceStats) -> T,
+) {
+    write_header(out, name, "gauge", help);
+    let mut emit = |iface: &str, stats: &InterfaceStats| {
+        out.push_str(name);
+        out.push_str("{interface=\"");
+        write_escaped(out, iface);
+        let _ = writeln!(out, "\"}} {}", value(stats));
+    };
+    for (iface, stats) in explicit {
+        emit(iface, stats);
+    }
+    if let Some(stats) = other {
+        emit(OTHER_LABEL, stats);
+    }
+}
+
+fn write_interface_families(out: &mut String, interfaces: &BTreeMap<String, InterfaceStats>) {
+    let (explicit, other) = cap_series(
+        interfaces,
+        |name| name == OTHER_LABEL,
+        |acc, current| {
             acc.queued += current.queued;
             acc.running += current.running;
             acc.sessions += current.sessions;
             acc.free_slots += current.free_slots;
             acc.oldest_queued_age_ms = acc.oldest_queued_age_ms.max(current.oldest_queued_age_ms);
-        }
-    }
-    (explicit, other)
-}
-
-fn cap_pools(
-    pools: &BTreeMap<(String, String, String), PoolStats>,
-) -> (Vec<(PoolKey<'_>, &PoolStats)>, Option<PoolStats>) {
-    if pools.len() <= MAX_METRIC_SERIES {
-        return (
-            pools
-                .iter()
-                .map(|((ns, iface, pool), v)| ((ns.as_str(), iface.as_str(), pool.as_str()), v))
-                .collect(),
-            None,
-        );
-    }
-    let mut explicit = Vec::with_capacity(MAX_METRIC_SERIES);
-    let mut other: Option<PoolStats> = None;
-    for ((ns, iface, pool), current) in pools {
-        let is_other = ns == OTHER_LABEL && iface == OTHER_LABEL && pool == OTHER_LABEL;
-        if !is_other && explicit.len() < MAX_METRIC_SERIES {
-            explicit.push(((ns.as_str(), iface.as_str(), pool.as_str()), current));
-        } else {
-            let acc = other.get_or_insert_with(PoolStats::default);
-            acc.sessions += current.sessions;
-            acc.free_slots += current.free_slots;
-            acc.active_leases += current.active_leases;
-            acc.desired_additional_slots += current.desired_additional_slots;
-        }
-    }
-    (explicit, other)
-}
-
-fn write_interface_families(out: &mut String, interfaces: &BTreeMap<String, InterfaceStats>) {
-    let (explicit, other) = cap_interfaces(interfaces);
-    let mut entries: Vec<(String, &InterfaceStats)> =
-        Vec::with_capacity(explicit.len() + usize::from(other.is_some()));
-    for (name, current) in explicit {
-        let mut escaped = String::with_capacity(name.len());
-        write_escaped(&mut escaped, name);
-        entries.push((escaped, current));
-    }
-    if let Some(ref other_stats) = other {
-        entries.push((OTHER_LABEL.to_owned(), other_stats));
-    }
+        },
+    );
 
     write_header(
         out,
@@ -332,139 +319,117 @@ fn write_interface_families(out: &mut String, interfaces: &BTreeMap<String, Inte
         "gauge",
         "Queued or running jobs retained per interface.",
     );
-    for (iface, current) in &entries {
+    let mut emit_jobs = |iface: &str, current: &InterfaceStats| {
         for (state, count) in [("queued", current.queued), ("running", current.running)] {
-            let _ = writeln!(
-                out,
-                "anyserve_interface_jobs{{interface=\"{iface}\",state=\"{state}\"}} {count}"
-            );
+            out.push_str("anyserve_interface_jobs{interface=\"");
+            write_escaped(out, iface);
+            let _ = writeln!(out, "\",state=\"{state}\"}} {count}");
         }
+    };
+    for (iface, current) in &explicit {
+        emit_jobs(iface, current);
+    }
+    if let Some(ref other_stats) = other {
+        emit_jobs(OTHER_LABEL, other_stats);
     }
 
-    write_header(
+    write_interface_family(
         out,
         "anyserve_interface_oldest_queue_age_seconds",
-        "gauge",
         "Age in seconds of the oldest queued job per interface.",
+        &explicit,
+        other.as_ref(),
+        |s| s.oldest_queued_age_ms as f64 / 1000.0,
     );
-    for (iface, current) in &entries {
-        let _ = writeln!(
-            out,
-            "anyserve_interface_oldest_queue_age_seconds{{interface=\"{iface}\"}} {}",
-            current.oldest_queued_age_ms as f64 / 1000.0
-        );
-    }
-
-    write_header(
+    write_interface_family(
         out,
         "anyserve_interface_sessions",
-        "gauge",
         "Retained sessions, including reconnect grace.",
+        &explicit,
+        other.as_ref(),
+        |s| s.sessions,
     );
-    for (iface, current) in &entries {
-        let _ = writeln!(
-            out,
-            "anyserve_interface_sessions{{interface=\"{iface}\"}} {}",
-            current.sessions
-        );
-    }
-
-    write_header(
+    write_interface_family(
         out,
         "anyserve_interface_free_slots",
-        "gauge",
         "Available execution slots per interface after credits and concurrency limits.",
+        &explicit,
+        other.as_ref(),
+        |s| s.free_slots,
     );
-    for (iface, current) in &entries {
-        let _ = writeln!(
-            out,
-            "anyserve_interface_free_slots{{interface=\"{iface}\"}} {}",
-            current.free_slots
-        );
-    }
 }
 
-fn format_pool_labels(namespace: &str, interface: &str, pool: &str) -> String {
-    let mut labels = String::with_capacity(namespace.len() + interface.len() + pool.len() + 36);
-    labels.push_str("namespace=\"");
-    write_escaped(&mut labels, namespace);
-    labels.push_str("\",interface=\"");
-    write_escaped(&mut labels, interface);
-    labels.push_str("\",pool=\"");
-    write_escaped(&mut labels, pool);
-    labels.push('"');
-    labels
+fn write_pool_family<T: std::fmt::Display>(
+    out: &mut String,
+    name: &str,
+    help: &str,
+    explicit: &[(&(String, String, String), &PoolStats)],
+    other: Option<&PoolStats>,
+    value: impl Fn(&PoolStats) -> T,
+) {
+    write_header(out, name, "gauge", help);
+    let mut emit = |ns: &str, iface: &str, pool: &str, stats: &PoolStats| {
+        out.push_str(name);
+        out.push_str("{namespace=\"");
+        write_escaped(out, ns);
+        out.push_str("\",interface=\"");
+        write_escaped(out, iface);
+        out.push_str("\",pool=\"");
+        write_escaped(out, pool);
+        let _ = writeln!(out, "\"}} {}", value(stats));
+    };
+    for ((ns, iface, pool), stats) in explicit {
+        emit(ns, iface, pool, stats);
+    }
+    if let Some(stats) = other {
+        emit(OTHER_LABEL, OTHER_LABEL, OTHER_LABEL, stats);
+    }
 }
 
 fn write_pool_families(out: &mut String, pools: &BTreeMap<(String, String, String), PoolStats>) {
-    let (explicit, other) = cap_pools(pools);
-    let mut entries: Vec<(String, &PoolStats)> =
-        Vec::with_capacity(explicit.len() + usize::from(other.is_some()));
-    for ((ns, iface, pool), current) in explicit {
-        entries.push((format_pool_labels(ns, iface, pool), current));
-    }
-    if let Some(ref other_stats) = other {
-        entries.push((
-            format_pool_labels(OTHER_LABEL, OTHER_LABEL, OTHER_LABEL),
-            other_stats,
-        ));
-    }
+    let (explicit, other) = cap_series(
+        pools,
+        |(ns, iface, pool)| ns == OTHER_LABEL && iface == OTHER_LABEL && pool == OTHER_LABEL,
+        |acc, current| {
+            acc.sessions += current.sessions;
+            acc.free_slots += current.free_slots;
+            acc.active_leases += current.active_leases;
+            acc.desired_additional_slots += current.desired_additional_slots;
+        },
+    );
 
-    write_header(
+    write_pool_family(
         out,
         "anyserve_pool_sessions",
-        "gauge",
         "Retained worker sessions per namespace, interface, and pool.",
+        &explicit,
+        other.as_ref(),
+        |s| s.sessions,
     );
-    for (labels, current) in &entries {
-        let _ = writeln!(
-            out,
-            "anyserve_pool_sessions{{{labels}}} {}",
-            current.sessions
-        );
-    }
-
-    write_header(
+    write_pool_family(
         out,
         "anyserve_pool_free_slots",
-        "gauge",
         "Available execution slots per namespace, interface, and pool.",
+        &explicit,
+        other.as_ref(),
+        |s| s.free_slots,
     );
-    for (labels, current) in &entries {
-        let _ = writeln!(
-            out,
-            "anyserve_pool_free_slots{{{labels}}} {}",
-            current.free_slots
-        );
-    }
-
-    write_header(
+    write_pool_family(
         out,
         "anyserve_pool_active_leases",
-        "gauge",
         "Active execution leases per namespace, interface, and pool.",
+        &explicit,
+        other.as_ref(),
+        |s| s.active_leases,
     );
-    for (labels, current) in &entries {
-        let _ = writeln!(
-            out,
-            "anyserve_pool_active_leases{{{labels}}} {}",
-            current.active_leases
-        );
-    }
-
-    write_header(
+    write_pool_family(
         out,
         "anyserve_pool_desired_additional_slots",
-        "gauge",
         "Additional worker slots needed for queued demand per pool.",
+        &explicit,
+        other.as_ref(),
+        |s| s.desired_additional_slots,
     );
-    for (labels, current) in &entries {
-        let _ = writeln!(
-            out,
-            "anyserve_pool_desired_additional_slots{{{labels}}} {}",
-            current.desired_additional_slots
-        );
-    }
 }
 
 fn write_escaped(out: &mut String, value: &str) {

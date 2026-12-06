@@ -1,5 +1,4 @@
 use std::net::{SocketAddr, ToSocketAddrs};
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -21,6 +20,7 @@ use tracing::{info, warn};
 
 use crate::serve_config::{
     AuthRevocationConfig, AutoTokens, GrpcConfig, ResolvedServeConfig, ServeOverrides,
+    nonempty_trimmed, sqlite_sibling_path,
 };
 use crate::serve_console::{ControlPlaneMetadata, format_host_port};
 
@@ -33,52 +33,8 @@ const REVOCATION_MAX_BACKOFF: Duration = Duration::from_secs(30);
 
 #[derive(Args, Debug)]
 pub(crate) struct ServeArgs {
-    #[arg(long = "config", value_name = "PATH")]
-    config: Option<PathBuf>,
-    #[arg(long = "grpc-host")]
-    grpc_host: Option<String>,
-    #[arg(long = "grpc-port")]
-    grpc_port: Option<u16>,
-    #[arg(
-        long = "grpc-tls-enabled",
-        num_args = 0..=1,
-        default_missing_value = "true"
-    )]
-    grpc_tls_enabled: Option<bool>,
-    #[arg(long = "grpc-cert-file")]
-    grpc_cert_file: Option<String>,
-    #[arg(long = "grpc-key-file")]
-    grpc_key_file: Option<String>,
-    /// Disable the gRPC listener (requires --console-listen or [console] in config).
-    #[arg(long = "no-grpc")]
-    no_grpc: bool,
-    /// Disable durable jobs and keep the runtime entirely in memory.
-    #[arg(long, conflicts_with = "journal_path")]
-    ephemeral: bool,
-    /// SQLite recovery journal (default: .anyserve/journal.sqlite).
-    #[arg(long = "journal", value_name = "PATH")]
-    journal_path: Option<PathBuf>,
-    /// Maximum SQLite journal size in bytes (ANYSERVE_JOURNAL_MAX_BYTES / [journal].max_bytes).
-    #[arg(long = "journal-max-bytes", value_name = "BYTES")]
-    journal_max_bytes: Option<u64>,
-    /// Approximate process memory limit in MiB used to scale byte budgets automatically.
-    #[arg(long = "memory-limit", value_name = "MB")]
-    memory_limit_mb: Option<u64>,
-    /// Enable and bind the HTTP console / management API listener (e.g. 127.0.0.1:3001).
-    #[arg(long = "console-listen", value_name = "ADDR")]
-    console_listen: Option<String>,
-    /// Public endpoint URL advertised to clients and workers (overrides [console].public_endpoint and ANYSERVE_PUBLIC_ENDPOINT).
-    #[arg(long = "public-endpoint", value_name = "URL")]
-    public_endpoint: Option<String>,
-    /// Static client bearer token (repeatable; comma-separated values are split).
-    #[arg(long = "client-token", value_name = "TOKEN")]
-    client_tokens: Vec<String>,
-    /// Static worker bearer token (repeatable; comma-separated values are split).
-    #[arg(long = "worker-token", value_name = "TOKEN")]
-    worker_tokens: Vec<String>,
-    /// Generate (or reload from <journal_dir>/tokens.env) random client and worker tokens when no auth is configured.
-    #[arg(long = "auto-token")]
-    auto_token: bool,
+    #[command(flatten)]
+    pub(crate) overrides: ServeOverrides,
     /// Number of PostgreSQL virtual shards to host in this control-plane process.
     #[arg(long = "shards", value_name = "COUNT")]
     shards: Option<u32>,
@@ -299,6 +255,22 @@ async fn load_grpc_tls_config(config: &GrpcConfig) -> Result<Option<ServerTlsCon
     Ok(Some(ServerTlsConfig::new().identity(identity)))
 }
 
+async fn bind_listener(
+    addr: Option<SocketAddr>,
+    label: &str,
+) -> Result<Option<(tokio::net::TcpListener, SocketAddr)>> {
+    let Some(addr) = addr else {
+        return Ok(None);
+    };
+    let listener = tokio::net::TcpListener::bind(addr)
+        .await
+        .with_context(|| format!("bind {label} listener {addr}"))?;
+    let bound = listener
+        .local_addr()
+        .with_context(|| format!("read bound {label} address"))?;
+    Ok(Some((listener, bound)))
+}
+
 async fn bind_listeners(
     grpc_addr: Option<SocketAddr>,
     console_addr: Option<SocketAddr>,
@@ -306,62 +278,26 @@ async fn bind_listeners(
     Option<(tokio::net::TcpListener, SocketAddr)>,
     Option<(tokio::net::TcpListener, SocketAddr)>,
 )> {
-    let grpc = match grpc_addr {
-        Some(addr) => {
-            let listener = tokio::net::TcpListener::bind(addr)
-                .await
-                .with_context(|| format!("bind gRPC listener {addr}"))?;
-            let bound = listener.local_addr().context("read bound gRPC address")?;
-            Some((listener, bound))
-        }
-        None => None,
-    };
-    let console = match console_addr {
-        Some(addr) => {
-            let listener = tokio::net::TcpListener::bind(addr)
-                .await
-                .with_context(|| format!("bind console listener {addr}"))?;
-            let bound = listener
-                .local_addr()
-                .context("read bound console address")?;
-            Some((listener, bound))
-        }
-        None => None,
-    };
-    Ok((grpc, console))
+    Ok((
+        bind_listener(grpc_addr, "gRPC").await?,
+        bind_listener(console_addr, "console").await?,
+    ))
 }
 
 pub(crate) async fn run(args: ServeArgs, json_logs: bool) -> Result<()> {
     let requested_shards = args.shards;
-    let config = ResolvedServeConfig::load(ServeOverrides {
-        config: args.config,
-        grpc_host: args.grpc_host,
-        grpc_port: args.grpc_port,
-        grpc_tls_enabled: args.grpc_tls_enabled,
-        grpc_cert_file: args.grpc_cert_file,
-        grpc_key_file: args.grpc_key_file,
-        no_grpc: args.no_grpc,
-        ephemeral: args.ephemeral,
-        journal_path: args.journal_path,
-        journal_max_bytes: args.journal_max_bytes,
-        memory_limit_mb: args.memory_limit_mb,
-        console_listen: args.console_listen,
-        public_endpoint: args.public_endpoint,
-        client_tokens: args.client_tokens,
-        worker_tokens: args.worker_tokens,
-        auto_token: args.auto_token,
-    })?;
+    let config = ResolvedServeConfig::load(args.overrides)?;
     validate_listeners(&config)?;
 
     let grpc_addr = config
         .grpc
         .enabled
-        .then(|| socket_addr(&config.grpc.host, config.grpc.port))
+        .then(|| resolve_socket_addr(&format_host_port(&config.grpc.host, config.grpc.port)))
         .transpose()?;
     let console_addr = config
         .console
         .as_ref()
-        .map(|console| socket_addr_from_bind(&console.listen))
+        .map(|console| resolve_socket_addr(&console.listen))
         .transpose()?;
     let grpc_tls = if config.grpc.enabled {
         load_grpc_tls_config(&config.grpc).await?
@@ -369,18 +305,8 @@ pub(crate) async fn run(args: ServeArgs, json_logs: bool) -> Result<()> {
         None
     };
 
-    let settings_path = config
-        .runtime
-        .journal
-        .as_ref()
-        .filter(|j| j.postgres.is_none() && j.cloudflare.is_none())
-        .map(|j| {
-            j.path
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or_else(|| std::path::Path::new("."))
-                .join("runtime-settings.json")
-        });
+    let settings_path =
+        sqlite_sibling_path(config.runtime.journal.as_ref(), "runtime-settings.json");
 
     let mut runtime_config = config.runtime.clone();
     if let Some(pg) = runtime_config
@@ -389,10 +315,7 @@ pub(crate) async fn run(args: ServeArgs, json_logs: bool) -> Result<()> {
         .and_then(|j| j.postgres.as_mut())
         && pg.advertise_endpoint.is_none()
     {
-        pg.advertise_endpoint = std::env::var("ANYSERVE_ADVERTISE_ENDPOINT")
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
+        pg.advertise_endpoint = nonempty_trimmed(std::env::var("ANYSERVE_ADVERTISE_ENDPOINT").ok())
             .or_else(|| {
                 config
                     .console
@@ -463,9 +386,7 @@ pub(crate) async fn run(args: ServeArgs, json_logs: bool) -> Result<()> {
     }
     let router = RuntimeRouter::new(runtimes, shard_count)
         .context("build namespace shard runtime router")?;
-    let runtime = router
-        .runtime_for_shard(0)
-        .expect("router always has shard zero");
+    let runtime = router.primary();
     if let Some(ref path) = settings_path {
         match crate::serve_console::settings::SettingsStore::load_file(path) {
             Ok(Some(saved)) => match runtime.update_live_settings(saved) {
@@ -517,17 +438,17 @@ pub(crate) async fn run(args: ServeArgs, json_logs: bool) -> Result<()> {
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
 
-    let supervisor_handle = tokio::runtime::Handle::current();
-    let supervisor_router = router.clone();
-    let supervisor_config = runtime_config.clone();
-    let supervisor_shutdown = shutdown_tx.subscribe();
-    let supervisor_task = tokio::task::spawn_blocking(move || {
-        supervisor_handle.block_on(supervise_shards(
-            supervisor_router,
-            supervisor_config,
+    let has_leased_journal = runtime_config
+        .journal
+        .as_ref()
+        .is_some_and(|j| j.postgres.is_some() || j.cloudflare.is_some());
+    let supervisor_task = has_leased_journal.then(|| {
+        tokio::spawn(supervise_shards(
+            router.clone(),
+            runtime_config.clone(),
             shard_count,
-            supervisor_shutdown,
-        ));
+            shutdown_tx.subscribe(),
+        ))
     });
     let rebalance_task = runtime_config
         .journal
@@ -544,26 +465,28 @@ pub(crate) async fn run(args: ServeArgs, json_logs: bool) -> Result<()> {
                 shutdown_tx.subscribe(),
             )))
         });
-    let settings_sync_router = router.clone();
-    let mut settings_sync_shutdown = shutdown_tx.subscribe();
-    let settings_sync_task = tokio::spawn(async move {
-        let mut interval = tokio::time::interval(Duration::from_secs(2));
-        loop {
-            tokio::select! {
-                _ = interval.tick() => {
-                    for runtime in settings_sync_router.runtimes().iter() {
-                        if let Err(error) = runtime.refresh_persisted_live_settings().await {
-                            warn!(error = %error, "persisted settings refresh failed");
+    let settings_sync_task = router.primary().supports_cluster_settings().then(|| {
+        let settings_sync_router = router.clone();
+        let mut settings_sync_shutdown = shutdown_tx.subscribe();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(2));
+            loop {
+                tokio::select! {
+                    _ = interval.tick() => {
+                        for runtime in settings_sync_router.runtimes().iter() {
+                            if let Err(error) = runtime.refresh_persisted_live_settings().await {
+                                warn!(error = %error, "persisted settings refresh failed");
+                            }
+                        }
+                    }
+                    changed = settings_sync_shutdown.changed() => {
+                        if changed.is_err() || *settings_sync_shutdown.borrow() {
+                            break;
                         }
                     }
                 }
-                changed = settings_sync_shutdown.changed() => {
-                    if changed.is_err() || *settings_sync_shutdown.borrow() {
-                        break;
-                    }
-                }
             }
-        }
+        })
     });
 
     // Run one bounded startup revocation sync before serving traffic to close
@@ -703,11 +626,15 @@ pub(crate) async fn run(args: ServeArgs, json_logs: bool) -> Result<()> {
     }
     // 3. Stop shard supervisors before the final runtime snapshot so a
     // replacement cannot appear after shutdown has begun.
-    let _ = tokio::time::timeout(Duration::from_secs(2), supervisor_task).await;
+    if let Some(supervisor_task) = supervisor_task {
+        let _ = tokio::time::timeout(Duration::from_secs(2), supervisor_task).await;
+    }
     if let Some(rebalance_task) = rebalance_task {
         rebalance_task.abort();
     }
-    settings_sync_task.abort();
+    if let Some(settings_sync_task) = settings_sync_task {
+        settings_sync_task.abort();
+    }
     // 4. Flush pending journal commits and relinquish scheduler_lease cleanly.
     router.shutdown().await;
     if let Some(error) = failure {
@@ -784,25 +711,6 @@ async fn poll_revocations_once_all(
     router: &RuntimeRouter,
     sync_ok: &AtomicBool,
 ) -> Result<(), String> {
-    let runtime = router
-        .runtime_for_shard(0)
-        .expect("runtime router always contains shard zero");
-    let result = poll_revocations_once(client, cfg, auth, &runtime, sync_ok).await;
-    if result.is_ok() {
-        for runtime in router.runtimes().iter() {
-            runtime.disconnect_revoked_and_expired_sessions(auth);
-        }
-    }
-    result
-}
-
-async fn poll_revocations_once(
-    client: &reqwest::Client,
-    cfg: &AuthRevocationConfig,
-    auth: &AuthPolicy,
-    runtime: &Runtime,
-    sync_ok: &AtomicBool,
-) -> Result<(), String> {
     let since_version = auth.revocation_version();
     let mut bearers = vec![cfg.bearer_token.clone()];
     for candidate in auth.revocation_bearers() {
@@ -855,11 +763,13 @@ async fn poll_revocations_once(
     }
 
     sync_ok.store(result.is_ok(), Ordering::Relaxed);
-    runtime.disconnect_revoked_and_expired_sessions(auth);
+    for runtime in router.runtimes().iter() {
+        runtime.disconnect_revoked_and_expired_sessions(auth);
+    }
     result
 }
 
-async fn shutdown_signal() -> Result<()> {
+pub(crate) async fn shutdown_signal() -> Result<()> {
     #[cfg(unix)]
     {
         let mut terminate =
@@ -953,7 +863,7 @@ async fn rebalance_once(
             .await?;
     let rows = sqlx::query(
         "SELECT shard_id, COALESCE(advertise_endpoint, holder_id) AS owner,
-                EXTRACT(EPOCH FROM acquired_at)::bigint AS acquired_at_ms
+                (EXTRACT(EPOCH FROM acquired_at) * 1000)::bigint AS acquired_at_ms
          FROM scheduler_lease ORDER BY shard_id",
     )
     .fetch_all(pool)
@@ -1024,7 +934,16 @@ async fn supervise_shard(
                     {
                         postgres.shard_id = shard_id;
                     }
-                    match Runtime::start(config).await {
+                    // `Runtime::start`'s sqlx future hits rustc's HRTB `Send` check under `tokio::spawn`;
+                    // run only the rare restart via `spawn_blocking` so idle supervision uses zero OS threads.
+                    let handle = tokio::runtime::Handle::current();
+                    let started = tokio::task::spawn_blocking(move || {
+                        handle.block_on(Runtime::start(config))
+                    })
+                    .await
+                    .map_err(anyhow::Error::from)
+                    .and_then(|res| res);
+                    match started {
                         Ok(replacement) => {
                             if *shutdown.borrow() {
                                 replacement.shutdown().await;
@@ -1080,27 +999,30 @@ async fn supervise_shards(
 }
 
 async fn set_grpc_health(reporter: &mut tonic_health::server::HealthReporter, serving: bool) {
+    use tonic::server::NamedService;
     let status = if serving {
         tonic_health::ServingStatus::Serving
     } else {
         tonic_health::ServingStatus::NotServing
     };
-    reporter.set_service_status("", status).await;
-    if serving {
-        reporter
-            .set_serving::<ClientServer<ClientGrpcService>>()
-            .await;
-        reporter
-            .set_serving::<WorkerServer<WorkerGrpcService>>()
-            .await;
-    } else {
-        reporter
-            .set_not_serving::<ClientServer<ClientGrpcService>>()
-            .await;
-        reporter
-            .set_not_serving::<WorkerServer<WorkerGrpcService>>()
-            .await;
+    for svc in [
+        "",
+        ClientServer::<ClientGrpcService>::NAME,
+        WorkerServer::<WorkerGrpcService>::NAME,
+    ] {
+        reporter.set_service_status(svc, status).await;
     }
+}
+
+pub(crate) fn grpc_server_builder() -> Server {
+    Server::builder()
+        .tcp_nodelay(true)
+        .initial_stream_window_size(Some(4 * 1024 * 1024))
+        .initial_connection_window_size(Some(32 * 1024 * 1024))
+        .http2_keepalive_interval(Some(Duration::from_secs(20)))
+        // A draining worker cancels its attempt streams at once; the
+        // default rapid-reset guard (20) would drop the whole connection.
+        .http2_max_pending_accept_reset_streams(Some(MAX_PENDING_RESET_STREAMS))
 }
 
 async fn run_grpc_server_with_router(
@@ -1110,7 +1032,7 @@ async fn run_grpc_server_with_router(
     auth: AuthPolicy,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> Result<()> {
-    let mut builder = Server::builder();
+    let mut builder = grpc_server_builder();
     if let Some(tls_cfg) = tls_config {
         builder = builder.tls_config(tls_cfg).context("configure grpc tls")?;
     }
@@ -1122,15 +1044,21 @@ async fn run_grpc_server_with_router(
         .max_encoding_message_size(anyserve_proto::MAX_MESSAGE_SIZE);
     let worker_service = WorkerGrpcService::server_from_router(router.clone());
     let (mut health_reporter, health_service) = tonic_health::server::health_reporter();
-    set_grpc_health(&mut health_reporter, router.any_ready_leader()).await;
+    let initial_serving = router.any_ready_leader();
+    set_grpc_health(&mut health_reporter, initial_serving).await;
     let health_router = router.clone();
     let mut health_shutdown = shutdown.clone();
     let health_watch = tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_millis(200));
+        let mut last_serving = Some(initial_serving);
         loop {
             tokio::select! {
                 _ = interval.tick() => {
-                    set_grpc_health(&mut health_reporter, health_router.any_ready_leader()).await;
+                    let serving = health_router.any_ready_leader();
+                    if last_serving != Some(serving) {
+                        set_grpc_health(&mut health_reporter, serving).await;
+                        last_serving = Some(serving);
+                    }
                 }
                 changed = health_shutdown.changed() => {
                     if changed.is_err() || *health_shutdown.borrow() {
@@ -1142,13 +1070,6 @@ async fn run_grpc_server_with_router(
     });
 
     builder
-        .tcp_nodelay(true)
-        .initial_stream_window_size(Some(4 * 1024 * 1024))
-        .initial_connection_window_size(Some(32 * 1024 * 1024))
-        .http2_keepalive_interval(Some(Duration::from_secs(20)))
-        // A draining worker cancels its attempt streams at once; the
-        // default rapid-reset guard (20) would drop the whole connection.
-        .http2_max_pending_accept_reset_streams(Some(MAX_PENDING_RESET_STREAMS))
         .layer(AuthLayer::new(auth))
         .add_service(health_service)
         .add_service(client_service)
@@ -1161,576 +1082,10 @@ async fn run_grpc_server_with_router(
         .context("run grpc server")
 }
 
-fn socket_addr(host: &str, port: u16) -> Result<SocketAddr> {
-    let mut addrs = (host, port)
+pub(crate) fn resolve_socket_addr(value: &str) -> Result<SocketAddr> {
+    value
         .to_socket_addrs()
-        .with_context(|| format!("resolve socket address {host}:{port}"))?;
-    addrs
-        .next()
-        .ok_or_else(|| anyhow::anyhow!("no socket addresses resolved for {host}:{port}"))
-}
-
-fn socket_addr_from_bind(value: &str) -> Result<SocketAddr> {
-    let mut addrs = value
-        .to_socket_addrs()
-        .with_context(|| format!("resolve socket address {value}"))?;
-    addrs
+        .with_context(|| format!("resolve socket address {value}"))?
         .next()
         .ok_or_else(|| anyhow::anyhow!("no socket addresses resolved for {value}"))
-}
-
-#[cfg(test)]
-mod grpc_toggle_tests {
-    use super::*;
-    use crate::serve_config::ServeConsoleConfig;
-    use crate::test_support::Server as TestServer;
-    use anyserve_client::execution::{WorkerSession, v2};
-    use anyserve_core::auth::{SignedTokenClaims, internal_revocation_bearer, sign_token};
-    use anyserve_core::runtime::api::RuntimeConfig;
-    use axum::http::{HeaderMap, StatusCode};
-    use axum::routing::get;
-    use axum::{Json, Router};
-    use clap::Parser;
-    use std::sync::Mutex;
-
-    #[derive(Parser)]
-    struct TestServeCli {
-        #[command(flatten)]
-        serve: ServeArgs,
-    }
-
-    #[test]
-    fn disabling_grpc_requires_console_server() {
-        let mut cfg = ResolvedServeConfig::load(ServeOverrides::default()).unwrap();
-        assert!(validate_listeners(&cfg).is_ok());
-
-        cfg.grpc.enabled = false;
-        cfg.console = None;
-        assert!(validate_listeners(&cfg).is_err());
-
-        cfg.console = Some(ServeConsoleConfig {
-            listen: "127.0.0.1:3001".into(),
-            allowed_origins: Vec::new(),
-            public_endpoint: Some("wss://anyserve.example.com".into()),
-            auth_portal_url: None,
-        });
-        assert!(validate_listeners(&cfg).is_ok());
-    }
-
-    #[test]
-    fn no_grpc_override_requires_console_listener() {
-        let without_console = ResolvedServeConfig::load_with_env(
-            ServeOverrides {
-                no_grpc: true,
-                ..Default::default()
-            },
-            |_| None,
-        )
-        .unwrap();
-        assert!(!without_console.grpc.enabled);
-        assert!(validate_listeners(&without_console).is_err());
-
-        let with_console = ResolvedServeConfig::load_with_env(
-            ServeOverrides {
-                no_grpc: true,
-                console_listen: Some("127.0.0.1:3001".into()),
-                ..Default::default()
-            },
-            |_| None,
-        )
-        .unwrap();
-        assert!(!with_console.grpc.enabled);
-        assert!(validate_listeners(&with_console).is_ok());
-    }
-
-    #[test]
-    fn serve_args_parse_zero_config_flags() {
-        let parsed = TestServeCli::try_parse_from([
-            "serve",
-            "--client-token",
-            "tok-c1",
-            "--client-token",
-            "tok-c2,tok-c3",
-            "--worker-token",
-            "tok-w1,tok-w2",
-            "--worker-token",
-            "tok-w3",
-            "--public-endpoint",
-            "https://relay.example.com",
-            "--no-grpc",
-            "--auto-token",
-            "--shards",
-            "3",
-            "--console-listen",
-            "0.0.0.0:3001",
-        ])
-        .unwrap();
-        assert_eq!(parsed.serve.client_tokens, vec!["tok-c1", "tok-c2,tok-c3"]);
-        assert_eq!(parsed.serve.worker_tokens, vec!["tok-w1,tok-w2", "tok-w3"]);
-        assert_eq!(
-            parsed.serve.public_endpoint.as_deref(),
-            Some("https://relay.example.com")
-        );
-        assert!(parsed.serve.no_grpc);
-        assert!(parsed.serve.auto_token);
-        assert_eq!(parsed.serve.shards, Some(3));
-        assert_eq!(parsed.serve.console_listen.as_deref(), Some("0.0.0.0:3001"));
-    }
-
-    #[test]
-    fn startup_summary_formats_anonymous_static_auth_and_auto_token_modes() {
-        let render = |grpc: Option<&str>,
-                      tls: bool,
-                      console: Option<&str>,
-                      ui: bool,
-                      public: Option<&str>,
-                      auth: bool,
-                      auto: Option<&AutoTokens>| {
-            format_startup_summary(&StartupSummary {
-                grpc_addr: grpc.map(|s| s.parse().unwrap()),
-                grpc_tls_enabled: tls,
-                console_addr: console.map(|s| s.parse().unwrap()),
-                embedded_console_ui: ui,
-                public_endpoint: public,
-                auth_enabled: auth,
-                auto_tokens: auto,
-            })
-        };
-
-        let anonymous = render(
-            Some("127.0.0.1:50052"),
-            false,
-            None,
-            false,
-            None,
-            false,
-            None,
-        );
-        for needle in [
-            "gRPC:     http://127.0.0.1:50052",
-            "Console:  disabled",
-            "Auth:     disabled (anonymous)",
-            "export ANYSERVE_ENDPOINT=http://127.0.0.1:50052",
-            "export ANYSERVE_TOKEN=\"\"",
-        ] {
-            assert!(anonymous.contains(needle), "{anonymous}");
-        }
-        assert!(!anonymous.contains("Public:"));
-
-        let static_auth = render(
-            Some("0.0.0.0:50052"),
-            true,
-            Some("0.0.0.0:3001"),
-            true,
-            Some("https://relay.example.com"),
-            true,
-            None,
-        );
-        for needle in [
-            "gRPC:     https://0.0.0.0:50052",
-            "Console:  http://0.0.0.0:3001 (embedded UI enabled)",
-            "Public:   https://relay.example.com",
-            "Auth:     enabled\n",
-            "export ANYSERVE_ENDPOINT=https://relay.example.com",
-            "export ANYSERVE_TOKEN=<client-or-worker-token>",
-        ] {
-            assert!(static_auth.contains(needle), "{static_auth}");
-        }
-        assert!(!static_auth.contains("Client token:"));
-        assert!(!static_auth.contains("Worker token:"));
-
-        let saved = AutoTokens {
-            client_token: "as_c_0123456789abcdef0123456789abcdef".into(),
-            worker_token: "as_w_fedcba9876543210fedcba9876543210".into(),
-            persisted_path: Some(PathBuf::from(".anyserve/tokens.env")),
-            reused_existing: false,
-        };
-        let auto_saved = render(
-            None,
-            false,
-            Some("0.0.0.0:3001"),
-            false,
-            None,
-            true,
-            Some(&saved),
-        );
-        for needle in [
-            "gRPC:     disabled",
-            "Console:  http://0.0.0.0:3001\n",
-            "Auth:     enabled (auto-generated, saved to .anyserve/tokens.env)",
-            "Client token: as_c_0123456789abcdef0123456789abcdef",
-            "Worker token: as_w_fedcba9876543210fedcba9876543210",
-            "export ANYSERVE_ENDPOINT=ws://127.0.0.1:3001",
-            "export ANYSERVE_TOKEN=as_c_0123456789abcdef0123456789abcdef",
-        ] {
-            assert!(auto_saved.contains(needle), "{auto_saved}");
-        }
-        assert!(!auto_saved.contains("(embedded UI enabled)"));
-
-        let reloaded = AutoTokens {
-            reused_existing: true,
-            ..saved.clone()
-        };
-        let reloaded_banner = render(
-            Some("0.0.0.0:50052"),
-            false,
-            None,
-            false,
-            None,
-            true,
-            Some(&reloaded),
-        );
-        assert!(
-            reloaded_banner
-                .contains("Auth:     enabled (auto-token loaded from .anyserve/tokens.env)")
-        );
-        assert!(reloaded_banner.contains("export ANYSERVE_ENDPOINT=http://127.0.0.1:50052"));
-
-        let ephemeral = AutoTokens {
-            persisted_path: None,
-            reused_existing: false,
-            ..saved
-        };
-        let ephemeral_banner = render(
-            Some("127.0.0.1:50052"),
-            false,
-            None,
-            false,
-            None,
-            true,
-            Some(&ephemeral),
-        );
-        assert!(ephemeral_banner.contains("Auth:     enabled (auto-generated, ephemeral)"));
-        assert!(!anonymous.contains("Console login:"));
-        assert!(!static_auth.contains("Console login:"));
-        assert!(!reloaded_banner.contains("Console login:"));
-        assert!(!ephemeral_banner.contains("Console login:"));
-        assert!(auto_saved.contains(
-            "Console login: http://127.0.0.1:3001/#token=as_c_0123456789abcdef0123456789abcdef"
-        ));
-    }
-
-    #[test]
-    fn startup_summary_formats_console_login_url_variants_and_encodes_token() {
-        let auto = AutoTokens {
-            client_token: "as_c_a+b/c=d&e#f%g h".into(),
-            worker_token: "as_w_secret".into(),
-            persisted_path: None,
-            reused_existing: false,
-        };
-
-        let ipv6_wildcard = format_startup_summary(&StartupSummary {
-            grpc_addr: None,
-            grpc_tls_enabled: false,
-            console_addr: Some("[::]:3001".parse().unwrap()),
-            embedded_console_ui: true,
-            public_endpoint: None,
-            auth_enabled: true,
-            auto_tokens: Some(&auto),
-        });
-        assert!(
-            ipv6_wildcard.contains(
-                "Console login: http://[::1]:3001/#token=as_c_a%2Bb%2Fc%3Dd%26e%23f%25g%20h"
-            ),
-            "{ipv6_wildcard}"
-        );
-
-        let wss_public = format_startup_summary(&StartupSummary {
-            grpc_addr: None,
-            grpc_tls_enabled: false,
-            console_addr: Some("127.0.0.1:3001".parse().unwrap()),
-            embedded_console_ui: true,
-            public_endpoint: Some("wss://demo.trycloudflare.com/"),
-            auth_enabled: true,
-            auto_tokens: Some(&auto),
-        });
-        assert!(
-            wss_public.contains(
-                "Console login: https://demo.trycloudflare.com/#token=as_c_a%2Bb%2Fc%3Dd%26e%23f%25g%20h"
-            ),
-            "{wss_public}"
-        );
-
-        let http_public = format_startup_summary(&StartupSummary {
-            grpc_addr: Some("127.0.0.1:50052".parse().unwrap()),
-            grpc_tls_enabled: false,
-            console_addr: Some("0.0.0.0:3001".parse().unwrap()),
-            embedded_console_ui: true,
-            public_endpoint: Some("http://relay.local:8080/console/"),
-            auth_enabled: true,
-            auto_tokens: Some(&auto),
-        });
-        assert!(
-            http_public.contains(
-                "Console login: http://relay.local:8080/console/#token=as_c_a%2Bb%2Fc%3Dd%26e%23f%25g%20h"
-            ),
-            "{http_public}"
-        );
-    }
-
-    #[test]
-    fn startup_json_log_never_leaks_auto_tokens_or_login_url() {
-        #[derive(Clone, Default)]
-        struct SharedBuf(Arc<Mutex<Vec<u8>>>);
-
-        impl std::io::Write for SharedBuf {
-            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-                self.0.lock().unwrap().extend_from_slice(buf);
-                Ok(buf.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-
-        let buf = SharedBuf::default();
-        let writer = buf.clone();
-        let subscriber = tracing_subscriber::fmt()
-            .without_time()
-            .with_ansi(false)
-            .with_writer(move || writer.clone())
-            .finish();
-
-        let auto = AutoTokens {
-            client_token: "as_c_supersecretclient+token".into(),
-            worker_token: "as_w_supersecretworker+token".into(),
-            persisted_path: Some(PathBuf::from(".anyserve/tokens.env")),
-            reused_existing: false,
-        };
-        let summary = StartupSummary {
-            grpc_addr: None,
-            grpc_tls_enabled: false,
-            console_addr: Some("0.0.0.0:3001".parse().unwrap()),
-            embedded_console_ui: true,
-            public_endpoint: Some("wss://demo.example.com"),
-            auth_enabled: true,
-            auto_tokens: Some(&auto),
-        };
-
-        tracing::subscriber::with_default(subscriber, || {
-            emit_startup_ready(&summary, true);
-        });
-
-        let logged = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
-        assert!(logged.contains("anyserve relay ready"), "{logged}");
-        assert!(logged.contains("auth_enabled=true"), "{logged}");
-        assert!(
-            logged.contains("auto_token_source=\"persisted\""),
-            "{logged}"
-        );
-        assert!(
-            logged.contains("public_endpoint=\"wss://demo.example.com\""),
-            "{logged}"
-        );
-        for secret in [
-            "as_c_supersecretclient+token",
-            "as_c_supersecretclient%2Btoken",
-            "as_w_supersecretworker+token",
-            "#token=",
-        ] {
-            assert!(!logged.contains(secret), "leaked {secret} in {logged}");
-        }
-    }
-
-    #[test]
-    fn revocation_backoff_doubles_and_caps_at_30s() {
-        let base = Duration::from_secs(2);
-        assert_eq!(next_revocation_delay(base, 0), Duration::from_secs(2));
-        assert_eq!(next_revocation_delay(base, 1), Duration::from_secs(4));
-        assert_eq!(next_revocation_delay(base, 2), Duration::from_secs(8));
-        assert_eq!(next_revocation_delay(base, 3), Duration::from_secs(16));
-        assert_eq!(next_revocation_delay(base, 4), Duration::from_secs(30));
-        assert_eq!(next_revocation_delay(base, 20), Duration::from_secs(30));
-    }
-
-    #[tokio::test]
-    async fn poll_revocations_once_handles_200_304_401_key_rotation_and_error_disconnects() {
-        #[derive(Clone)]
-        enum MockMode {
-            Snapshot {
-                expected_bearer: String,
-                version: u64,
-                jtis: Vec<String>,
-            },
-            NotModified {
-                expected_bearer: String,
-            },
-            ServerError,
-        }
-
-        let mode = Arc::new(Mutex::new(MockMode::ServerError));
-        let mode_route = Arc::clone(&mode);
-        let app = Router::new().route(
-            "/internal/revocations",
-            get(move |headers: HeaderMap| {
-                let mode = mode_route.lock().unwrap().clone();
-                async move {
-                    let bearer = headers
-                        .get(axum::http::header::AUTHORIZATION)
-                        .and_then(|v| v.to_str().ok())
-                        .and_then(|v| v.strip_prefix("Bearer "));
-                    match mode {
-                        MockMode::Snapshot {
-                            expected_bearer,
-                            version,
-                            jtis,
-                        } => {
-                            if bearer != Some(expected_bearer.as_str()) {
-                                return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({})));
-                            }
-                            (
-                                StatusCode::OK,
-                                Json(serde_json::json!({
-                                    "version": version,
-                                    "revoked_jtis": jtis,
-                                })),
-                            )
-                        }
-                        MockMode::NotModified { expected_bearer } => {
-                            if bearer != Some(expected_bearer.as_str()) {
-                                return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({})));
-                            }
-                            (StatusCode::NOT_MODIFIED, Json(serde_json::json!({})))
-                        }
-                        MockMode::ServerError => (
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            Json(serde_json::json!({"error": "db down"})),
-                        ),
-                    }
-                }
-            }),
-        );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let server_task = tokio::spawn(async move {
-            axum::serve(listener, app).await.unwrap();
-        });
-
-        let new_key = b"new-signing-key-0123456789abcdef".to_vec();
-        let old_key = b"old-signing-key-0123456789abcdef".to_vec();
-        let new_bearer = internal_revocation_bearer(&new_key);
-        let old_bearer = internal_revocation_bearer(&old_key);
-
-        let auth = AuthPolicy::default().with_signing_keys([new_key.clone(), old_key.clone()]);
-        let cfg = AuthRevocationConfig {
-            url: format!("http://{addr}/internal/revocations"),
-            bearer_token: new_bearer.clone(),
-            poll_interval: Duration::from_secs(1),
-        };
-        let client = build_revocation_http_client().unwrap();
-        let grpc_server = TestServer::start(RuntimeConfig::default(), auth.clone()).await;
-        let runtime = grpc_server.runtime.clone();
-        let sync_ok = AtomicBool::new(false);
-
-        let connect_signed_worker = |endpoint: String, token: String, worker_id: &'static str| async move {
-            let mut ws = WorkerSession::connect(
-                &endpoint,
-                Some(&token),
-                v2::Hello {
-                    worker_id: worker_id.into(),
-                    interfaces: vec!["demo.v1".into()],
-                    max_concurrency: 1,
-                    ..Default::default()
-                },
-            )
-            .await
-            .unwrap();
-            let welcome = ws.messages.message().await.unwrap().unwrap().msg;
-            assert!(matches!(welcome, Some(v2::server_message::Msg::Welcome(_))));
-            ws
-        };
-
-        // Connect a worker backed by signed jti-revoked.
-        let tok_rev = sign_token(
-            &new_key,
-            &SignedTokenClaims {
-                jti: "jti-revoked".into(),
-                ns: "team-a".into(),
-                role: "worker".into(),
-                sub: "w1".into(),
-                iat: 1_700_000_000,
-                exp: None,
-                fp: None,
-            },
-        )
-        .unwrap();
-        let _w_rev = connect_signed_worker(grpc_server.endpoint.clone(), tok_rev, "w-rev").await;
-        assert_eq!(runtime.list_workers().len(), 1);
-
-        // 1. 200 OK applies revocation, sets sync_ok=true, and disconnects revoked session.
-        *mode.lock().unwrap() = MockMode::Snapshot {
-            expected_bearer: new_bearer.clone(),
-            version: 1,
-            jtis: vec!["jti-revoked".into()],
-        };
-        poll_revocations_once(&client, &cfg, &auth, &runtime, &sync_ok)
-            .await
-            .unwrap();
-        assert!(sync_ok.load(Ordering::Relaxed));
-        assert!(auth.is_jti_revoked("jti-revoked"));
-        assert_eq!(runtime.snapshot().workers.total, 0);
-        assert!(
-            runtime
-                .list_workers()
-                .iter()
-                .all(|w| !w.connected && w.offline_since_ms.is_some())
-        );
-
-        // 2. 304 Not Modified keeps sync_ok=true and updates last_sync.
-        *mode.lock().unwrap() = MockMode::NotModified {
-            expected_bearer: new_bearer,
-        };
-        poll_revocations_once(&client, &cfg, &auth, &runtime, &sync_ok)
-            .await
-            .unwrap();
-        assert!(sync_ok.load(Ordering::Relaxed));
-        assert!(auth.revocation_last_sync_at_ms().is_some());
-
-        // 3. 401 on primary bearer falls back to secondary key during signing-key rotation.
-        *mode.lock().unwrap() = MockMode::Snapshot {
-            expected_bearer: old_bearer,
-            version: 2,
-            jtis: vec!["jti-revoked".into(), "jti-rotated".into()],
-        };
-        poll_revocations_once(&client, &cfg, &auth, &runtime, &sync_ok)
-            .await
-            .unwrap();
-        assert!(sync_ok.load(Ordering::Relaxed));
-        assert!(auth.is_jti_revoked("jti-rotated"));
-        assert_eq!(auth.revocation_version(), 2);
-
-        // 4. HTTP 500 sets sync_ok=false while STILL disconnecting expired sessions.
-        let now_secs = anyserve_core::now_ms() / 1000;
-        let tok_exp = sign_token(
-            &new_key,
-            &SignedTokenClaims {
-                jti: "jti-exp".into(),
-                ns: "team-a".into(),
-                role: "worker".into(),
-                sub: "w-exp".into(),
-                iat: now_secs,
-                exp: Some(now_secs + 1),
-                fp: None,
-            },
-        )
-        .unwrap();
-        let _w_exp = connect_signed_worker(grpc_server.endpoint.clone(), tok_exp, "w-exp").await;
-        assert_eq!(runtime.snapshot().workers.total, 1);
-        tokio::time::sleep(Duration::from_millis(1200)).await;
-
-        *mode.lock().unwrap() = MockMode::ServerError;
-        let err = poll_revocations_once(&client, &cfg, &auth, &runtime, &sync_ok)
-            .await
-            .unwrap_err();
-        assert!(err.contains("500"), "{err}");
-        assert!(!sync_ok.load(Ordering::Relaxed));
-        assert_eq!(
-            runtime.snapshot().workers.total,
-            0,
-            "expired session must still be disconnected when HTTP poll fails"
-        );
-
-        grpc_server.stop().await;
-        server_task.abort();
-    }
 }

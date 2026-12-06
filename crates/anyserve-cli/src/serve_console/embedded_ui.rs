@@ -2,7 +2,7 @@ use axum::body::Body;
 use axum::http::header::{
     ALLOW, CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE, X_CONTENT_TYPE_OPTIONS,
 };
-use axum::http::{Method, StatusCode};
+use axum::http::{HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 
 #[cfg(feature = "embed-console")]
@@ -39,7 +39,7 @@ pub(crate) fn is_control_plane_path(path: &str) -> bool {
 }
 
 fn asset_response(asset: &EmbeddedAsset, head_only: bool) -> Response {
-    let cache_control = if asset.immutable {
+    let cache = if asset.immutable {
         "public, max-age=31536000, immutable"
     } else {
         "no-cache"
@@ -52,14 +52,21 @@ fn asset_response(asset: &EmbeddedAsset, head_only: bool) -> Response {
     (
         StatusCode::OK,
         [
-            (CONTENT_TYPE, asset.content_type.to_owned()),
-            (CACHE_CONTROL, cache_control.to_owned()),
-            (X_CONTENT_TYPE_OPTIONS, "nosniff".to_owned()),
-            (CONTENT_LENGTH, asset.bytes.len().to_string()),
+            (CONTENT_TYPE, HeaderValue::from_static(asset.content_type)),
+            (CACHE_CONTROL, HeaderValue::from_static(cache)),
+            (X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff")),
+            (CONTENT_LENGTH, HeaderValue::from(asset.bytes.len())),
         ],
         body,
     )
         .into_response()
+}
+
+fn find_asset<'a>(assets: &'a [EmbeddedAsset], path: &str) -> Option<&'a EmbeddedAsset> {
+    assets
+        .binary_search_by_key(&path, |asset| asset.path)
+        .ok()
+        .map(|idx| &assets[idx])
 }
 
 pub(crate) fn serve_embedded_asset(
@@ -74,7 +81,7 @@ pub(crate) fn serve_embedded_asset(
     if !matches!(*method, Method::GET | Method::HEAD) {
         return (
             StatusCode::METHOD_NOT_ALLOWED,
-            [(ALLOW, "GET, HEAD")],
+            [(ALLOW, HeaderValue::from_static("GET, HEAD"))],
             Body::empty(),
         )
             .into_response();
@@ -84,7 +91,7 @@ pub(crate) fn serve_embedded_asset(
         return StatusCode::NOT_FOUND.into_response();
     }
 
-    if let Some(asset) = assets.iter().find(|asset| asset.path == lookup_path) {
+    if let Some(asset) = find_asset(assets, lookup_path) {
         return asset_response(asset, *method == Method::HEAD);
     }
 
@@ -93,7 +100,7 @@ pub(crate) fn serve_embedded_asset(
         return StatusCode::NOT_FOUND.into_response();
     }
 
-    match assets.iter().find(|asset| asset.path == "/index.html") {
+    match find_asset(assets, "/index.html") {
         Some(index) => asset_response(index, *method == Method::HEAD),
         None => StatusCode::NOT_FOUND.into_response(),
     }
@@ -106,12 +113,6 @@ mod tests {
 
     const TEST_ASSETS: &[EmbeddedAsset] = &[
         EmbeddedAsset {
-            path: "/index.html",
-            content_type: "text/html; charset=utf-8",
-            immutable: false,
-            bytes: b"<html>ok</html>",
-        },
-        EmbeddedAsset {
             path: "/assets/app-123.js",
             content_type: "application/javascript; charset=utf-8",
             immutable: true,
@@ -122,6 +123,12 @@ mod tests {
             content_type: "application/octet-stream",
             immutable: true,
             bytes: b"\x1f\x8b\x08\x00test",
+        },
+        EmbeddedAsset {
+            path: "/index.html",
+            content_type: "text/html; charset=utf-8",
+            immutable: false,
+            bytes: b"<html>ok</html>",
         },
     ];
 

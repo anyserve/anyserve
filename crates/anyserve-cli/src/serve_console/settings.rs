@@ -3,29 +3,10 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use anyserve_core::runtime::api::{InterfacePolicy, LiveRuntimeSettings, PoolTier};
+use anyserve_core::runtime::api::{InterfacePolicy, LiveRuntimeSettings};
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct PoolTierDto {
-    pub(crate) pool: String,
-    #[serde(default)]
-    pub(crate) spillover_after_ms: u64,
-    #[serde(default)]
-    pub(crate) reconnect_grace_ms: Option<u64>,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct InterfacePolicyDto {
-    #[serde(default)]
-    pub(crate) max_queue: Option<usize>,
-    #[serde(default)]
-    pub(crate) queue_timeout_ms: Option<u64>,
-    #[serde(default)]
-    pub(crate) max_in_flight_per_key: Option<usize>,
-    #[serde(default)]
-    pub(crate) pool_tiers: Vec<PoolTierDto>,
-}
+use crate::serve_config::{InterfacePolicyDto, duration_ms, write_private_file};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct RuntimeSettingsDto {
@@ -68,35 +49,12 @@ pub(crate) struct SettingsResponse {
     pub(crate) server_toml: String,
 }
 
-fn duration_ms(d: Duration) -> u64 {
-    u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
-}
-
 impl From<&LiveRuntimeSettings> for RuntimeSettingsDto {
     fn from(s: &LiveRuntimeSettings) -> Self {
         let interfaces = s
             .interfaces
             .iter()
-            .map(|(name, policy)| {
-                let tiers = policy
-                    .pool_tiers
-                    .iter()
-                    .map(|tier| PoolTierDto {
-                        pool: tier.pool.clone(),
-                        spillover_after_ms: duration_ms(tier.spillover_after),
-                        reconnect_grace_ms: tier.reconnect_grace.map(duration_ms),
-                    })
-                    .collect();
-                (
-                    name.clone(),
-                    InterfacePolicyDto {
-                        max_queue: policy.max_queue,
-                        queue_timeout_ms: policy.queue_timeout.map(duration_ms),
-                        max_in_flight_per_key: policy.max_in_flight_per_key,
-                        pool_tiers: tiers,
-                    },
-                )
-            })
+            .map(|(name, policy)| (name.clone(), InterfacePolicyDto::from(policy)))
             .collect();
         Self {
             default_max_attempts: s.default_max_attempts,
@@ -123,26 +81,7 @@ impl RuntimeSettingsDto {
         let interfaces = self
             .interfaces
             .into_iter()
-            .map(|(name, policy)| {
-                let pool_tiers = policy
-                    .pool_tiers
-                    .into_iter()
-                    .map(|tier| PoolTier {
-                        pool: tier.pool,
-                        spillover_after: Duration::from_millis(tier.spillover_after_ms),
-                        reconnect_grace: tier.reconnect_grace_ms.map(Duration::from_millis),
-                    })
-                    .collect();
-                (
-                    name,
-                    InterfacePolicy {
-                        max_queue: policy.max_queue,
-                        queue_timeout: policy.queue_timeout_ms.map(Duration::from_millis),
-                        max_in_flight_per_key: policy.max_in_flight_per_key,
-                        pool_tiers,
-                    },
-                )
-            })
+            .map(|(name, policy)| (name, InterfacePolicy::from(policy)))
             .collect();
         LiveRuntimeSettings {
             heartbeat_interval: Duration::from_millis(self.heartbeat_interval_ms),
@@ -284,12 +223,6 @@ impl SettingsStore {
         let Some(path) = &self.path else {
             return Ok(false);
         };
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent)
-                .with_context(|| format!("create settings directory {}", parent.display()))?;
-        }
         let dto = RuntimeSettingsDto::from(settings);
         let encoded = serde_json::to_string_pretty(&dto).context("serialize runtime settings")?;
         let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
@@ -311,28 +244,6 @@ impl SettingsStore {
                 Err(err).with_context(|| format!("remove runtime settings {}", path.display()))
             }
         }
-    }
-}
-
-fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(path)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        Ok(())
-    }
-    #[cfg(not(unix))]
-    {
-        std::fs::write(path, bytes)
     }
 }
 

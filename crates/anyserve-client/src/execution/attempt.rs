@@ -1,13 +1,11 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
-
-use std::hash::BuildHasher;
 use std::time::Duration;
 
 use bytes::Bytes;
 use tokio::time::Instant;
 use tonic::Status;
 
-use super::{AttemptClient, AttemptLink, v2};
+use super::{AttemptClient, AttemptLink, JitteredBackoff, v2};
 
 /// One attempt's ordered data path with a byte window shared by frames/results.
 /// The control session runs independently while this object waits on a slow reader.
@@ -42,19 +40,19 @@ enum ReceivedBody {
 }
 
 impl ReceivedBody {
-    fn push(&mut self, data: &Bytes) {
+    fn push(&mut self, data: Bytes) {
         if data.is_empty() {
             return;
         }
         match self {
-            Self::Empty => *self = Self::Single(data.clone()),
+            Self::Empty => *self = Self::Single(data),
             Self::Single(first) => {
                 let mut buf = Vec::with_capacity(first.len() + data.len());
                 buf.extend_from_slice(first);
-                buf.extend_from_slice(data);
+                buf.extend_from_slice(&data);
                 *self = Self::Multi(buf);
             }
-            Self::Multi(buf) => buf.extend_from_slice(data),
+            Self::Multi(buf) => buf.extend_from_slice(&data),
         }
     }
 
@@ -282,8 +280,27 @@ impl Attempt {
         limits: &v2::Limits,
         heartbeat_timeout: Duration,
     ) -> Result<Self, Status> {
+        Self::open_non_direct(
+            client,
+            assignment,
+            limits,
+            heartbeat_timeout,
+            true,
+            "worker cannot resolve anyserve+iroh:// input without direct data-plane support (direct_unsupported)",
+        )
+        .await
+    }
+
+    async fn open_non_direct(
+        client: &mut AttemptClient,
+        assignment: &v2::Assign,
+        limits: &v2::Limits,
+        heartbeat_timeout: Duration,
+        buffered: bool,
+        reject_msg: &'static str,
+    ) -> Result<Self, Status> {
         let mut attempt =
-            Self::open_mode(client, assignment, limits, heartbeat_timeout, true).await?;
+            Self::open_mode(client, assignment, limits, heartbeat_timeout, buffered).await?;
         if !attempt.terminal_replay && attempt.has_direct_inputs() {
             let _ = attempt
                 .commit(
@@ -294,9 +311,7 @@ impl Attempt {
                     Self::direct_unsupported_outcome(),
                 )
                 .await;
-            return Err(Status::failed_precondition(
-                "worker cannot resolve anyserve+iroh:// input without direct data-plane support (direct_unsupported)",
-            ));
+            return Err(Status::failed_precondition(reject_msg));
         }
         Ok(attempt)
     }
@@ -365,23 +380,15 @@ impl Attempt {
         limits: &v2::Limits,
         heartbeat_timeout: Duration,
     ) -> Result<Self, Status> {
-        let mut attempt =
-            Self::open_mode(client, assignment, limits, heartbeat_timeout, false).await?;
-        if !attempt.terminal_replay && attempt.has_direct_inputs() {
-            let _ = attempt
-                .commit(
-                    client,
-                    assignment,
-                    limits,
-                    &[],
-                    Self::direct_unsupported_outcome(),
-                )
-                .await;
-            return Err(Status::failed_precondition(
-                "streaming-input handlers do not support anyserve+iroh:// inputs in v1 (direct_unsupported)",
-            ));
-        }
-        Ok(attempt)
+        Self::open_non_direct(
+            client,
+            assignment,
+            limits,
+            heartbeat_timeout,
+            false,
+            "streaming-input handlers do not support anyserve+iroh:// inputs in v1 (direct_unsupported)",
+        )
+        .await
     }
 
     async fn open_mode(
@@ -392,7 +399,7 @@ impl Attempt {
         buffered: bool,
     ) -> Result<Self, Status> {
         let deadline = retry_deadline(heartbeat_timeout)?;
-        let mut backoff = RetryBackoff::default();
+        let mut backoff = JitteredBackoff::new(100, 5_000);
         loop {
             let result = tokio::time::timeout_at(
                 deadline,
@@ -420,6 +427,7 @@ impl Attempt {
         let link = client
             .open(assignment.lease_id.clone(), assignment.generation, 0)
             .await?;
+        let via_attempt = assignment.inputs_via_attempt;
         let mut attempt = Self {
             link,
             heartbeat_timeout,
@@ -430,19 +438,27 @@ impl Attempt {
             frame_bytes: 0,
             result_sent: 0,
             result_acked: 0,
-            input_done: !assignment.inputs_via_attempt && !assignment.streaming_input,
+            input_done: !via_attempt && !assignment.streaming_input,
             discard_input: false,
             pending_input: VecDeque::new(),
             pending_input_bytes: 0,
             opened_at: Instant::now(),
             handler_duration_ms: None,
             terminal_replay: false,
-            inputs: assignment.inline_inputs.clone(),
-            params: assignment.params.clone(),
+            inputs: if via_attempt {
+                Vec::new()
+            } else {
+                assignment.inline_inputs.clone()
+            },
+            params: if via_attempt {
+                Bytes::new()
+            } else {
+                assignment.params.clone()
+            },
             metadata: assignment.metadata.clone(),
         };
         let mut inputs: BTreeMap<u32, ReceivedObject> = BTreeMap::new();
-        let mut parameters = Vec::new();
+        let mut parameters = ReceivedBody::Empty;
         let mut opened = false;
         loop {
             match attempt.receive().await? {
@@ -463,7 +479,7 @@ impl Attempt {
                 v2::attempt_down::Msg::Input(mut input) => {
                     if input.last {
                         attempt.input_done = true;
-                        if assignment.inputs_via_attempt || assignment.streaming_input {
+                        if via_attempt || assignment.streaming_input {
                             attempt.inputs = inputs
                                 .into_values()
                                 .map(|object| v2::Object {
@@ -474,14 +490,14 @@ impl Attempt {
                                     metadata: object.metadata,
                                 })
                                 .collect();
-                            if assignment.inputs_via_attempt {
-                                attempt.params = parameters.into();
+                            if via_attempt {
+                                attempt.params = parameters.into_bytes();
                             }
                         }
                         break;
                     }
                     if input.parameter_chunk {
-                        parameters.extend_from_slice(&input.data);
+                        parameters.push(std::mem::take(&mut input.data));
                         continue;
                     }
                     if let Some(index) = input.object_index {
@@ -491,7 +507,7 @@ impl Attempt {
                             uri: (!input.uri.is_empty()).then(|| std::mem::take(&mut input.uri)),
                             metadata: std::mem::take(&mut input.metadata),
                         });
-                        object.data.push(&data);
+                        object.data.push(data);
                     }
                 }
                 v2::attempt_down::Msg::Ack(_) => {}
@@ -785,7 +801,7 @@ impl Attempt {
         self.discard_input = true;
         self.pending_input.clear();
         self.pending_input_bytes = 0;
-        let mut backoff = RetryBackoff::default();
+        let mut backoff = JitteredBackoff::new(100, 5_000);
         loop {
             let result = tokio::time::timeout_at(deadline, self.finish(outputs, outcome.clone()))
                 .await
@@ -948,29 +964,6 @@ fn retry_deadline(heartbeat_timeout: Duration) -> Result<Instant, Status> {
         .ok_or_else(|| Status::invalid_argument("attempt retry window is out of range"))
 }
 
-struct RetryBackoff {
-    next_ms: u64,
-}
-impl Default for RetryBackoff {
-    fn default() -> Self {
-        Self { next_ms: 100 }
-    }
-}
-impl RetryBackoff {
-    fn delay(&mut self) -> Duration {
-        let base = self.next_ms;
-        self.next_ms = base.saturating_mul(2).min(5_000);
-        // Equal jitter keeps retries spread out even at the five-second cap.
-        let random = std::collections::hash_map::RandomState::new().hash_one(());
-        Duration::from_millis(base / 2 + random % (base / 2 + 1))
-    }
-    async fn wait(&mut self, deadline: Instant) -> Result<(), Status> {
-        tokio::time::timeout_at(deadline, tokio::time::sleep(self.delay()))
-            .await
-            .map_err(|_| retry_expired())
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -986,14 +979,14 @@ mod tests {
 
     #[tokio::test]
     async fn retry_wait_stops_at_deadline() {
-        let mut backoff = RetryBackoff::default();
+        let mut backoff = JitteredBackoff::new(100, 5_000);
         let error = backoff.wait(Instant::now()).await.unwrap_err();
         assert_eq!(error.code(), tonic::Code::DeadlineExceeded);
     }
 
     #[test]
     fn exponential_backoff_is_jittered_and_capped() {
-        let mut backoff = RetryBackoff::default();
+        let mut backoff = JitteredBackoff::new(100, 5_000);
         for base in [100, 200, 400, 800, 1600, 3200, 5000, 5000, 5000] {
             let delay = backoff.delay();
             assert!(delay >= Duration::from_millis(base / 2));

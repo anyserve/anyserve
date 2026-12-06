@@ -30,14 +30,14 @@ pub(crate) struct ReshardArgs {
 }
 
 fn validate_schema(schema: &str) -> Result<()> {
+    let valid = !schema.is_empty()
+        && schema.len() <= 63
+        && !schema.starts_with("pg_")
+        && schema.bytes().enumerate().all(|(index, byte)| {
+            byte == b'_' || byte.is_ascii_alphabetic() || (index > 0 && byte.is_ascii_digit())
+        });
     ensure!(
-        !schema.is_empty()
-            && schema.len() <= 63
-            && schema.bytes().enumerate().all(|index_byte| {
-                let (index, byte) = index_byte;
-                byte == b'_' || byte.is_ascii_alphabetic() || (index > 0 && byte.is_ascii_digit())
-            })
-            && !schema.starts_with("pg_"),
+        valid,
         "PostgreSQL schema must be a non-reserved SQL identifier of 1..63 bytes"
     );
     Ok(())
@@ -61,48 +61,37 @@ async fn open_pool(url: &str, schema: &str) -> Result<PgPool> {
         .context("connect PostgreSQL for reshard")
 }
 
-async fn update_namespaces(
+async fn update_table_shards(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    table: &str,
     shards: u32,
 ) -> Result<()> {
-    let namespaces: Vec<String> =
-        sqlx::query_scalar("SELECT DISTINCT namespace FROM jobs ORDER BY namespace")
-            .fetch_all(&mut **tx)
-            .await?;
-    let mut jobs_by_shard = vec![Vec::<String>::new(); shards as usize];
+    let select_sql = format!("SELECT DISTINCT namespace FROM {table} ORDER BY namespace");
+    let update_sql = format!("UPDATE {table} SET shard_id = $1 WHERE namespace = ANY($2)");
+    let namespaces: Vec<String> = sqlx::query_scalar(&select_sql).fetch_all(&mut **tx).await?;
+    let mut by_shard = vec![Vec::<String>::new(); shards as usize];
     for namespace in namespaces {
-        jobs_by_shard[shard_of(&namespace, shards) as usize].push(namespace);
+        by_shard[shard_of(&namespace, shards) as usize].push(namespace);
     }
-    for (shard_id, namespaces) in jobs_by_shard.into_iter().enumerate() {
+    for (shard_id, namespaces) in by_shard.into_iter().enumerate() {
         if namespaces.is_empty() {
             continue;
         }
-        sqlx::query("UPDATE jobs SET shard_id = $1 WHERE namespace = ANY($2)")
-            .bind(shard_id as i32)
-            .bind(&namespaces)
-            .execute(&mut **tx)
-            .await?;
-    }
-
-    let namespaces: Vec<String> =
-        sqlx::query_scalar("SELECT DISTINCT namespace FROM workers ORDER BY namespace")
-            .fetch_all(&mut **tx)
-            .await?;
-    let mut workers_by_shard = vec![Vec::<String>::new(); shards as usize];
-    for namespace in namespaces {
-        workers_by_shard[shard_of(&namespace, shards) as usize].push(namespace);
-    }
-    for (shard_id, namespaces) in workers_by_shard.into_iter().enumerate() {
-        if namespaces.is_empty() {
-            continue;
-        }
-        sqlx::query("UPDATE workers SET shard_id = $1 WHERE namespace = ANY($2)")
+        sqlx::query(&update_sql)
             .bind(shard_id as i32)
             .bind(&namespaces)
             .execute(&mut **tx)
             .await?;
     }
     Ok(())
+}
+
+async fn update_namespaces(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    shards: u32,
+) -> Result<()> {
+    update_table_shards(tx, "jobs", shards).await?;
+    update_table_shards(tx, "workers", shards).await
 }
 
 pub(crate) async fn run_db_command(command: DbCommands) -> Result<()> {
@@ -117,10 +106,7 @@ async fn run_reshard(args: ReshardArgs) -> Result<()> {
         "--shards must be between 1 and {MAX_SHARD_COUNT}"
     );
     validate_schema(&args.schema)?;
-    let url = args
-        .url
-        .or_else(|| std::env::var("ANYSERVE_DATABASE_URL").ok())
-        .filter(|value| !value.trim().is_empty())
+    let url = crate::arg_or_env(args.url, "ANYSERVE_DATABASE_URL", crate::process_env)
         .context("PostgreSQL URL requires --url or ANYSERVE_DATABASE_URL")?;
     let pool = open_pool(&url, &args.schema).await?;
     let mut tx = pool.begin().await?;

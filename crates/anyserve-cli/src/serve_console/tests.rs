@@ -45,8 +45,7 @@ impl ConsoleClient {
             None => RuntimeMode::Memory,
         };
         let state = AppState {
-            router: anyserve_core::router::RuntimeRouter::single(runtime.clone()),
-            runtime,
+            router: anyserve_core::router::RuntimeRouter::single(runtime),
             auth: Arc::new(auth),
             revocation_sync_ok: meta.revocation_sync_ok,
             allowed_origins: Arc::new(BTreeSet::from(["http://console.test".to_string()])),
@@ -1610,8 +1609,7 @@ async fn cors_middleware_allows_only_configured_origins() {
     let addr = listener.local_addr().unwrap();
     let runtime = test_runtime().await;
     let state = AppState {
-        router: anyserve_core::router::RuntimeRouter::single(runtime.clone()),
-        runtime,
+        router: anyserve_core::router::RuntimeRouter::single(runtime),
         auth: Arc::new(AuthPolicy::default()),
         revocation_sync_ok: None,
         allowed_origins: Arc::new(BTreeSet::new()),
@@ -2888,4 +2886,127 @@ async fn worker_registry_retains_offline_workers_exposes_interface_status_and_fo
 
     drop(c);
     runtime.shutdown().await;
+}
+
+#[tokio::test]
+async fn console_routes_multi_shard_state_and_tracks_replaced_shard_zero() {
+    let rt0 = test_runtime().await;
+    let rt1 = test_runtime().await;
+    let router_obj =
+        anyserve_core::router::RuntimeRouter::new(vec![rt0.clone(), rt1.clone()], 2).unwrap();
+    let shard1_ns = (0..100)
+        .map(|i| format!("tenant-{i}"))
+        .find(|ns| anyserve_core::sharding::shard_of(ns, 2) == 1)
+        .unwrap();
+
+    let auth = AuthPolicy::new(["op-cli".into()], ["op-wrk".into()]).with_scoped_tokens([
+        ScopedToken {
+            token: "s1-cli".into(),
+            role: Role::Client,
+            namespace: shard1_ns.clone(),
+            subject: "s1".into(),
+            forced_pool: None,
+        },
+        ScopedToken {
+            token: "s1-wrk".into(),
+            role: Role::Worker,
+            namespace: shard1_ns.clone(),
+            subject: "s1".into(),
+            forced_pool: None,
+        },
+    ]);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let state = AppState {
+        router: router_obj.clone(),
+        auth: Arc::new(auth),
+        revocation_sync_ok: None,
+        allowed_origins: Arc::new(BTreeSet::new()),
+        mode: runtime_mode_summary(RuntimeMode::Memory),
+        control_plane: Arc::new(ControlPlaneStatic {
+            grpc_enabled: false,
+            grpc_listen: "127.0.0.1:50052".into(),
+            grpc_tls_enabled: false,
+            console_listen: addr.to_string(),
+            public_endpoint: None,
+            auth_portal_url: None,
+        }),
+        settings: super::settings::SettingsStore::default(),
+    };
+    let handle = tokio::spawn(async move { axum::serve(listener, router(state)).await.unwrap() });
+    let c = ConsoleClient {
+        http: Client::new(),
+        base: format!("http://{addr}"),
+        handle,
+    };
+
+    // Connect a worker belonging to shard 1 via WS.
+    let mut worker = WorkerSession::connect(
+        &format!("ws://{addr}"),
+        Some("s1-wrk"),
+        v2::Hello {
+            worker_id: "w-shard-1".into(),
+            interfaces: vec!["demo.v1".into()],
+            max_concurrency: 1,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let Some(v2::server_message::Msg::Welcome(welcome)) =
+        worker.messages.message().await.unwrap().unwrap().msg
+    else {
+        panic!("missing Welcome");
+    };
+    let session_id = welcome.session_id;
+    assert_eq!(rt0.list_workers().len(), 0);
+    assert_eq!(rt1.list_workers().len(), 1);
+
+    // Operator /api/workers, /api/overview, and /metrics all see shard 1's worker.
+    let workers = c.json(Method::GET, "/api/workers", Some("op-cli")).await;
+    assert_eq!(workers["total"], 1);
+    assert_eq!(workers["workers"][0]["worker_id"], "w-shard-1");
+
+    let tenant_overview = c.json(Method::GET, "/api/overview", Some("s1-cli")).await;
+    assert_eq!(tenant_overview["workers"]["total"], 1);
+
+    let metrics_text = c.text("/metrics", Some("op-cli")).await;
+    assert!(metrics_text.contains("anyserve_live_workers 1\n"));
+
+    // Operator drain routes across shards and succeeds on shard 1.
+    let drained = c
+        .json(
+            Method::POST,
+            &format!("/api/workers/{session_id}/drain"),
+            Some("op-cli"),
+        )
+        .await;
+    assert_eq!(drained["draining"], true);
+    drop(worker);
+    wait_until(|| rt1.list_workers().iter().all(|w| !w.connected)).await;
+
+    // Operator forget routes to shard 1 by namespace.
+    let forgotten = c
+        .json(
+            Method::POST,
+            &format!("/api/workers/w-shard-1/forget?namespace={shard1_ns}"),
+            Some("op-cli"),
+        )
+        .await;
+    assert_eq!(forgotten["forgotten"], true);
+
+    // Replace shard 0 with a fresh Runtime and verify console tracks the new primary.
+    let rt0_new = test_runtime().await;
+    let mut updated_live = rt0_new.live_settings();
+    updated_live.default_max_attempts = 9;
+    rt0_new.update_live_settings(updated_live).unwrap();
+    router_obj.replace_shard(0, rt0_new.clone()).unwrap();
+    rt0.shutdown().await;
+
+    let settings = c.json(Method::GET, "/api/settings", Some("op-cli")).await;
+    assert_eq!(settings["settings"]["default_max_attempts"], 9);
+
+    drop(c);
+    router_obj.shutdown().await;
 }

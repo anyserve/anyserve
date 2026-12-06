@@ -7,17 +7,13 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 
-use crate::serve_config::RuntimeMode;
+use crate::serve_config::{InterfacePolicyDto, RuntimeMode};
 use anyserve_core::auth::AuthPolicy;
 use anyserve_core::router::RuntimeRouter;
-use anyserve_core::runtime::{
-    Runtime,
-    api::{Demand, ExecutionPolicy},
-};
+use anyserve_core::runtime::api::{Demand, ExecutionPolicy, JobHistogram, JournalStats};
 
 #[derive(Clone)]
 pub(crate) struct AppState {
-    pub(crate) runtime: Runtime,
     pub(crate) router: RuntimeRouter,
     pub(crate) auth: Arc<AuthPolicy>,
     pub(crate) revocation_sync_ok: Option<Arc<AtomicBool>>,
@@ -105,7 +101,7 @@ pub(crate) struct OverviewResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) scope: Option<ConsoleScopeSummary>,
     pub(crate) budgets: BudgetsSummary,
-    pub(crate) journal_stats: Option<JournalStatsSummary>,
+    pub(crate) journal_stats: Option<JournalStats>,
     pub(crate) queue: QueueSummary,
     pub(crate) history: HistorySummary,
     pub(crate) workers: WorkerRollup,
@@ -161,15 +157,6 @@ pub(crate) struct BudgetsSummary {
 }
 
 #[derive(Serialize)]
-pub(crate) struct JournalStatsSummary {
-    pub(crate) pending_ops: usize,
-    pub(crate) committed_batches: u64,
-    pub(crate) committed_ops: u64,
-    pub(crate) last_batch_size: usize,
-    pub(crate) last_commit_micros: u64,
-}
-
-#[derive(Serialize)]
 pub(crate) struct QueueSummary {
     pub(crate) queued: usize,
     pub(crate) running: usize,
@@ -197,21 +184,6 @@ pub(crate) struct WorkerRollup {
 }
 
 #[derive(Serialize)]
-pub(crate) struct PoolTierSummary {
-    pub(crate) pool: String,
-    pub(crate) spillover_after_ms: u64,
-    pub(crate) reconnect_grace_ms: Option<u64>,
-}
-
-#[derive(Serialize)]
-pub(crate) struct InterfacePolicySummary {
-    pub(crate) max_queue: Option<usize>,
-    pub(crate) queue_timeout_ms: Option<u64>,
-    pub(crate) max_in_flight_per_key: Option<usize>,
-    pub(crate) pool_tiers: Vec<PoolTierSummary>,
-}
-
-#[derive(Serialize)]
 pub(crate) struct InterfaceSummary {
     pub(crate) name: String,
     pub(crate) queued: usize,
@@ -221,7 +193,7 @@ pub(crate) struct InterfaceSummary {
     pub(crate) free_slots: u64,
     pub(crate) offline_workers: usize,
     pub(crate) last_seen_at_ms: Option<u64>,
-    pub(crate) policy: Option<InterfacePolicySummary>,
+    pub(crate) policy: Option<InterfacePolicyDto>,
 }
 
 #[derive(Serialize)]
@@ -236,30 +208,12 @@ pub(crate) struct PoolSummary {
 }
 
 #[derive(Serialize)]
-pub(crate) struct JobsHistogramBucketSummary {
-    pub(crate) start_ms: u64,
-    pub(crate) end_ms: u64,
-    pub(crate) active: usize,
-    pub(crate) succeeded: usize,
-    pub(crate) failed: usize,
-    pub(crate) cancelled: usize,
-}
-
-#[derive(Serialize)]
-pub(crate) struct JobsHistogramSummary {
-    pub(crate) start_ms: u64,
-    pub(crate) end_ms: u64,
-    pub(crate) bucket_ms: u64,
-    pub(crate) buckets: Vec<JobsHistogramBucketSummary>,
-}
-
-#[derive(Serialize)]
 pub(crate) struct JobsResponse {
     pub(crate) jobs: Vec<JobSummary>,
     pub(crate) total: usize,
     pub(crate) next_page_token: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) histogram: Option<JobsHistogramSummary>,
+    pub(crate) histogram: Option<JobHistogram>,
 }
 #[derive(Serialize)]
 pub(crate) struct JobSummary {

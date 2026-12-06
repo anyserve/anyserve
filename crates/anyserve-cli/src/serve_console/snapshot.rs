@@ -1,15 +1,12 @@
 use super::api::{
-    AttemptSummary, HealthSummary, InlinePreviewSummary, InterfacePolicySummary, JobDetail,
-    JobDetailResponse, JobEventSummary, JobSummary, JobsHistogramBucketSummary,
-    JobsHistogramSummary, JournalHealthSummary, JournalStatsSummary, ObjectRefSummary,
-    PoolTierSummary, WorkerLoadSummary, WorkerRollup, WorkerSummary,
+    AttemptSummary, HealthSummary, InlinePreviewSummary, JobDetail, JobDetailResponse,
+    JobEventSummary, JobSummary, JournalHealthSummary, ObjectRefSummary, WorkerLoadSummary,
+    WorkerRollup, WorkerSummary,
 };
 use anyserve_core::runtime::api::{
-    Durability, EventKind, ExecutionEvent, Health, InterfacePolicy, JobHistogram, JobPreview,
-    JobState, JobView, JournalHealth, JournalStats, Metadata, Object, ObjectPreview, WorkerStats,
-    WorkerView,
+    Durability, EventKind, ExecutionEvent, Health, JobPreview, JobState, JobView, JournalHealth,
+    Metadata, Object, ObjectPreview, WorkerStats, WorkerView,
 };
-use std::time::Duration;
 
 pub(crate) use anyserve_core::runtime::api::INSPECTION_PREVIEW_BYTES as INLINE_PREVIEW_LIMIT_BYTES;
 
@@ -30,10 +27,6 @@ pub(crate) fn durability_name(durability: Durability) -> &'static str {
     }
 }
 
-pub(crate) fn duration_ms(duration: Duration) -> u64 {
-    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
-}
-
 pub(crate) fn health_summary(health: Health) -> HealthSummary {
     let (status, message) = match health.journal {
         JournalHealth::Disabled => ("disabled", None),
@@ -44,33 +37,6 @@ pub(crate) fn health_summary(health: Health) -> HealthSummary {
         live: health.live,
         ready: health.ready,
         journal: JournalHealthSummary { status, message },
-    }
-}
-
-pub(crate) fn journal_stats_summary(stats: JournalStats) -> JournalStatsSummary {
-    JournalStatsSummary {
-        pending_ops: stats.pending_ops,
-        committed_batches: stats.committed_batches,
-        committed_ops: stats.committed_ops,
-        last_batch_size: stats.last_batch_size,
-        last_commit_micros: stats.last_commit_micros,
-    }
-}
-
-pub(crate) fn interface_policy_summary(policy: &InterfacePolicy) -> InterfacePolicySummary {
-    InterfacePolicySummary {
-        max_queue: policy.max_queue,
-        queue_timeout_ms: policy.queue_timeout.map(duration_ms),
-        max_in_flight_per_key: policy.max_in_flight_per_key,
-        pool_tiers: policy
-            .pool_tiers
-            .iter()
-            .map(|tier| PoolTierSummary {
-                pool: tier.pool.clone(),
-                spillover_after_ms: duration_ms(tier.spillover_after),
-                reconnect_grace_ms: tier.reconnect_grace.map(duration_ms),
-            })
-            .collect(),
     }
 }
 
@@ -401,26 +367,6 @@ pub(crate) fn inline_preview(bytes: &[u8]) -> Option<String> {
             .trim()
             .to_string(),
     )
-}
-
-pub(crate) fn jobs_histogram_summary(histogram: JobHistogram) -> JobsHistogramSummary {
-    JobsHistogramSummary {
-        start_ms: histogram.start_ms,
-        end_ms: histogram.end_ms,
-        bucket_ms: histogram.bucket_ms,
-        buckets: histogram
-            .buckets
-            .into_iter()
-            .map(|b| JobsHistogramBucketSummary {
-                start_ms: b.start_ms,
-                end_ms: b.end_ms,
-                active: b.active,
-                succeeded: b.succeeded,
-                failed: b.failed,
-                cancelled: b.cancelled,
-            })
-            .collect(),
-    }
 }
 
 pub(crate) fn metadata_value(metadata: &Metadata, key: &str) -> Option<String> {

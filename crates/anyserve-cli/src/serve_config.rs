@@ -9,10 +9,81 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use anyserve_core::auth::AuthPolicy;
-use anyserve_core::runtime::api::{JournalConfig, RuntimeConfig};
+use anyserve_core::runtime::api::{InterfacePolicy, JournalConfig, PoolTier, RuntimeConfig};
+use clap::Args;
+use serde::{Deserialize, Serialize};
 
 use file::AnyserveConfigFile;
 pub(crate) use file::nonempty_trimmed;
+
+pub(crate) fn duration_ms(d: Duration) -> u64 {
+    u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PoolTierDto {
+    pub(crate) pool: String,
+    #[serde(default)]
+    pub(crate) spillover_after_ms: u64,
+    #[serde(default)]
+    pub(crate) reconnect_grace_ms: Option<u64>,
+}
+
+impl From<&PoolTier> for PoolTierDto {
+    fn from(tier: &PoolTier) -> Self {
+        Self {
+            pool: tier.pool.clone(),
+            spillover_after_ms: duration_ms(tier.spillover_after),
+            reconnect_grace_ms: tier.reconnect_grace.map(duration_ms),
+        }
+    }
+}
+
+impl From<PoolTierDto> for PoolTier {
+    fn from(tier: PoolTierDto) -> Self {
+        Self {
+            pool: tier.pool,
+            spillover_after: Duration::from_millis(tier.spillover_after_ms),
+            reconnect_grace: tier.reconnect_grace_ms.map(Duration::from_millis),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct InterfacePolicyDto {
+    #[serde(default)]
+    pub(crate) max_queue: Option<usize>,
+    #[serde(default)]
+    pub(crate) queue_timeout_ms: Option<u64>,
+    #[serde(default)]
+    pub(crate) max_in_flight_per_key: Option<usize>,
+    #[serde(default)]
+    pub(crate) pool_tiers: Vec<PoolTierDto>,
+}
+
+impl From<&InterfacePolicy> for InterfacePolicyDto {
+    fn from(policy: &InterfacePolicy) -> Self {
+        Self {
+            max_queue: policy.max_queue,
+            queue_timeout_ms: policy.queue_timeout.map(duration_ms),
+            max_in_flight_per_key: policy.max_in_flight_per_key,
+            pool_tiers: policy.pool_tiers.iter().map(PoolTierDto::from).collect(),
+        }
+    }
+}
+
+impl From<InterfacePolicyDto> for InterfacePolicy {
+    fn from(policy: InterfacePolicyDto) -> Self {
+        Self {
+            max_queue: policy.max_queue,
+            queue_timeout: policy.queue_timeout_ms.map(Duration::from_millis),
+            max_in_flight_per_key: policy.max_in_flight_per_key,
+            pool_tiers: policy.pool_tiers.into_iter().map(PoolTier::from).collect(),
+        }
+    }
+}
 
 const DEFAULT_CONSOLE_LISTEN: &str = "127.0.0.1:3001";
 const DEFAULT_REVOCATION_POLL_MS: u64 = 2_000;
@@ -61,23 +132,53 @@ impl Default for GrpcConfig {
     }
 }
 
-#[derive(Clone, Default, Eq, PartialEq)]
+#[derive(Args, Clone, Default, Eq, PartialEq)]
 pub struct ServeOverrides {
+    #[arg(long = "config", value_name = "PATH")]
     pub config: Option<PathBuf>,
+    #[arg(long = "grpc-host")]
     pub grpc_host: Option<String>,
+    #[arg(long = "grpc-port")]
     pub grpc_port: Option<u16>,
+    #[arg(
+        long = "grpc-tls-enabled",
+        num_args = 0..=1,
+        default_missing_value = "true"
+    )]
     pub grpc_tls_enabled: Option<bool>,
+    #[arg(long = "grpc-cert-file")]
     pub grpc_cert_file: Option<String>,
+    #[arg(long = "grpc-key-file")]
     pub grpc_key_file: Option<String>,
+    /// Disable the gRPC listener (requires --console-listen or [console] in config).
+    #[arg(long = "no-grpc")]
     pub no_grpc: bool,
+    /// Disable durable jobs and keep the runtime entirely in memory.
+    #[arg(long, conflicts_with = "journal_path")]
     pub ephemeral: bool,
+    /// SQLite recovery journal (default: .anyserve/journal.sqlite).
+    #[arg(long = "journal", value_name = "PATH")]
     pub journal_path: Option<PathBuf>,
+    /// Maximum SQLite journal size in bytes (ANYSERVE_JOURNAL_MAX_BYTES / [journal].max_bytes).
+    #[arg(long = "journal-max-bytes", value_name = "BYTES")]
     pub journal_max_bytes: Option<u64>,
+    /// Approximate process memory limit in MiB used to scale byte budgets automatically.
+    #[arg(long = "memory-limit", value_name = "MB")]
     pub memory_limit_mb: Option<u64>,
+    /// Enable and bind the HTTP console / management API listener (e.g. 127.0.0.1:3001).
+    #[arg(long = "console-listen", value_name = "ADDR")]
     pub console_listen: Option<String>,
+    /// Public endpoint URL advertised to clients and workers (overrides [console].public_endpoint and ANYSERVE_PUBLIC_ENDPOINT).
+    #[arg(long = "public-endpoint", value_name = "URL")]
     pub public_endpoint: Option<String>,
+    /// Static client bearer token (repeatable; comma-separated values are split).
+    #[arg(long = "client-token", value_name = "TOKEN")]
     pub client_tokens: Vec<String>,
+    /// Static worker bearer token (repeatable; comma-separated values are split).
+    #[arg(long = "worker-token", value_name = "TOKEN")]
     pub worker_tokens: Vec<String>,
+    /// Generate (or reload from <journal_dir>/tokens.env) random client and worker tokens when no auth is configured.
+    #[arg(long = "auto-token")]
     pub auto_token: bool,
 }
 
@@ -326,12 +427,15 @@ fn resolve_positive_u64_override(
     }
 }
 
-fn auto_token_file_path(journal: Option<&JournalConfig>) -> Option<PathBuf> {
+pub(crate) fn sqlite_sibling_path(
+    journal: Option<&JournalConfig>,
+    filename: &str,
+) -> Option<PathBuf> {
     let journal = journal.filter(|j| j.postgres.is_none() && j.cloudflare.is_none())?;
     Some(
         match journal.path.parent().filter(|d| !d.as_os_str().is_empty()) {
-            Some(dir) => dir.join(AUTO_TOKEN_FILE_NAME),
-            None => PathBuf::from(AUTO_TOKEN_FILE_NAME),
+            Some(dir) => dir.join(filename),
+            None => PathBuf::from(filename),
         },
     )
 }
@@ -339,7 +443,7 @@ fn auto_token_file_path(journal: Option<&JournalConfig>) -> Option<PathBuf> {
 fn resolve_or_generate_auto_tokens(
     journal: Option<&JournalConfig>,
 ) -> Result<(AutoTokens, Vec<String>, Vec<String>)> {
-    let persisted_path = auto_token_file_path(journal);
+    let persisted_path = sqlite_sibling_path(journal, AUTO_TOKEN_FILE_NAME);
     if let Some(path) = &persisted_path
         && let Some((clients, workers)) = read_auto_tokens_file(path)?
     {
@@ -358,7 +462,13 @@ fn resolve_or_generate_auto_tokens(
     let client_token = anyserve_core::auth::generate_token(CLIENT_TOKEN_PREFIX);
     let worker_token = anyserve_core::auth::generate_token(WORKER_TOKEN_PREFIX);
     if let Some(path) = &persisted_path {
-        write_auto_tokens_file(path, &client_token, &worker_token)?;
+        let content = format!(
+            "{}={client_token}\n{}={worker_token}\n",
+            file::DEFAULT_CLIENT_TOKENS_ENV,
+            file::DEFAULT_WORKER_TOKENS_ENV,
+        );
+        write_private_file(path, content.as_bytes())
+            .with_context(|| format!("write auto-token file {}", path.display()))?;
     }
     Ok((
         AutoTokens {
@@ -417,16 +527,11 @@ fn parse_tokens_env(raw: &str) -> Option<(Vec<String>, Vec<String>)> {
     clients.zip(workers)
 }
 
-fn write_auto_tokens_file(path: &Path, client_token: &str, worker_token: &str) -> Result<()> {
+pub(crate) fn write_private_file(path: &Path, bytes: &[u8]) -> Result<()> {
     if let Some(parent) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
         fs::create_dir_all(parent)
             .with_context(|| format!("create directory for {}", path.display()))?;
     }
-    let content = format!(
-        "{}={client_token}\n{}={worker_token}\n",
-        file::DEFAULT_CLIENT_TOKENS_ENV,
-        file::DEFAULT_WORKER_TOKENS_ENV,
-    );
     let mut options = fs::OpenOptions::new();
     options.write(true).create(true).truncate(true);
     #[cfg(unix)]
@@ -436,16 +541,16 @@ fn write_auto_tokens_file(path: &Path, client_token: &str, worker_token: &str) -
     }
     let mut file = options
         .open(path)
-        .with_context(|| format!("open auto-token file {}", path.display()))?;
+        .with_context(|| format!("open {}", path.display()))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         file.set_permissions(fs::Permissions::from_mode(0o600))
             .with_context(|| format!("set 0600 permissions on {}", path.display()))?;
     }
-    file.write_all(content.as_bytes())
-        .with_context(|| format!("write auto-token file {}", path.display()))?;
+    file.write_all(bytes)
+        .with_context(|| format!("write {}", path.display()))?;
     file.sync_all()
-        .with_context(|| format!("sync auto-token file {}", path.display()))?;
+        .with_context(|| format!("sync {}", path.display()))?;
     Ok(())
 }
