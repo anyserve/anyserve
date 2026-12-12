@@ -3156,3 +3156,98 @@ async fn public_demo_namespace_is_strictly_read_only_and_isolated() {
     drop(c);
     runtime.shutdown().await;
 }
+
+#[tokio::test]
+async fn public_demo_caches_read_only_responses_and_sets_poll_cadence() {
+    let runtime = test_runtime().await;
+    submit(
+        &runtime,
+        Some("demo-live"),
+        spec("llm.vllm.chat.v1", Durability::Ephemeral),
+    )
+    .await;
+
+    let auth = AuthPolicy::new(["op-tok".to_string()], ["w-op".to_string()]).with_scoped_tokens([
+        ScopedToken {
+            token: "c-alice".into(),
+            role: Role::Client,
+            namespace: "gh-alice".into(),
+            subject: "gh:alice".into(),
+            forced_pool: None,
+        },
+    ]);
+    let c = ConsoleClient::spawn(
+        runtime.clone(),
+        auth,
+        ControlPlaneMetadata {
+            grpc_enabled: true,
+            grpc_listen: "127.0.0.1:50052".into(),
+            grpc_tls_enabled: false,
+            public_endpoint: Some("https://demo.example.com".into()),
+            auth_portal_url: Some("https://demo.example.com/tokens".into()),
+            public_demo_namespace: Some("demo-live".into()),
+            revocation_sync_ok: None,
+            settings_path: None,
+        },
+    )
+    .await;
+
+    let first_resp = c.send(Method::GET, "/api/overview", None).await;
+    assert_eq!(first_resp.status().as_u16(), 200);
+    assert_eq!(first_resp.headers()["cache-control"], "public, max-age=2");
+    assert_eq!(first_resp.headers()["vary"], "Origin, Authorization");
+    let first_body: Value = first_resp.json().await.unwrap();
+    assert_eq!(first_body["control_plane"]["recommended_poll_ms"], 5_000);
+    assert_eq!(first_body["queue"]["active"], 1);
+
+    submit(
+        &runtime,
+        Some("demo-live"),
+        spec("llm.vllm.chat.v1", Durability::Ephemeral),
+    )
+    .await;
+
+    let cached_resp = c.send(Method::GET, "/api/overview", None).await;
+    assert_eq!(cached_resp.status().as_u16(), 200);
+    assert_eq!(cached_resp.headers()["cache-control"], "public, max-age=2");
+    assert_eq!(cached_resp.headers()["vary"], "Origin, Authorization");
+    let cached_body: Value = cached_resp.json().await.unwrap();
+    assert_eq!(cached_body["queue"]["active"], 1);
+    assert_eq!(
+        cached_body["refreshed_at_ms"],
+        first_body["refreshed_at_ms"]
+    );
+
+    let op_resp = c.send(Method::GET, "/api/overview", Some("op-tok")).await;
+    assert_eq!(op_resp.status().as_u16(), 200);
+    assert!(op_resp.headers().get("cache-control").is_none());
+    let op_body: Value = op_resp.json().await.unwrap();
+    assert!(
+        op_body["control_plane"]
+            .get("recommended_poll_ms")
+            .is_none()
+    );
+    assert_eq!(op_body["queue"]["active"], 2);
+
+    let alice_resp = c.send(Method::GET, "/api/overview", Some("c-alice")).await;
+    assert_eq!(alice_resp.status().as_u16(), 200);
+    assert!(alice_resp.headers().get("cache-control").is_none());
+    let alice_body: Value = alice_resp.json().await.unwrap();
+    assert!(
+        alice_body["control_plane"]
+            .get("recommended_poll_ms")
+            .is_none()
+    );
+    assert_eq!(alice_body["queue"]["active"], 0);
+
+    for i in 0..80 {
+        let resp = c
+            .send(Method::GET, &format!("/api/jobs?q=burst{i}"), None)
+            .await;
+        assert_eq!(resp.status().as_u16(), 200);
+        assert_eq!(resp.headers()["cache-control"], "public, max-age=2");
+    }
+
+    drop(c);
+    runtime.shutdown().await;
+}
