@@ -7,7 +7,7 @@
 use std::collections::VecDeque;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -16,6 +16,7 @@ use bytes::{Bytes, BytesMut};
 use futures::{Stream, StreamExt};
 use pin_project_lite::pin_project;
 use tokio::sync::{mpsc, oneshot};
+use tonic::metadata::AsciiMetadataKey;
 use tonic::transport::Channel;
 use tonic::{Request, Response, Status, Streaming};
 
@@ -27,7 +28,7 @@ use crate::grpc_forward::{self, ChannelPool, InboundForwardStream};
 use crate::router::RuntimeRouter;
 use crate::runtime::Runtime;
 use crate::runtime::api::{ErrorInfo, Limits, Metadata, Object, codes, metadata_bytes};
-use crate::runtime::events::{ByteBudget, Permit, budgeted_bytes};
+use crate::runtime::events::{ByteBudget, Permit, budgeted_bytes, budgeted_copy};
 use crate::runtime::input::InputStatus;
 use crate::runtime::state::FinishStatus;
 use crate::runtime::worker::{
@@ -163,6 +164,9 @@ impl WorkerGrpcService {
         F: FnOnce(WorkerClient<Channel>, Request<InboundForwardStream<Req>>) -> Fut,
         Fut: std::future::Future<Output = Result<Response<Streaming<Resp>>, Status>>,
     {
+        if runtime.is_leader_active() {
+            return Ok(Err(request));
+        }
         let has_hop = grpc_forward::has_forward_hop(request.metadata());
         let Some((endpoint, channel)) =
             grpc_forward::standby_leader_channel(&self.channels, runtime, has_hop).await?
@@ -218,6 +222,9 @@ pub(crate) fn finish_to_proto(status: FinishStatus) -> pb::AttemptDown {
     }
 }
 
+static NAMESPACE_HEADER_KEY: LazyLock<AsciiMetadataKey> =
+    LazyLock::new(|| AsciiMetadataKey::from_static(NAMESPACE_HEADER));
+
 fn worker_principal<T>(request: &Request<T>) -> Result<Principal, Status> {
     if let Some(principal) = request.extensions().get::<Principal>() {
         if principal.role == Role::Client {
@@ -229,7 +236,7 @@ fn worker_principal<T>(request: &Request<T>) -> Result<Principal, Status> {
     }
     let namespace = match request
         .metadata()
-        .get(NAMESPACE_HEADER)
+        .get(&*NAMESPACE_HEADER_KEY)
         .and_then(|value| value.to_str().ok())
         .map(str::trim)
         .filter(|value| !value.is_empty())
@@ -294,6 +301,7 @@ impl Worker for WorkerGrpcService {
             let mut last_activity = tokio::time::Instant::now();
             let hb_sleep = tokio::time::sleep_until(last_activity + timeout);
             tokio::pin!(hb_sleep);
+            let mut batch = Vec::with_capacity(16);
             loop {
                 tokio::select! {
                     _ = &mut closed_rx => break,
@@ -310,8 +318,35 @@ impl Worker for WorkerGrpcService {
                     next = inbound.message() => match next {
                         Ok(Some(pb::WorkerMessage { msg: Some(msg) })) => {
                             last_activity = tokio::time::Instant::now();
-                            if let Err(error) = runtime.session_message(&session_id, connection, msg)
-                            {
+                            batch.push(msg);
+                            let closed = std::future::poll_fn(|cx| {
+                                let mut stream = Pin::new(&mut inbound);
+                                for _ in 0..15 {
+                                    match stream.as_mut().poll_next(cx) {
+                                        Poll::Ready(Some(Ok(pb::WorkerMessage { msg: Some(msg) }))) => {
+                                            batch.push(msg);
+                                        }
+                                        Poll::Ready(Some(Ok(pb::WorkerMessage { msg: None }))) => {}
+                                        Poll::Ready(Some(Err(status))) => {
+                                            tracing::debug!(
+                                                session_id,
+                                                status = %status,
+                                                "worker session stream failed"
+                                            );
+                                            return Poll::Ready(true);
+                                        }
+                                        Poll::Ready(None) => return Poll::Ready(true),
+                                        Poll::Pending => break,
+                                    }
+                                }
+                                Poll::Ready(false)
+                            })
+                            .await;
+                            for error in runtime.session_messages_batch(
+                                &session_id,
+                                connection,
+                                &mut batch,
+                            ) {
                                 if error.kind == ErrorKind::StaleLease {
                                     tracing::debug!(
                                         session_id,
@@ -325,6 +360,9 @@ impl Worker for WorkerGrpcService {
                                         "invalid worker message"
                                     );
                                 }
+                            }
+                            if closed {
+                                break;
                             }
                         }
                         Ok(Some(pb::WorkerMessage { msg: None })) => {}
@@ -738,14 +776,11 @@ impl ResultAssembler {
                         // Small retained results copy into a tight buffer so
                         // 10k retained jobs never pin multi-KiB HTTP/2 frames.
                         let data = if chunk.data.len() >= 4096 {
-                            chunk.data
+                            budgeted_bytes(chunk.data, permit)
                         } else {
-                            Bytes::copy_from_slice(&chunk.data)
+                            budgeted_copy(&chunk.data, permit)
                         };
-                        self.objects.push(Object::Inline {
-                            data: budgeted_bytes(data, permit),
-                            metadata,
-                        });
+                        self.objects.push(Object::Inline { data, metadata });
                     }
                 }
                 self.next_index = chunk.index + 1;

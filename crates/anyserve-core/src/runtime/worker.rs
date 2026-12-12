@@ -5,6 +5,7 @@ use std::collections::{BTreeSet, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
+use ahash::AHashSet;
 use anyserve_proto::v2 as pb;
 use bytes::Bytes;
 use tokio::sync::{mpsc, oneshot};
@@ -547,7 +548,7 @@ impl Runtime {
                     max_concurrency: validated.max_concurrency,
                     reported_free: validated.max_concurrency,
                     assigned_since_report: 0,
-                    active: BTreeSet::new(),
+                    active: AHashSet::new(),
                     reserved: Default::default(),
                     load: WorkerLoad::default(),
                     draining: false,
@@ -722,16 +723,16 @@ impl Runtime {
         }
     }
 
-    pub(crate) fn session_message(
+    fn apply_session_message_locked(
         &self,
+        st: &mut State,
         session_id: &str,
         connection: u64,
         message: pb::worker_message::Msg,
+        now: u64,
+        should_dispatch: &mut bool,
     ) -> Result<(), RuntimeError> {
-        self.ensure_active_leader()?;
         let inner = &self.inner;
-        let mut st = inner.lock();
-        let now = now_ms();
         match message {
             pb::worker_message::Msg::Hello(_) => {
                 let _ = st
@@ -739,11 +740,10 @@ impl Runtime {
                     .get(session_id)
                     .filter(|session| session.connection == connection && session.tx.is_some())
                     .ok_or_else(|| RuntimeError::stale("session is no longer current"))?;
-                return Err(RuntimeError::invalid("Hello may only open a session"));
+                Err(RuntimeError::invalid("Hello may only open a session"))
             }
             pb::worker_message::Msg::Credit(credit) => {
-                let state = &mut *st;
-                let session = state
+                let session = st
                     .sessions
                     .get_mut(session_id)
                     .filter(|session| session.connection == connection && session.tx.is_some())
@@ -751,17 +751,14 @@ impl Runtime {
                 session.last_seen_ms = now;
                 session.reported_free = credit.free_slots;
                 session.assigned_since_report = 0;
-                if let Some(record) = state.workers.get_mut(&session.worker_key) {
+                if let Some(record) = st.workers.get_mut(&session.worker_key) {
                     record.last_seen_ms = record.last_seen_ms.max(now);
                 }
-                if !state.queued_jobs_empty() {
-                    inner.dispatch_locked(state, now);
-                }
-                return Ok(());
+                *should_dispatch = true;
+                Ok(())
             }
             pb::worker_message::Msg::Heartbeat(heartbeat) => {
-                let state = &mut *st;
-                let session = state
+                let session = st
                     .sessions
                     .get_mut(session_id)
                     .filter(|session| session.connection == connection && session.tx.is_some())
@@ -770,10 +767,10 @@ impl Runtime {
                 if let Some(load) = heartbeat.load {
                     session.load = worker_load(load);
                 }
-                if let Some(record) = state.workers.get_mut(&session.worker_key) {
+                if let Some(record) = st.workers.get_mut(&session.worker_key) {
                     record.last_seen_ms = record.last_seen_ms.max(now);
                 }
-                return Ok(());
+                Ok(())
             }
             other => {
                 let (session_arc_id, worker_key, draining_leases) = {
@@ -797,7 +794,6 @@ impl Runtime {
                     };
                     (Arc::clone(&session.id), session.worker_key.clone(), leases)
                 };
-                let mut may_free_slot = false;
                 match other {
                     pb::worker_message::Msg::Draining(draining) => {
                         if draining.preempting {
@@ -818,7 +814,7 @@ impl Runtime {
                                 });
                                 if preemptable {
                                     inner.attempt_ended_locked(
-                                        &mut st,
+                                        st,
                                         &job_id,
                                         ErrorInfo::new(
                                             codes::WORKER_PREEMPTED,
@@ -829,7 +825,7 @@ impl Runtime {
                                         None,
                                         now,
                                     );
-                                    may_free_slot = true;
+                                    *should_dispatch = true;
                                 }
                             }
                         }
@@ -838,8 +834,8 @@ impl Runtime {
                         if st.leases.get(ack.lease_id.as_str()).is_some_and(|lease| {
                             lease.session_id.as_ref() == session_id && lease.cancelling
                         }) {
-                            inner.release_lease_locked(&mut st, &ack.lease_id);
-                            may_free_slot = true;
+                            inner.release_lease_locked(st, &ack.lease_id);
+                            *should_dispatch = true;
                         }
                     }
                     pb::worker_message::Msg::AssignReply(reply) => {
@@ -876,14 +872,14 @@ impl Runtime {
                                 )
                             };
                             inner.attempt_ended_locked(
-                                &mut st,
+                                st,
                                 &job_id,
                                 ErrorInfo::new(codes::WORKER_REJECTED, reason, true),
                                 LeaseEnd::Release,
                                 None,
                                 now,
                             );
-                            may_free_slot = true;
+                            *should_dispatch = true;
                         }
                     }
                     pb::worker_message::Msg::Hello(_)
@@ -893,12 +889,71 @@ impl Runtime {
                 if let Some(record) = st.workers.get_mut(&worker_key) {
                     record.last_seen_ms = record.last_seen_ms.max(now);
                 }
-                if may_free_slot && !st.queued_jobs_empty() {
-                    inner.dispatch_locked(&mut st, now);
-                }
+                Ok(())
             }
         }
-        Ok(())
+    }
+
+    pub(crate) fn session_message(
+        &self,
+        session_id: &str,
+        connection: u64,
+        message: pb::worker_message::Msg,
+    ) -> Result<(), RuntimeError> {
+        self.ensure_active_leader()?;
+        let inner = &self.inner;
+        let mut st = inner.lock();
+        let now = now_ms();
+        let mut should_dispatch = false;
+        let result = self.apply_session_message_locked(
+            &mut st,
+            session_id,
+            connection,
+            message,
+            now,
+            &mut should_dispatch,
+        );
+        if should_dispatch && !st.queued_jobs_empty() {
+            inner.dispatch_locked(&mut st, now);
+        }
+        result
+    }
+
+    pub(crate) fn session_messages_batch(
+        &self,
+        session_id: &str,
+        connection: u64,
+        messages: &mut Vec<pb::worker_message::Msg>,
+    ) -> Vec<RuntimeError> {
+        let mut errors = Vec::new();
+        if messages.is_empty() {
+            return errors;
+        }
+        if let Err(err) = self.ensure_active_leader() {
+            messages.clear();
+            errors.push(err);
+            return errors;
+        }
+        let inner = &self.inner;
+        let mut st = inner.lock();
+        let now = now_ms();
+        let mut should_dispatch = false;
+        for message in messages.drain(..) {
+            if let Err(err) = self.apply_session_message_locked(
+                &mut st,
+                session_id,
+                connection,
+                message,
+                now,
+                &mut should_dispatch,
+            ) {
+                errors.push(err);
+            }
+        }
+        if should_dispatch && !st.queued_jobs_empty() {
+            inner.dispatch_locked(&mut st, now);
+        }
+        errors
     }
 
     /// The control stream of `connection` ended. Its leases survive for one
@@ -3867,5 +3922,82 @@ mod tests {
                 .unwrap(),
             FinishStatus::Committed
         );
+    }
+
+    #[tokio::test]
+    async fn session_messages_batch_processes_all_messages_and_isolates_errors() {
+        let runtime = Runtime::start(RuntimeConfig::default()).await.unwrap();
+        let mut session = runtime.open_session(hello("w", "", Vec::new())).unwrap();
+        assert!(matches!(
+            next_message(&mut session).await,
+            pb::server_message::Msg::Welcome(_)
+        ));
+        runtime
+            .session_message(
+                &session.session_id,
+                session.connection,
+                pb::worker_message::Msg::Credit(pb::Credit { free_slots: 1 }),
+            )
+            .unwrap();
+
+        let job1 = submit_slot_job(&runtime).await;
+        let assign1 = next_assign(&mut session).await;
+        assert_eq!(assign1.job_id, job1);
+
+        let job2 = submit_slot_job(&runtime).await;
+        assert_eq!(
+            runtime.get_job(&job2, false).await.unwrap().state,
+            JobState::Queued
+        );
+
+        let mut batch = vec![
+            pb::worker_message::Msg::AssignReply(pb::AssignReply {
+                lease_id: assign1.lease_id.clone(),
+                accepted: true,
+                reject_reason: String::new(),
+            }),
+            pb::worker_message::Msg::AssignReply(pb::AssignReply {
+                lease_id: "stale-lease".to_string(),
+                accepted: true,
+                reject_reason: String::new(),
+            }),
+            pb::worker_message::Msg::Credit(pb::Credit { free_slots: 1 }),
+            pb::worker_message::Msg::Heartbeat(pb::Heartbeat {
+                load: Some(pb::Load {
+                    queued: 3,
+                    running: 2,
+                    utilization: 0.5,
+                    custom: Default::default(),
+                }),
+            }),
+        ];
+        let errors =
+            runtime.session_messages_batch(&session.session_id, session.connection, &mut batch);
+        assert!(batch.is_empty());
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0].kind, ErrorKind::StaleLease);
+
+        let assign2 = next_assign(&mut session).await;
+        assert_eq!(assign2.job_id, job2);
+
+        let worker = runtime.find_worker("default", "w").unwrap();
+        assert_eq!(worker.load.queued, 3);
+        assert_eq!(worker.load.running, 2);
+        assert_eq!(worker.load.utilization, 0.5);
+
+        let mut bad_then_good = vec![
+            pb::worker_message::Msg::Hello(hello("w", "", Vec::new())),
+            pb::worker_message::Msg::Credit(pb::Credit { free_slots: 0 }),
+        ];
+        let errors = runtime.session_messages_batch(
+            &session.session_id,
+            session.connection,
+            &mut bad_then_good,
+        );
+        assert!(bad_then_good.is_empty());
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0].kind, ErrorKind::InvalidArgument);
+        assert_eq!(runtime.find_worker("default", "w").unwrap().free_slots, 0);
+        check(&runtime);
     }
 }

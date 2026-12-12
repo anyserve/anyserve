@@ -1204,7 +1204,7 @@ pub(crate) struct Session {
     pub assigned_since_report: u32,
     /// Leases holding this session's capacity; change only through
     /// `attach` / `detach` so `reserved` stays their sum.
-    pub active: BTreeSet<Arc<str>>,
+    pub active: AHashSet<Arc<str>>,
     /// Capacity reserved by `active`, kept incrementally so dispatch does not
     /// walk the leases.
     pub reserved: Capacity,

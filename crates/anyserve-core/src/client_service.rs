@@ -6,13 +6,14 @@
 
 use std::borrow::Cow;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
 use anyserve_proto::v2::{self as pb, client_client::ClientClient, client_server::Client};
 use futures::{Stream, StreamExt};
 use pin_project_lite::pin_project;
+use tonic::metadata::AsciiMetadataKey;
 use tonic::transport::Channel;
 use tonic::{Request, Response, Status, Streaming};
 
@@ -24,13 +25,16 @@ use crate::grpc_forward::{self, ChannelPool};
 use crate::router::RuntimeRouter;
 use crate::runtime::{Runtime, api};
 
+static NAMESPACE_HEADER_KEY: LazyLock<AsciiMetadataKey> =
+    LazyLock::new(|| AsciiMetadataKey::from_static(NAMESPACE_HEADER));
+
 fn request_namespace<T>(request: &Request<T>) -> Result<Cow<'_, str>, Status> {
     if let Some(principal) = request.extensions().get::<Principal>() {
         return Ok(Cow::Borrowed(principal.namespace.as_str()));
     }
     match request
         .metadata()
-        .get(NAMESPACE_HEADER)
+        .get(&*NAMESPACE_HEADER_KEY)
         .and_then(|value| value.to_str().ok())
         .map(str::trim)
         .filter(|value| !value.is_empty())
@@ -44,10 +48,10 @@ fn merge_grpc_trace_headers(
     spec: Option<&mut pb::JobSpec>,
     headers: &tonic::metadata::MetadataMap,
 ) {
-    if let Some(spec) = spec {
-        crate::trace::merge_trace_headers_into_proto(&mut spec.metadata, |key| {
-            headers.get(key).and_then(|value| value.to_str().ok())
-        });
+    if !headers.is_empty()
+        && let Some(spec) = spec
+    {
+        crate::trace::merge_grpc_trace_headers_into_proto(&mut spec.metadata, headers);
     }
 }
 
@@ -83,17 +87,22 @@ impl ClientGrpcService {
         &self,
         request: &Request<T>,
     ) -> impl std::future::Future<Output = Result<RouteTarget, Status>> + Send + '_ {
-        let namespace = request_namespace(request).map(|ns| {
-            if ns == DEFAULT_NAMESPACE {
+        let resolved = request_namespace(request).map(|ns| {
+            let namespace = if ns == DEFAULT_NAMESPACE {
                 Cow::Borrowed(DEFAULT_NAMESPACE)
             } else {
                 Cow::Owned(ns.into_owned())
-            }
-        });
-        let has_hop = grpc_forward::has_forward_hop(request.metadata());
-        async move {
-            let namespace = namespace?;
+            };
             let runtime = self.router.runtime_for_namespace(&namespace);
+            let standby_hop = (!runtime.is_leader_active())
+                .then(|| grpc_forward::has_forward_hop(request.metadata()));
+            (namespace, runtime, standby_hop)
+        });
+        async move {
+            let (namespace, runtime, standby_hop) = resolved?;
+            let Some(has_hop) = standby_hop else {
+                return Ok(RouteTarget::Local { namespace, runtime });
+            };
             match grpc_forward::standby_leader_channel(&self.channels, &runtime, has_hop).await? {
                 Some((endpoint, channel)) => Ok(RouteTarget::Forward {
                     endpoint,

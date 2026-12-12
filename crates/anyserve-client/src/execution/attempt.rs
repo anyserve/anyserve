@@ -538,16 +538,39 @@ impl Attempt {
             ));
         }
         let overhead = 64
-            + metadata
-                .iter()
-                .map(|(key, value)| key.len() + value.len())
-                .sum::<usize>();
+            + if metadata.is_empty() {
+                0
+            } else {
+                metadata
+                    .iter()
+                    .map(|(key, value)| key.len() + value.len())
+                    .sum::<usize>()
+            };
         let payload = self
             .window_bytes
             .checked_sub(overhead)
             .filter(|size| *size > 0)
             .ok_or_else(|| Status::resource_exhausted("frame metadata exceeds the attempt window"))?
             .min(self.chunk_bytes);
+        if self.unacked.capacity() == 0 {
+            self.unacked.reserve(32);
+        }
+        if data.len() <= payload {
+            let charged = data.len() + overhead;
+            self.reserve(charged).await?;
+            let sequence = self.next_sequence;
+            self.send(v2::attempt_up::Msg::Frame(v2::Frame {
+                sequence,
+                data,
+                metadata,
+                progress,
+            }))
+            .await?;
+            self.unacked.push_back((sequence, charged));
+            self.frame_bytes += charged;
+            self.next_sequence += 1;
+            return Ok(());
+        }
         let chunks = data.len().div_ceil(payload).max(1);
         for index in 0..chunks {
             let start = index * payload;
@@ -743,6 +766,18 @@ impl Attempt {
                     uri,
                 }))
                 .await?;
+            } else if data.len() <= self.chunk_bytes {
+                let len = data.len();
+                self.reserve(len).await?;
+                self.send(v2::attempt_up::Msg::Result(v2::ResultChunk {
+                    index: index as u32,
+                    data,
+                    last: true,
+                    metadata: object.metadata.clone(),
+                    uri: String::new(),
+                }))
+                .await?;
+                self.result_sent += len as u64;
             } else {
                 let mut offset = 0;
                 while offset < data.len() {

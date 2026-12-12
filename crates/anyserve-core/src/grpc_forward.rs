@@ -4,7 +4,7 @@
 )]
 
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -14,7 +14,7 @@ use anyserve_proto::wire::FORWARD_HOP_HEADER;
 use futures::Stream;
 use parking_lot::Mutex;
 use pin_project_lite::pin_project;
-use tonic::metadata::{MetadataMap, MetadataValue};
+use tonic::metadata::{AsciiMetadataKey, MetadataMap, MetadataValue};
 use tonic::transport::{Channel, ClientTlsConfig, Endpoint};
 use tonic::{Code, Extensions, Request, Status, Streaming};
 
@@ -95,12 +95,15 @@ pub(crate) fn worker_client(channel: Channel) -> WorkerClient<Channel> {
         .max_encoding_message_size(anyserve_proto::MAX_MESSAGE_SIZE)
 }
 
+static FORWARD_HOP_KEY: LazyLock<AsciiMetadataKey> =
+    LazyLock::new(|| AsciiMetadataKey::from_static(FORWARD_HOP_HEADER));
+
 pub(crate) fn has_forward_hop(metadata: &MetadataMap) -> bool {
-    metadata.get(FORWARD_HOP_HEADER).is_some()
+    metadata.get(&*FORWARD_HOP_KEY).is_some()
 }
 
 fn insert_forward_hop(metadata: &mut MetadataMap) {
-    metadata.insert(FORWARD_HOP_HEADER, MetadataValue::from_static("1"));
+    metadata.insert(&*FORWARD_HOP_KEY, MetadataValue::from_static("1"));
 }
 
 pub(crate) fn forwarded_request<T>(request: Request<T>) -> Request<T> {

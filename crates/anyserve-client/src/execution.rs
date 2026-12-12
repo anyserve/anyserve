@@ -79,13 +79,16 @@ impl JitteredBackoff {
 #[derive(Clone)]
 struct StickyEndpointPool<T> {
     endpoints: Arc<Vec<String>>,
+    single: Option<T>,
     slot: Arc<Mutex<(usize, T)>>,
 }
 
 impl<T: Clone> StickyEndpointPool<T> {
     fn from_slot(endpoints: Arc<Vec<String>>, idx: usize, client: T) -> Self {
+        let single = (endpoints.len() == 1).then(|| client.clone());
         Self {
             endpoints,
+            single,
             slot: Arc::new(Mutex::new((idx, client))),
         }
     }
@@ -146,7 +149,7 @@ impl<T: Clone> StickyEndpointPool<T> {
         OpFut: std::future::Future<Output = Result<Out, (Status, bool)>>,
     {
         if self.endpoints.len() == 1 && failover_timeout.is_zero() {
-            let (_, primary) = self.slot.lock().expect("endpoint slot poisoned").clone();
+            let primary = self.single.as_ref().expect("single endpoint").clone();
             return op(primary, req).await.map_err(|(status, _)| status);
         }
 

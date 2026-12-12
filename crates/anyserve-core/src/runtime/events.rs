@@ -135,6 +135,50 @@ pub(crate) fn budgeted_bytes(data: Bytes, permit: Permit) -> Bytes {
     })
 }
 
+const BUDGETED_SMALL_CAP: usize = 256;
+
+struct BudgetedSmall {
+    data: [u8; BUDGETED_SMALL_CAP],
+    len: u16,
+    _permit: Permit,
+}
+
+impl AsRef<[u8]> for BudgetedSmall {
+    fn as_ref(&self) -> &[u8] {
+        &self.data[..self.len as usize]
+    }
+}
+
+struct BudgetedOwned {
+    data: Box<[u8]>,
+    _permit: Permit,
+}
+
+impl AsRef<[u8]> for BudgetedOwned {
+    fn as_ref(&self) -> &[u8] {
+        &self.data
+    }
+}
+
+pub(crate) fn budgeted_copy(slice: &[u8], permit: Permit) -> Bytes {
+    if slice.is_empty() {
+        return Bytes::new();
+    }
+    if slice.len() <= BUDGETED_SMALL_CAP {
+        let mut data = [0u8; BUDGETED_SMALL_CAP];
+        data[..slice.len()].copy_from_slice(slice);
+        return Bytes::from_owner(BudgetedSmall {
+            data,
+            len: slice.len() as u16,
+            _permit: permit,
+        });
+    }
+    Bytes::from_owner(BudgetedOwned {
+        data: slice.to_vec().into_boxed_slice(),
+        _permit: permit,
+    })
+}
+
 #[derive(Clone)]
 pub(crate) struct OutputWithMeta {
     data: Bytes,
@@ -1984,5 +2028,28 @@ mod tests {
         }
         assert_eq!(drained, vec![3, 4, 5, 6]);
         assert!(q.is_empty());
+    }
+
+    #[test]
+    fn budgeted_copy_preserves_bytes_and_releases_permit_across_size_tiers() {
+        let budget = Arc::new(ByteBudget::new(2048));
+
+        let empty_permit = Permit::new(budget.clone());
+        let empty = budgeted_copy(&[], empty_permit);
+        assert!(empty.is_empty());
+        assert_eq!(budget.used(), 0);
+
+        for len in [1usize, 64, BUDGETED_SMALL_CAP, BUDGETED_SMALL_CAP + 1, 1024] {
+            let payload: Vec<u8> = (0..len).map(|i| (i & 0xff) as u8).collect();
+            let mut permit = Permit::new(budget.clone());
+            assert!(permit.grow(len));
+            let bytes = budgeted_copy(&payload, permit);
+            assert_eq!(bytes.as_ref(), payload.as_slice());
+            let slice = bytes.slice(0..1);
+            drop(bytes);
+            assert_eq!(budget.used(), len as u64, "len={len}");
+            drop(slice);
+            assert_eq!(budget.used(), 0, "len={len}");
+        }
     }
 }

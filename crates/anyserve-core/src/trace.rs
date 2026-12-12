@@ -5,8 +5,21 @@
 //! idempotency fingerprints (`IDENTITY_EXCLUDED_METADATA_KEYS`).
 
 use std::collections::HashMap;
+use std::sync::LazyLock;
+
+use tonic::metadata::{AsciiMetadataKey, MetadataMap};
 
 use crate::runtime::api::IDENTITY_EXCLUDED_METADATA_KEYS;
+
+const _: () = assert!(IDENTITY_EXCLUDED_METADATA_KEYS.len() == 4);
+
+static GRPC_TRACE_HEADER_KEYS: LazyLock<[(&'static str, AsciiMetadataKey); 4]> =
+    LazyLock::new(|| {
+        std::array::from_fn(|i| {
+            let key = IDENTITY_EXCLUDED_METADATA_KEYS[i];
+            (key, AsciiMetadataKey::from_static(key))
+        })
+    });
 
 /// Maximum UTF-8 byte length accepted for a propagated trace/request header.
 pub const MAX_TRACE_HEADER_BYTES: usize = 512;
@@ -79,10 +92,34 @@ pub fn merge_trace_headers_into_proto<'a>(
     get_header: impl Fn(&str) -> Option<&'a str>,
 ) {
     for &key in IDENTITY_EXCLUDED_METADATA_KEYS {
-        if metadata.get(key).is_some_and(|v| !v.trim().is_empty()) {
+        if !metadata.is_empty() && metadata.get(key).is_some_and(|v| !v.trim().is_empty()) {
             continue;
         }
         let Some(raw) = get_header(key) else {
+            continue;
+        };
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && trimmed.len() <= MAX_TRACE_HEADER_BYTES {
+            metadata.insert(key.to_owned(), trimmed.to_owned());
+        }
+    }
+}
+
+pub fn merge_grpc_trace_headers_into_proto(
+    metadata: &mut HashMap<String, String>,
+    headers: &MetadataMap,
+) {
+    if headers.is_empty() {
+        return;
+    }
+    for &(key, ref header_key) in GRPC_TRACE_HEADER_KEYS.iter() {
+        if !metadata.is_empty() && metadata.get(key).is_some_and(|v| !v.trim().is_empty()) {
+            continue;
+        }
+        let Some(raw) = headers
+            .get(header_key)
+            .and_then(|value| value.to_str().ok())
+        else {
             continue;
         };
         let trimmed = raw.trim();
@@ -178,5 +215,43 @@ mod tests {
         assert_eq!(meta.get("x-request-id").map(String::as_str), Some("req-42"));
         assert!(!meta.contains_key("x-unrelated"));
         assert_eq!(meta.get("custom").map(String::as_str), Some("keep"));
+    }
+
+    #[test]
+    fn merge_grpc_trace_headers_uses_static_keys_and_skips_empty_map() {
+        let mut meta = HashMap::new();
+        let empty = MetadataMap::new();
+        merge_grpc_trace_headers_into_proto(&mut meta, &empty);
+        assert!(meta.is_empty());
+
+        meta.insert(
+            "traceparent".to_owned(),
+            "00-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-1111111111111111-01".to_owned(),
+        );
+        let mut headers = MetadataMap::new();
+        headers.insert(
+            "traceparent",
+            "00-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-2222222222222222-01"
+                .parse()
+                .unwrap(),
+        );
+        headers.insert("tracestate", " vendor=1 ".parse().unwrap());
+        headers.insert(
+            "baggage",
+            "x".repeat(MAX_TRACE_HEADER_BYTES + 1).parse().unwrap(),
+        );
+        headers.insert("x-request-id", "req-99".parse().unwrap());
+        headers.insert("x-unrelated", "ignored".parse().unwrap());
+
+        merge_grpc_trace_headers_into_proto(&mut meta, &headers);
+
+        assert_eq!(
+            meta.get("traceparent").map(String::as_str),
+            Some("00-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-1111111111111111-01")
+        );
+        assert_eq!(meta.get("tracestate").map(String::as_str), Some("vendor=1"));
+        assert!(!meta.contains_key("baggage"));
+        assert_eq!(meta.get("x-request-id").map(String::as_str), Some("req-99"));
+        assert!(!meta.contains_key("x-unrelated"));
     }
 }
