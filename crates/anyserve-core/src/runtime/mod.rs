@@ -14,7 +14,7 @@ pub(crate) mod state;
 pub(crate) mod worker;
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BinaryHeap, VecDeque};
+use std::collections::{BTreeMap, BinaryHeap};
 use std::ops::{Deref, DerefMut};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
@@ -34,7 +34,9 @@ use self::api::{
     JobView, LiveRuntimeSettings, ObjectPreview, PoolStats, RuntimeConfig, RuntimeSnapshot,
     RuntimeStats, SubmitOutcome, SubmitRequest, WorkerStats, WorkerView, codes,
 };
-use self::events::{ByteBudget, JobLog, LogEntry, LogReadError, LogSubscription, Permit};
+use self::events::{
+    ByteBudget, EntryQueue, JobLog, LogEntry, LogReadError, LogSubscription, Permit,
+};
 use self::input::InputLog;
 use self::machine::{LeaseEnd, ms};
 use self::state::{JobInit, Phase, State, TerminalPlan};
@@ -96,7 +98,7 @@ struct TimerHeap {
     keys: AHashMap<u64, (u64, TimerKey)>,
     dead: usize,
     applied_seq: u64,
-    pending_batches: BTreeMap<u64, Vec<state::TimerOp>>,
+    pending_batches: BTreeMap<u64, state::OneOrMany<state::TimerOp>>,
 }
 
 pub(crate) struct Timers {
@@ -150,7 +152,7 @@ impl Timers {
         }
     }
 
-    fn apply_ops_locked(inner: &mut TimerHeap, ops: Vec<state::TimerOp>) {
+    fn apply_ops_locked(inner: &mut TimerHeap, ops: state::OneOrMany<state::TimerOp>) {
         for op in ops {
             match op {
                 state::TimerOp::Schedule { id, at_ms, key } => {
@@ -166,7 +168,7 @@ impl Timers {
         }
     }
 
-    pub(crate) fn apply_batch(&self, seq: u64, ops: Vec<state::TimerOp>) {
+    pub(crate) fn apply_batch(&self, seq: u64, ops: state::OneOrMany<state::TimerOp>) {
         let should_notify = {
             let mut inner = self.lock();
             let prev_earliest = inner.heap.peek().map(|Reverse((at, _))| *at);
@@ -457,28 +459,37 @@ impl Drop for StateGuard<'_> {
             drop(st);
             return;
         }
-        let mut released = std::mem::take(&mut st.released);
-        let timer_batch = if released.timer_ops.is_empty() {
+        let state::Released {
+            jobs,
+            events,
+            payloads,
+            outputs,
+            index_trees,
+            timer_ops,
+            sends,
+            wakers,
+            consumed_notifies,
+        } = std::mem::take(&mut st.released);
+        let timer_batch = if timer_ops.is_empty() {
             None
         } else {
             st.timer_batch_seq += 1;
-            Some((st.timer_batch_seq, std::mem::take(&mut released.timer_ops)))
+            Some((st.timer_batch_seq, timer_ops))
         };
         drop(st);
         if let Some((seq, ops)) = timer_batch {
             self.inner.timers.apply_batch(seq, ops);
         }
-        if !released.sends.is_empty() {
-            self.inner
-                .flush_deferred_sends(std::mem::take(&mut released.sends));
+        if !sends.is_empty() {
+            self.inner.flush_deferred_sends(sends);
         }
-        for wakers in std::mem::take(&mut released.wakers) {
-            wakers.wake();
+        for waker_set in wakers {
+            waker_set.wake();
         }
-        for log in std::mem::take(&mut released.consumed_notifies) {
+        for log in consumed_notifies {
             log.notify_consumed();
         }
-        drop(released);
+        drop((jobs, events, payloads, outputs, index_trees));
     }
 }
 
@@ -503,7 +514,7 @@ impl Inner {
 
     pub(crate) fn schedule_timer_into(
         &self,
-        ops: &mut Vec<state::TimerOp>,
+        ops: &mut state::OneOrMany<state::TimerOp>,
         at_ms: u64,
         key: TimerKey,
     ) -> u64 {
@@ -512,9 +523,9 @@ impl Inner {
         id
     }
 
-    pub(crate) fn cancel_timers_into(ops: &mut Vec<state::TimerOp>, ids: &[u64]) {
-        if !ids.is_empty() {
-            ops.extend(ids.iter().copied().map(state::TimerOp::Cancel));
+    pub(crate) fn cancel_timers_into(ops: &mut state::OneOrMany<state::TimerOp>, ids: &[u64]) {
+        for &id in ids {
+            ops.push(state::TimerOp::Cancel(id));
         }
     }
 
@@ -1126,7 +1137,7 @@ pub(crate) struct LogFollowStream {
     after: u64,
     track_consumed: bool,
     skip_gaps: bool,
-    pending: VecDeque<LogEntry>,
+    pending: EntryQueue,
     finished: bool,
     done: bool,
 }
@@ -1209,7 +1220,7 @@ fn follow(sub: LogSubscription, after: u64, track_consumed: bool, skip_gaps: boo
         after,
         track_consumed,
         skip_gaps,
-        pending: VecDeque::new(),
+        pending: EntryQueue::new(),
         finished: false,
         done: false,
     })
@@ -1873,7 +1884,7 @@ impl Runtime {
                         JobInit {
                             id: Arc::clone(&scoped_id),
                             raw_id: Arc::clone(&raw_id),
-                            namespace: namespace.to_string(),
+                            namespace: state::namespace_cow(namespace),
                             meta: meta_slot.expect("meta"),
                             payload: payload_slot,
                             durability: Durability::Ephemeral,

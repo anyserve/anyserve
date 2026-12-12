@@ -24,7 +24,8 @@ use super::identity::{decode_scoped_id, hex};
 use super::input::InputLog;
 use super::state::{
     Attempt, AttemptStream, DeferredAssign, DeferredControlMsg, DeferredSend, FinishStatus, Job,
-    JobInit, JobMeta, JobPayload, JobWaiter, Lease, Phase, QueueKey, Session, State, TerminalPlan,
+    JobInit, JobMeta, JobPayload, JobWaiter, Lease, LeaseDigest, OneOrMany, Phase, QueueKey,
+    Session, State, TerminalPlan, namespace_cow,
 };
 use super::{Inner, JournalStatus, TimerKey};
 use crate::error::RuntimeError;
@@ -541,7 +542,7 @@ impl Inner {
         now: u64,
     ) {
         let (namespace, raw_id_str) = decode_scoped_id(&job_id);
-        let namespace = namespace.to_string();
+        let namespace = namespace_cow(namespace);
         let raw_id = if job_id.as_ref() == raw_id_str {
             Arc::clone(&job_id)
         } else {
@@ -1094,7 +1095,7 @@ impl Inner {
         };
         let priority_cap = self.config.priority_levels.saturating_sub(1);
         let priority = job.meta.policy.priority.min(priority_cap);
-        let namespace = job.namespace.as_str();
+        let namespace = job.namespace.as_ref();
         let interface = job.meta.demand.interface.as_str();
         // Field access (not `State::queue_mut`) keeps `st.queues` disjoint from the `st.jobs` borrow.
         let Some(queue) = st
@@ -1376,7 +1377,7 @@ impl Inner {
         let mut job = Job::new(JobInit {
             id: Arc::clone(&scoped_id),
             raw_id,
-            namespace: namespace.to_string(),
+            namespace: namespace_cow(namespace),
             meta: Arc::clone(&meta),
             payload,
             durability: Durability::Ephemeral,
@@ -1729,7 +1730,7 @@ impl Inner {
         }
     }
 
-    pub(crate) fn flush_deferred_sends(&self, sends: Vec<DeferredSend>) {
+    pub(crate) fn flush_deferred_sends(&self, sends: OneOrMany<DeferredSend>) {
         for send in sends {
             let msg = match send.msg {
                 DeferredControlMsg::Assign(assign) => {
@@ -1978,7 +1979,8 @@ impl Inner {
                     .expect("job")
                     .finished_leases
                     .push(Arc::clone(&lease));
-                st.finished_leases.insert(lease, (job_arc_id, digest));
+                st.finished_leases
+                    .insert(lease, (job_arc_id, LeaseDigest::Computed(digest)));
             }
             self.end_lease_locked(st, &lease_id, lease_end, now);
             self.enqueue_locked(st, job_id, now);
@@ -2017,7 +2019,7 @@ impl Inner {
             TerminalPlan {
                 release_lease,
                 cancel_lease,
-                finished: receipt,
+                finished: receipt.map(|(lease, digest)| (lease, LeaseDigest::Computed(digest))),
                 ..TerminalPlan::new(JobState::Failed, Some(error))
             },
             now,
@@ -2138,7 +2140,12 @@ impl Inner {
                 .map(|a| a.worker_id.to_string())
                 .or_else(|| job.last_worker_id.as_deref().map(str::to_owned)),
             winning_lease_id: plan.finished.as_ref().map(|(lease, _)| lease.to_string()),
-            outcome_digest: plan.finished.as_ref().map(|(_, digest)| hex(digest)),
+            outcome_digest: plan.finished.as_ref().map(|(_, digest)| match digest {
+                LeaseDigest::Computed(bytes) => hex(bytes),
+                LeaseDigest::DeferredJobOutcome => {
+                    unreachable!("durable terminal commits always compute their outcome digest")
+                }
+            }),
             at_ms: now,
         }));
         let id = Arc::clone(&job.id);
@@ -2408,7 +2415,7 @@ impl Inner {
     ) {
         let job_id: Arc<str> = Arc::from(stored.job_id);
         let (namespace, raw_id_str) = decode_scoped_id(&job_id);
-        let namespace = namespace.to_string();
+        let namespace = namespace_cow(namespace);
         let raw_id = if job_id.as_ref() == raw_id_str {
             Arc::clone(&job_id)
         } else {

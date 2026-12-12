@@ -419,6 +419,7 @@ impl Worker for WorkerGrpcService {
             AttemptLink::Live {
                 lease_id,
                 resume_from,
+                ephemeral,
                 inputs: Some(plan),
                 stream,
             } => {
@@ -431,6 +432,7 @@ impl Worker for WorkerGrpcService {
                 let link = AttemptLink::Live {
                     lease_id,
                     resume_from,
+                    ephemeral,
                     inputs: None,
                     stream,
                 };
