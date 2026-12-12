@@ -1,24 +1,25 @@
 //! Worker-facing operations: control sessions and attempt data streams. Only
 //! the worker gRPC service calls these.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
+use ahash::AHashSet;
 use anyserve_proto::v2 as pb;
 use bytes::Bytes;
 use tokio::sync::{mpsc, oneshot};
 
 use super::Runtime;
 use super::api::{
-    Capacity, ErrorInfo, JobState, MAX_INTERFACE_BYTES, Metadata, Object, WorkerLoad, codes,
-    is_valid_interface_name, metadata_bytes,
+    Capacity, Durability, ErrorInfo, JobState, MAX_INTERFACE_BYTES, Metadata, Object, WorkerLoad,
+    codes, is_valid_interface_name, metadata_bytes,
 };
 use super::events::LogFull;
 use super::identity::{hex, outcome_digest_bytes};
 use super::input::InputLog;
 use super::machine::{LeaseEnd, new_id, new_id_arc};
-use super::state::{AttemptStream, FinishStatus, Phase, Session, State, TerminalPlan};
+use super::state::{AttemptStream, FinishStatus, LeaseDigest, Phase, Session, State, TerminalPlan};
 use crate::error::RuntimeError;
 use crate::now_ms;
 use crate::sharding::parse_lease_shard_prefix;
@@ -104,6 +105,7 @@ pub(crate) enum AttemptLink {
     Live {
         lease_id: String,
         resume_from: u64,
+        ephemeral: bool,
         inputs: Option<InputPlan>,
         stream: Arc<AttemptStream>,
     },
@@ -130,6 +132,36 @@ pub(crate) enum AttemptOutcome {
     Succeeded,
     Failed(ErrorInfo),
     Cancelled,
+}
+
+pub(crate) struct PendingFrame {
+    pub(crate) frame: pb::Frame,
+    pub(crate) metadata: Metadata,
+    pub(crate) charged: usize,
+}
+
+pub(crate) enum FastFrameOutcome {
+    Done(u64),
+    Slow(pb::Frame, Metadata),
+}
+
+pub(crate) enum BatchFrameOutcome {
+    Done {
+        pushed_count: usize,
+        last_seq: u64,
+        charged_bytes: usize,
+    },
+    Full {
+        pushed_count: usize,
+        last_seq: u64,
+        charged_bytes: usize,
+    },
+}
+
+pub(crate) enum FinishAttemptStep {
+    Ready(FinishStatus),
+    WaitCommit(oneshot::Receiver<Result<FinishStatus, RuntimeError>>),
+    CheckDisk { lease_id: String, digest: [u8; 32] },
 }
 
 enum AppendFrameOutcome {
@@ -516,7 +548,7 @@ impl Runtime {
                     max_concurrency: validated.max_concurrency,
                     reported_free: validated.max_concurrency,
                     assigned_since_report: 0,
-                    active: BTreeSet::new(),
+                    active: AHashSet::new(),
                     reserved: Default::default(),
                     load: WorkerLoad::default(),
                     draining: false,
@@ -691,16 +723,16 @@ impl Runtime {
         }
     }
 
-    pub(crate) fn session_message(
+    fn apply_session_message_locked(
         &self,
+        st: &mut State,
         session_id: &str,
         connection: u64,
         message: pb::worker_message::Msg,
+        now: u64,
+        should_dispatch: &mut bool,
     ) -> Result<(), RuntimeError> {
-        self.ensure_active_leader()?;
         let inner = &self.inner;
-        let mut st = inner.lock();
-        let now = now_ms();
         match message {
             pb::worker_message::Msg::Hello(_) => {
                 let _ = st
@@ -708,11 +740,10 @@ impl Runtime {
                     .get(session_id)
                     .filter(|session| session.connection == connection && session.tx.is_some())
                     .ok_or_else(|| RuntimeError::stale("session is no longer current"))?;
-                return Err(RuntimeError::invalid("Hello may only open a session"));
+                Err(RuntimeError::invalid("Hello may only open a session"))
             }
             pb::worker_message::Msg::Credit(credit) => {
-                let state = &mut *st;
-                let session = state
+                let session = st
                     .sessions
                     .get_mut(session_id)
                     .filter(|session| session.connection == connection && session.tx.is_some())
@@ -720,17 +751,14 @@ impl Runtime {
                 session.last_seen_ms = now;
                 session.reported_free = credit.free_slots;
                 session.assigned_since_report = 0;
-                if let Some(record) = state.workers.get_mut(&session.worker_key) {
+                if let Some(record) = st.workers.get_mut(&session.worker_key) {
                     record.last_seen_ms = record.last_seen_ms.max(now);
                 }
-                if !state.queued_jobs_empty() {
-                    inner.dispatch_locked(state, now);
-                }
-                return Ok(());
+                *should_dispatch = true;
+                Ok(())
             }
             pb::worker_message::Msg::Heartbeat(heartbeat) => {
-                let state = &mut *st;
-                let session = state
+                let session = st
                     .sessions
                     .get_mut(session_id)
                     .filter(|session| session.connection == connection && session.tx.is_some())
@@ -739,10 +767,10 @@ impl Runtime {
                 if let Some(load) = heartbeat.load {
                     session.load = worker_load(load);
                 }
-                if let Some(record) = state.workers.get_mut(&session.worker_key) {
+                if let Some(record) = st.workers.get_mut(&session.worker_key) {
                     record.last_seen_ms = record.last_seen_ms.max(now);
                 }
-                return Ok(());
+                Ok(())
             }
             other => {
                 let (session_arc_id, worker_key, draining_leases) = {
@@ -766,7 +794,6 @@ impl Runtime {
                     };
                     (Arc::clone(&session.id), session.worker_key.clone(), leases)
                 };
-                let mut may_free_slot = false;
                 match other {
                     pb::worker_message::Msg::Draining(draining) => {
                         if draining.preempting {
@@ -787,7 +814,7 @@ impl Runtime {
                                 });
                                 if preemptable {
                                     inner.attempt_ended_locked(
-                                        &mut st,
+                                        st,
                                         &job_id,
                                         ErrorInfo::new(
                                             codes::WORKER_PREEMPTED,
@@ -798,7 +825,7 @@ impl Runtime {
                                         None,
                                         now,
                                     );
-                                    may_free_slot = true;
+                                    *should_dispatch = true;
                                 }
                             }
                         }
@@ -807,8 +834,8 @@ impl Runtime {
                         if st.leases.get(ack.lease_id.as_str()).is_some_and(|lease| {
                             lease.session_id.as_ref() == session_id && lease.cancelling
                         }) {
-                            inner.release_lease_locked(&mut st, &ack.lease_id);
-                            may_free_slot = true;
+                            inner.release_lease_locked(st, &ack.lease_id);
+                            *should_dispatch = true;
                         }
                     }
                     pb::worker_message::Msg::AssignReply(reply) => {
@@ -845,14 +872,14 @@ impl Runtime {
                                 )
                             };
                             inner.attempt_ended_locked(
-                                &mut st,
+                                st,
                                 &job_id,
                                 ErrorInfo::new(codes::WORKER_REJECTED, reason, true),
                                 LeaseEnd::Release,
                                 None,
                                 now,
                             );
-                            may_free_slot = true;
+                            *should_dispatch = true;
                         }
                     }
                     pb::worker_message::Msg::Hello(_)
@@ -862,12 +889,71 @@ impl Runtime {
                 if let Some(record) = st.workers.get_mut(&worker_key) {
                     record.last_seen_ms = record.last_seen_ms.max(now);
                 }
-                if may_free_slot && !st.queued_jobs_empty() {
-                    inner.dispatch_locked(&mut st, now);
-                }
+                Ok(())
             }
         }
-        Ok(())
+    }
+
+    pub(crate) fn session_message(
+        &self,
+        session_id: &str,
+        connection: u64,
+        message: pb::worker_message::Msg,
+    ) -> Result<(), RuntimeError> {
+        self.ensure_active_leader()?;
+        let inner = &self.inner;
+        let mut st = inner.lock();
+        let now = now_ms();
+        let mut should_dispatch = false;
+        let result = self.apply_session_message_locked(
+            &mut st,
+            session_id,
+            connection,
+            message,
+            now,
+            &mut should_dispatch,
+        );
+        if should_dispatch && !st.queued_jobs_empty() {
+            inner.dispatch_locked(&mut st, now);
+        }
+        result
+    }
+
+    pub(crate) fn session_messages_batch(
+        &self,
+        session_id: &str,
+        connection: u64,
+        messages: &mut Vec<pb::worker_message::Msg>,
+    ) -> Vec<RuntimeError> {
+        let mut errors = Vec::new();
+        if messages.is_empty() {
+            return errors;
+        }
+        if let Err(err) = self.ensure_active_leader() {
+            messages.clear();
+            errors.push(err);
+            return errors;
+        }
+        let inner = &self.inner;
+        let mut st = inner.lock();
+        let now = now_ms();
+        let mut should_dispatch = false;
+        for message in messages.drain(..) {
+            if let Err(err) = self.apply_session_message_locked(
+                &mut st,
+                session_id,
+                connection,
+                message,
+                now,
+                &mut should_dispatch,
+            ) {
+                errors.push(err);
+            }
+        }
+        if should_dispatch && !st.queued_jobs_empty() {
+            inner.dispatch_locked(&mut st, now);
+        }
+        errors
     }
 
     /// The control stream of `connection` ended. Its leases survive for one
@@ -996,6 +1082,7 @@ impl Runtime {
         }
         enum Opened {
             Live {
+                ephemeral: bool,
                 stream: Arc<AttemptStream>,
                 inputs: Option<DeferredInputs>,
             },
@@ -1012,7 +1099,7 @@ impl Runtime {
                     .filter(|lease| !lease.cancelling)
             {
                 let job = state.jobs.get_mut(&lease.job_id).expect("leased job");
-                if job.namespace != namespace {
+                if job.namespace.as_ref() != namespace {
                     return Err(RuntimeError::stale(
                         "lease is not active in this generation and has no recorded outcome",
                     )
@@ -1027,13 +1114,18 @@ impl Runtime {
                         RuntimeError::stale("lease is not the job's current attempt").into(),
                     );
                 };
+                let ephemeral = job.durability == Durability::Ephemeral;
                 let stream = Arc::clone(&attempt.stream);
                 let inputs = attempt.inputs_via_attempt.then(|| DeferredInputs {
                     payload: job.payload.clone(),
                     streaming: job.input.clone(),
                 });
                 job.mark_running_if_assigned();
-                Opened::Live { stream, inputs }
+                Opened::Live {
+                    ephemeral,
+                    stream,
+                    inputs,
+                }
             } else if let Some((job_id, _)) = state.finished_leases.get(open.lease_id.as_str())
                 && super::identity::decode_scoped_id(job_id).0 == namespace
             {
@@ -1043,7 +1135,11 @@ impl Runtime {
             }
         };
         match opened {
-            Opened::Live { stream, inputs } => {
+            Opened::Live {
+                ephemeral,
+                stream,
+                inputs,
+            } => {
                 let resume_from = stream.last_frame_seq();
                 let inputs = inputs.map(|DeferredInputs { payload, streaming }| match payload {
                     Some(payload) => InputPlan {
@@ -1061,6 +1157,7 @@ impl Runtime {
                     AttemptLink::Live {
                         lease_id: open.lease_id.clone(),
                         resume_from,
+                        ephemeral,
                         inputs,
                         stream,
                     },
@@ -1077,16 +1174,7 @@ impl Runtime {
         }
     }
 
-    /// Appends one output frame using the attempt's direct stream handle,
-    /// avoiding the global runtime state mutex on the fast path. Waits while a
-    /// streamed consumer is behind, and fails the job if it stays behind for
-    /// `consumer_stall_timeout`.
-    pub(crate) async fn push_frame_live(
-        &self,
-        lease_id: &str,
-        stream: &Arc<AttemptStream>,
-        mut frame: pb::Frame,
-    ) -> Result<u64, RuntimeError> {
+    pub(crate) fn prepare_frame(&self, mut frame: pb::Frame) -> Result<PendingFrame, RuntimeError> {
         let limits = &self.inner.config.limits;
         if frame.data.len() > limits.max_chunk_bytes as usize {
             return Err(RuntimeError::invalid(format!(
@@ -1095,7 +1183,7 @@ impl Runtime {
                 limits.max_chunk_bytes
             )));
         }
-        let mut metadata = if frame.metadata.is_empty() {
+        let metadata = if frame.metadata.is_empty() {
             Metadata::new()
         } else {
             let meta = to_metadata(std::mem::take(&mut frame.metadata));
@@ -1104,6 +1192,125 @@ impl Runtime {
             }
             meta
         };
+        let charged = frame.data.len() + 64;
+        Ok(PendingFrame {
+            frame,
+            metadata,
+            charged,
+        })
+    }
+
+    pub(crate) fn try_push_frame_fast(
+        &self,
+        stream: &Arc<AttemptStream>,
+        frame: pb::Frame,
+    ) -> Result<FastFrameOutcome, RuntimeError> {
+        let PendingFrame {
+            mut frame,
+            mut metadata,
+            ..
+        } = self.prepare_frame(frame)?;
+        if !self.inner.has_valid_lease_now() {
+            return Err(RuntimeError::unavailable(
+                "control plane lost its leadership lease",
+            ));
+        }
+        match try_append_frame(stream, &mut frame, &mut metadata, now_ms(), false)? {
+            AppendFrameOutcome::Done(seq) => Ok(FastFrameOutcome::Done(seq)),
+            AppendFrameOutcome::Full { .. } => Ok(FastFrameOutcome::Slow(frame, metadata)),
+        }
+    }
+
+    pub(crate) fn try_push_frames_batch(
+        &self,
+        stream: &Arc<AttemptStream>,
+        pending: &mut VecDeque<PendingFrame>,
+    ) -> Result<BatchFrameOutcome, RuntimeError> {
+        if !self.inner.has_valid_lease_now() {
+            return Err(RuntimeError::unavailable(
+                "control plane lost its leadership lease",
+            ));
+        }
+        if pending.is_empty() {
+            return Ok(BatchFrameOutcome::Done {
+                pushed_count: 0,
+                last_seq: 0,
+                charged_bytes: 0,
+            });
+        }
+        let now = now_ms();
+        let (result, wakers) = {
+            let mut st = stream.state.lock();
+            let state = &mut *st;
+            if !state.active {
+                return Err(RuntimeError::stale("lease is no longer active"));
+            }
+            let Some(log) = state.log.as_ref() else {
+                return Err(RuntimeError::stale("lease is no longer active"));
+            };
+            let last_frame_seq = &mut state.last_frame_seq;
+            let exposed = &mut state.exposed;
+            let mut pushed_count = 0usize;
+            let mut last_seq = *last_frame_seq;
+            let mut charged_bytes = 0usize;
+            log.append_output_batch_owned(&stream.attempt_id, now, |batch| {
+                while let Some(front) = pending.front_mut() {
+                    if front.frame.sequence <= *last_frame_seq {
+                        let dup = pending.pop_front().expect("front exists");
+                        pushed_count += 1;
+                        last_seq = *last_frame_seq;
+                        charged_bytes = charged_bytes.saturating_add(dup.charged);
+                        continue;
+                    }
+                    if front.frame.sequence != *last_frame_seq + 1 {
+                        return Err(RuntimeError::invalid(format!(
+                            "frame sequence {} does not follow {}",
+                            front.frame.sequence, *last_frame_seq
+                        )));
+                    }
+                    match batch.push_owned(
+                        &mut front.frame.data,
+                        &mut front.metadata,
+                        front.frame.progress,
+                        false,
+                    ) {
+                        Ok(_) => {
+                            let pushed = pending.pop_front().expect("front exists");
+                            *last_frame_seq = pushed.frame.sequence;
+                            if stream.streamed && !pushed.frame.progress {
+                                *exposed = true;
+                            }
+                            pushed_count += 1;
+                            last_seq = pushed.frame.sequence;
+                            charged_bytes = charged_bytes.saturating_add(pushed.charged);
+                        }
+                        Err(_) => {
+                            return Ok(BatchFrameOutcome::Full {
+                                pushed_count,
+                                last_seq,
+                                charged_bytes,
+                            });
+                        }
+                    }
+                }
+                Ok(BatchFrameOutcome::Done {
+                    pushed_count,
+                    last_seq,
+                    charged_bytes,
+                })
+            })
+        };
+        wakers.wake();
+        result
+    }
+
+    pub(crate) async fn push_frame_live_with_meta(
+        &self,
+        lease_id: &str,
+        stream: &Arc<AttemptStream>,
+        mut frame: pb::Frame,
+        mut metadata: Metadata,
+    ) -> Result<u64, RuntimeError> {
         // Terminal jobs are evicted for room at most once per frame.
         let mut reclaimed = false;
         let mut stall_deadline: Option<(Duration, tokio::time::Instant)> = None;
@@ -1159,6 +1366,25 @@ impl Runtime {
                 Err(_) => {
                     return Err(RuntimeError::exhausted("event buffers stayed at capacity"));
                 }
+            }
+        }
+    }
+
+    /// Appends one output frame using the attempt's direct stream handle,
+    /// avoiding the global runtime state mutex on the fast path. Waits while a
+    /// streamed consumer is behind, and fails the job if it stays behind for
+    /// `consumer_stall_timeout`.
+    pub(crate) async fn push_frame_live(
+        &self,
+        lease_id: &str,
+        stream: &Arc<AttemptStream>,
+        frame: pb::Frame,
+    ) -> Result<u64, RuntimeError> {
+        match self.try_push_frame_fast(stream, frame)? {
+            FastFrameOutcome::Done(seq) => Ok(seq),
+            FastFrameOutcome::Slow(frame, metadata) => {
+                self.push_frame_live_with_meta(lease_id, stream, frame, metadata)
+                    .await
             }
         }
     }
@@ -1235,15 +1461,13 @@ impl Runtime {
             .await
     }
 
-    /// Records a worker's outcome for its lease along with optional
-    /// worker-measured monotonic handler execution time.
-    pub(crate) async fn finish_attempt_with_duration(
+    pub(crate) fn begin_finish_attempt(
         &self,
         link: &AttemptLink,
         outcome: AttemptOutcome,
         outputs: Vec<Object>,
         handler_duration_ms: Option<u64>,
-    ) -> Result<FinishStatus, RuntimeError> {
+    ) -> Result<FinishAttemptStep, RuntimeError> {
         self.ensure_active_leader()?;
         let (error, outputs) = match outcome {
             AttemptOutcome::Succeeded => (None, outputs),
@@ -1257,137 +1481,210 @@ impl Runtime {
                 Vec::new(),
             ),
         };
-        let digest = outcome_digest_bytes(&outputs, error.as_ref());
+        let digest_opt = if matches!(
+            link,
+            AttemptLink::Live {
+                ephemeral: true,
+                ..
+            }
+        ) && error.is_none()
+        {
+            None
+        } else {
+            Some(outcome_digest_bytes(&outputs, error.as_ref()))
+        };
         let lease_id = link.lease_id();
-        let compare_bytes = |recorded: &[u8; 32]| {
-            if recorded == &digest {
+        let inner = &self.inner;
+        let mut st = inner.lock();
+        let now = now_ms();
+        if let Some((job_id, recorded)) = st.finished_leases.get(lease_id).cloned() {
+            let incoming =
+                digest_opt.unwrap_or_else(|| outcome_digest_bytes(&outputs, error.as_ref()));
+            let recorded_bytes = match recorded {
+                LeaseDigest::Computed(bytes) => bytes,
+                LeaseDigest::DeferredJobOutcome => {
+                    let Some(job) = st.jobs.get(&job_id) else {
+                        return Ok(FinishAttemptStep::Ready(FinishStatus::Fenced(
+                            "lease is no longer active".to_string(),
+                        )));
+                    };
+                    let bytes = outcome_digest_bytes(
+                        job.outputs.as_deref().map_or(&[], Vec::as_slice),
+                        job.error.as_ref(),
+                    );
+                    if let Some(entry) = st.finished_leases.get_mut(lease_id) {
+                        entry.1 = LeaseDigest::Computed(bytes);
+                    }
+                    bytes
+                }
+            };
+            let status = if recorded_bytes == incoming {
                 FinishStatus::Committed
             } else {
                 FinishStatus::Rejected(
                     "a different outcome was already recorded for this lease".to_string(),
                 )
-            }
-        };
-        let receiver: Option<oneshot::Receiver<Result<FinishStatus, RuntimeError>>> = 'lock: {
-            let inner = &self.inner;
-            let mut st = inner.lock();
-            let now = now_ms();
-            if let Some((_, recorded)) = st.finished_leases.get(lease_id) {
-                return Ok(compare_bytes(recorded));
-            }
-            // No live lease and no receipt in memory: ask the journal below.
-            let Some((lease_arc_id, job_id, cancelling)) = st
-                .leases
-                .get_key_value(lease_id)
-                .map(|(k, lease)| (Arc::clone(k), Arc::clone(&lease.job_id), lease.cancelling))
-            else {
-                break 'lock None;
             };
-            if matches!(link, AttemptLink::Replay { .. }) {
-                return Ok(FinishStatus::Fenced("lease is not finished".to_string()));
+            return Ok(FinishAttemptStep::Ready(status));
+        }
+        let Some((lease_arc_id, job_id, cancelling)) = st
+            .leases
+            .get_key_value(lease_id)
+            .map(|(k, lease)| (Arc::clone(k), Arc::clone(&lease.job_id), lease.cancelling))
+        else {
+            if inner.journal.is_none() {
+                return Ok(FinishAttemptStep::Ready(FinishStatus::Fenced(
+                    "lease is no longer active".to_string(),
+                )));
             }
-            if let Some(job) = st.jobs.get(&job_id) {
-                job.ensure_accessible()?;
-            }
-            if cancelling {
-                inner.release_lease_locked(&mut st, lease_id);
-                inner.dispatch_locked(&mut st, now);
-                return Ok(FinishStatus::Fenced("the job was cancelled".to_string()));
-            }
-            let job = st.jobs.get_mut(&job_id).expect("leased job");
-            match &job.phase {
-                Phase::Terminating(plan)
-                    if plan
-                        .finished
-                        .as_ref()
-                        .is_some_and(|(lease, _)| lease.as_ref() == lease_id) =>
-                {
-                    let same = plan.finished.as_ref().is_some_and(|(_, d)| *d == digest);
-                    if !same {
-                        return Ok(FinishStatus::Rejected(
-                            "a different outcome is being recorded for this lease".to_string(),
-                        ));
-                    }
-                    let (tx, rx) = oneshot::channel();
-                    job.finish_waiters.push(tx);
-                    Some(rx)
-                }
-                Phase::Assigned | Phase::Running
-                    if job
-                        .attempt
-                        .as_ref()
-                        .is_some_and(|a| a.lease_id.as_ref() == lease_id) =>
-                {
-                    let receipt = Some((Arc::clone(&lease_arc_id), digest));
-                    match error {
-                        None => {
-                            if let Some(sid) =
-                                job.attempt.as_ref().map(|a| Arc::clone(&a.session_id))
-                                && let Some(session) = st.sessions.get_mut(&sid)
-                            {
-                                session.consecutive_failures = 0;
-                                session.cooldown_until_ms = 0;
-                            }
-                            inner.finish_job_locked(
-                                &mut st,
-                                &job_id,
-                                TerminalPlan {
-                                    outputs,
-                                    release_lease: Some(lease_arc_id),
-                                    finished: receipt,
-                                    handler_duration_ms,
-                                    ..TerminalPlan::new(JobState::Succeeded, None)
-                                },
-                                now,
-                            );
-                        }
-                        Some(error) => {
-                            let error = if error.code.is_empty() {
-                                ErrorInfo::new(codes::WORKER_FAILED, error.message, error.retryable)
-                            } else {
-                                error
-                            };
-                            if inner.attempt_ended_locked(
-                                &mut st,
-                                &job_id,
-                                error,
-                                LeaseEnd::Release,
-                                receipt,
-                                now,
-                            ) {
-                                inner.dispatch_locked(&mut st, now);
-                                return Ok(FinishStatus::Committed);
-                            }
-                        }
-                    }
-                    let Some(job) = st.jobs.get_mut(&job_id) else {
-                        return Ok(FinishStatus::Committed);
-                    };
-                    if job.is_terminal() {
-                        return Ok(FinishStatus::Committed);
-                    }
-                    let (tx, rx) = oneshot::channel();
-                    job.finish_waiters.push(tx);
-                    Some(rx)
-                }
-                _ => {
-                    return Ok(FinishStatus::Fenced(
-                        "lease is not the job's current attempt".to_string(),
-                    ));
-                }
-            }
+            let digest =
+                digest_opt.unwrap_or_else(|| outcome_digest_bytes(&outputs, error.as_ref()));
+            return Ok(FinishAttemptStep::CheckDisk {
+                lease_id: lease_id.to_owned(),
+                digest,
+            });
         };
-        match receiver {
-            Some(receiver) => receiver
+        if matches!(link, AttemptLink::Replay { .. }) {
+            return Ok(FinishAttemptStep::Ready(FinishStatus::Fenced(
+                "lease is not finished".to_string(),
+            )));
+        }
+        if let Some(job) = st.jobs.get(&job_id) {
+            job.ensure_accessible()?;
+        }
+        if cancelling {
+            inner.release_lease_locked(&mut st, lease_id);
+            inner.dispatch_locked(&mut st, now);
+            return Ok(FinishAttemptStep::Ready(FinishStatus::Fenced(
+                "the job was cancelled".to_string(),
+            )));
+        }
+        let job = st.jobs.get_mut(&job_id).expect("leased job");
+        match &job.phase {
+            Phase::Terminating(plan)
+                if plan
+                    .finished
+                    .as_ref()
+                    .is_some_and(|(lease, _)| lease.as_ref() == lease_id) =>
+            {
+                let incoming =
+                    digest_opt.unwrap_or_else(|| outcome_digest_bytes(&outputs, error.as_ref()));
+                let same = plan
+                    .finished
+                    .as_ref()
+                    .is_some_and(|(_, d)| *d == LeaseDigest::Computed(incoming));
+                if !same {
+                    return Ok(FinishAttemptStep::Ready(FinishStatus::Rejected(
+                        "a different outcome is being recorded for this lease".to_string(),
+                    )));
+                }
+                let (tx, rx) = oneshot::channel();
+                job.finish_waiters.push(tx);
+                Ok(FinishAttemptStep::WaitCommit(rx))
+            }
+            Phase::Assigned | Phase::Running
+                if job
+                    .attempt
+                    .as_ref()
+                    .is_some_and(|a| a.lease_id.as_ref() == lease_id) =>
+            {
+                let durability = job.durability;
+                match error {
+                    None => {
+                        let receipt_digest = if durability == Durability::Ephemeral {
+                            LeaseDigest::DeferredJobOutcome
+                        } else {
+                            LeaseDigest::Computed(
+                                digest_opt.unwrap_or_else(|| outcome_digest_bytes(&outputs, None)),
+                            )
+                        };
+                        if let Some(sid) = job.attempt.as_ref().map(|a| Arc::clone(&a.session_id))
+                            && let Some(session) = st.sessions.get_mut(&sid)
+                        {
+                            session.consecutive_failures = 0;
+                            session.cooldown_until_ms = 0;
+                        }
+                        inner.finish_job_locked(
+                            &mut st,
+                            &job_id,
+                            TerminalPlan {
+                                outputs,
+                                release_lease: Some(Arc::clone(&lease_arc_id)),
+                                finished: Some((lease_arc_id, receipt_digest)),
+                                handler_duration_ms,
+                                ..TerminalPlan::new(JobState::Succeeded, None)
+                            },
+                            now,
+                        );
+                    }
+                    Some(error) => {
+                        let digest = digest_opt
+                            .unwrap_or_else(|| outcome_digest_bytes(&outputs, Some(&error)));
+                        let error = if error.code.is_empty() {
+                            ErrorInfo::new(codes::WORKER_FAILED, error.message, error.retryable)
+                        } else {
+                            error
+                        };
+                        if inner.attempt_ended_locked(
+                            &mut st,
+                            &job_id,
+                            error,
+                            LeaseEnd::Release,
+                            Some((lease_arc_id, digest)),
+                            now,
+                        ) {
+                            inner.dispatch_locked(&mut st, now);
+                            return Ok(FinishAttemptStep::Ready(FinishStatus::Committed));
+                        }
+                    }
+                }
+                let Some(job) = st.jobs.get_mut(&job_id) else {
+                    return Ok(FinishAttemptStep::Ready(FinishStatus::Committed));
+                };
+                if job.is_terminal() {
+                    return Ok(FinishAttemptStep::Ready(FinishStatus::Committed));
+                }
+                let (tx, rx) = oneshot::channel();
+                job.finish_waiters.push(tx);
+                Ok(FinishAttemptStep::WaitCommit(rx))
+            }
+            _ => Ok(FinishAttemptStep::Ready(FinishStatus::Fenced(
+                "lease is not the job's current attempt".to_string(),
+            ))),
+        }
+    }
+
+    pub(crate) async fn finish_attempt_disk_replay(
+        &self,
+        lease_id: String,
+        digest: [u8; 32],
+    ) -> Result<FinishStatus, RuntimeError> {
+        Ok(match self.receipt_on_disk(&lease_id).await? {
+            Some((_, recorded)) if recorded == hex(&digest) => FinishStatus::Committed,
+            Some(_) => FinishStatus::Rejected(
+                "a different outcome was already recorded for this lease".to_string(),
+            ),
+            None => FinishStatus::Fenced("lease is no longer active".to_string()),
+        })
+    }
+
+    /// Records a worker's outcome for its lease along with optional
+    /// worker-measured monotonic handler execution time.
+    pub(crate) async fn finish_attempt_with_duration(
+        &self,
+        link: &AttemptLink,
+        outcome: AttemptOutcome,
+        outputs: Vec<Object>,
+        handler_duration_ms: Option<u64>,
+    ) -> Result<FinishStatus, RuntimeError> {
+        match self.begin_finish_attempt(link, outcome, outputs, handler_duration_ms)? {
+            FinishAttemptStep::Ready(status) => Ok(status),
+            FinishAttemptStep::WaitCommit(receiver) => receiver
                 .await
                 .map_err(|_| RuntimeError::unavailable("runtime stopped"))?,
-            None => Ok(match self.receipt_on_disk(lease_id).await? {
-                Some((_, recorded)) if recorded == hex(&digest) => FinishStatus::Committed,
-                Some(_) => FinishStatus::Rejected(
-                    "a different outcome was already recorded for this lease".to_string(),
-                ),
-                None => FinishStatus::Fenced("lease is no longer active".to_string()),
-            }),
+            FinishAttemptStep::CheckDisk { lease_id, digest } => {
+                self.finish_attempt_disk_replay(lease_id, digest).await
+            }
         }
     }
 }
@@ -3532,5 +3829,175 @@ mod tests {
         assert_eq!(r_ids_after, vec!["wk-2"]);
         rt3.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn ephemeral_succeeded_replay_commits_matching_outputs_and_rejects_mismatch() {
+        let runtime = Runtime::start(RuntimeConfig::default()).await.unwrap();
+        let mut session = runtime.open_session(hello("w", "", Vec::new())).unwrap();
+
+        submit_slot_job(&runtime).await;
+        let lease1 = next_assign(&mut session).await.lease_id;
+        let (link1, _) = runtime
+            .open_attempt(&pb::AttemptOpen {
+                lease_id: lease1.clone(),
+                generation: runtime.generation(),
+                resume_after_sequence: 0,
+            })
+            .await
+            .unwrap();
+        let out_alpha = || vec![Object::inline(b"alpha".to_vec())];
+        let out_beta = || vec![Object::inline(b"beta".to_vec())];
+
+        assert_eq!(
+            runtime
+                .finish_attempt(&link1, AttemptOutcome::Succeeded, out_alpha())
+                .await
+                .unwrap(),
+            FinishStatus::Committed
+        );
+        assert_eq!(
+            runtime
+                .finish_attempt(&link1, AttemptOutcome::Succeeded, out_alpha())
+                .await
+                .unwrap(),
+            FinishStatus::Committed
+        );
+        let (replay1, _) = runtime
+            .open_attempt(&pb::AttemptOpen {
+                lease_id: lease1,
+                generation: runtime.generation(),
+                resume_after_sequence: 0,
+            })
+            .await
+            .unwrap();
+        assert!(matches!(replay1, AttemptLink::Replay { .. }));
+        assert!(matches!(
+            runtime
+                .finish_attempt(&replay1, AttemptOutcome::Succeeded, out_beta())
+                .await
+                .unwrap(),
+            FinishStatus::Rejected(_)
+        ));
+        assert!(matches!(
+            runtime
+                .finish_attempt(
+                    &replay1,
+                    AttemptOutcome::Failed(ErrorInfo::new("boom", "failed", false)),
+                    Vec::new(),
+                )
+                .await
+                .unwrap(),
+            FinishStatus::Rejected(_)
+        ));
+
+        submit_slot_job(&runtime).await;
+        let lease2 = next_assign(&mut session).await.lease_id;
+        let (link2, _) = runtime
+            .open_attempt(&pb::AttemptOpen {
+                lease_id: lease2,
+                generation: runtime.generation(),
+                resume_after_sequence: 0,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            runtime
+                .finish_attempt(&link2, AttemptOutcome::Succeeded, out_beta())
+                .await
+                .unwrap(),
+            FinishStatus::Committed
+        );
+        assert!(matches!(
+            runtime
+                .finish_attempt(&link2, AttemptOutcome::Succeeded, out_alpha())
+                .await
+                .unwrap(),
+            FinishStatus::Rejected(_)
+        ));
+        assert_eq!(
+            runtime
+                .finish_attempt(&link2, AttemptOutcome::Succeeded, out_beta())
+                .await
+                .unwrap(),
+            FinishStatus::Committed
+        );
+    }
+
+    #[tokio::test]
+    async fn session_messages_batch_processes_all_messages_and_isolates_errors() {
+        let runtime = Runtime::start(RuntimeConfig::default()).await.unwrap();
+        let mut session = runtime.open_session(hello("w", "", Vec::new())).unwrap();
+        assert!(matches!(
+            next_message(&mut session).await,
+            pb::server_message::Msg::Welcome(_)
+        ));
+        runtime
+            .session_message(
+                &session.session_id,
+                session.connection,
+                pb::worker_message::Msg::Credit(pb::Credit { free_slots: 1 }),
+            )
+            .unwrap();
+
+        let job1 = submit_slot_job(&runtime).await;
+        let assign1 = next_assign(&mut session).await;
+        assert_eq!(assign1.job_id, job1);
+
+        let job2 = submit_slot_job(&runtime).await;
+        assert_eq!(
+            runtime.get_job(&job2, false).await.unwrap().state,
+            JobState::Queued
+        );
+
+        let mut batch = vec![
+            pb::worker_message::Msg::AssignReply(pb::AssignReply {
+                lease_id: assign1.lease_id.clone(),
+                accepted: true,
+                reject_reason: String::new(),
+            }),
+            pb::worker_message::Msg::AssignReply(pb::AssignReply {
+                lease_id: "stale-lease".to_string(),
+                accepted: true,
+                reject_reason: String::new(),
+            }),
+            pb::worker_message::Msg::Credit(pb::Credit { free_slots: 1 }),
+            pb::worker_message::Msg::Heartbeat(pb::Heartbeat {
+                load: Some(pb::Load {
+                    queued: 3,
+                    running: 2,
+                    utilization: 0.5,
+                    custom: Default::default(),
+                }),
+            }),
+        ];
+        let errors =
+            runtime.session_messages_batch(&session.session_id, session.connection, &mut batch);
+        assert!(batch.is_empty());
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0].kind, ErrorKind::StaleLease);
+
+        let assign2 = next_assign(&mut session).await;
+        assert_eq!(assign2.job_id, job2);
+
+        let worker = runtime.find_worker("default", "w").unwrap();
+        assert_eq!(worker.load.queued, 3);
+        assert_eq!(worker.load.running, 2);
+        assert_eq!(worker.load.utilization, 0.5);
+
+        let mut bad_then_good = vec![
+            pb::worker_message::Msg::Hello(hello("w", "", Vec::new())),
+            pb::worker_message::Msg::Credit(pb::Credit { free_slots: 0 }),
+        ];
+        let errors = runtime.session_messages_batch(
+            &session.session_id,
+            session.connection,
+            &mut bad_then_good,
+        );
+        assert!(bad_then_good.is_empty());
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0].kind, ErrorKind::InvalidArgument);
+        assert_eq!(runtime.find_worker("default", "w").unwrap().free_slots, 0);
+        check(&runtime);
     }
 }

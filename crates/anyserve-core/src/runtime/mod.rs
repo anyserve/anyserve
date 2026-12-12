@@ -14,10 +14,10 @@ pub(crate) mod state;
 pub(crate) mod worker;
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BinaryHeap, VecDeque};
+use std::collections::{BTreeMap, BinaryHeap};
 use std::ops::{Deref, DerefMut};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -34,7 +34,9 @@ use self::api::{
     JobView, LiveRuntimeSettings, ObjectPreview, PoolStats, RuntimeConfig, RuntimeSnapshot,
     RuntimeStats, SubmitOutcome, SubmitRequest, WorkerStats, WorkerView, codes,
 };
-use self::events::{ByteBudget, JobLog, LogEntry, LogReadError, LogSubscription, Permit};
+use self::events::{
+    ByteBudget, EntryQueue, JobLog, LogEntry, LogReadError, LogSubscription, Permit,
+};
 use self::input::InputLog;
 use self::machine::{LeaseEnd, ms};
 use self::state::{JobInit, Phase, State, TerminalPlan};
@@ -96,7 +98,7 @@ struct TimerHeap {
     keys: AHashMap<u64, (u64, TimerKey)>,
     dead: usize,
     applied_seq: u64,
-    pending_batches: BTreeMap<u64, Vec<state::TimerOp>>,
+    pending_batches: BTreeMap<u64, state::OneOrMany<state::TimerOp>>,
 }
 
 pub(crate) struct Timers {
@@ -150,7 +152,7 @@ impl Timers {
         }
     }
 
-    fn apply_ops_locked(inner: &mut TimerHeap, ops: Vec<state::TimerOp>) {
+    fn apply_ops_locked(inner: &mut TimerHeap, ops: state::OneOrMany<state::TimerOp>) {
         for op in ops {
             match op {
                 state::TimerOp::Schedule { id, at_ms, key } => {
@@ -166,7 +168,7 @@ impl Timers {
         }
     }
 
-    pub(crate) fn apply_batch(&self, seq: u64, ops: Vec<state::TimerOp>) {
+    pub(crate) fn apply_batch(&self, seq: u64, ops: state::OneOrMany<state::TimerOp>) {
         let should_notify = {
             let mut inner = self.lock();
             let prev_earliest = inner.heap.peek().map(|Reverse((at, _))| *at);
@@ -262,9 +264,13 @@ pub(crate) enum LeaseStatus {
     Expired,
 }
 
+const STATE_STANDBY: u8 = 0;
+const STATE_ACTIVE: u8 = 1;
+const STATE_ACTIVE_LEASED: u8 = 2;
+const STATE_LOST: u8 = 3;
+
 pub(crate) struct LeadershipGate {
-    leader_active: AtomicBool,
-    lease_lost: AtomicBool,
+    state: AtomicU8,
     leadership_tx: watch::Sender<bool>,
     lease_lost_tx: watch::Sender<bool>,
     stop_tx: watch::Sender<bool>,
@@ -279,8 +285,11 @@ impl LeadershipGate {
         let (stop_tx, stop_rx) = watch::channel(false);
         (
             Self {
-                leader_active: AtomicBool::new(initially_active),
-                lease_lost: AtomicBool::new(false),
+                state: AtomicU8::new(if initially_active {
+                    STATE_ACTIVE
+                } else {
+                    STATE_STANDBY
+                }),
                 leadership_tx,
                 lease_lost_tx,
                 stop_tx,
@@ -292,7 +301,7 @@ impl LeadershipGate {
     }
 
     pub(crate) fn is_lease_lost(&self) -> bool {
-        self.lease_lost.load(Ordering::Acquire)
+        self.state.load(Ordering::Acquire) == STATE_LOST
     }
 
     fn is_stopped_or_lost(&self) -> bool {
@@ -300,35 +309,44 @@ impl LeadershipGate {
     }
 
     pub(crate) fn check(&self) -> LeaseStatus {
-        if self.is_lease_lost() {
-            return LeaseStatus::Lost;
+        match self.state.load(Ordering::Acquire) {
+            STATE_ACTIVE => LeaseStatus::Active,
+            STATE_ACTIVE_LEASED => {
+                if self
+                    .lease_deadline
+                    .load()
+                    .as_ref()
+                    .is_some_and(|d| d.is_expired())
+                {
+                    LeaseStatus::Expired
+                } else {
+                    LeaseStatus::Active
+                }
+            }
+            STATE_STANDBY => LeaseStatus::Standby,
+            _ => LeaseStatus::Lost,
         }
-        if !self.leader_active.load(Ordering::Acquire) {
-            return LeaseStatus::Standby;
-        }
-        if self
-            .lease_deadline
-            .load()
-            .as_ref()
-            .is_some_and(|d| d.is_expired())
-        {
-            return LeaseStatus::Expired;
-        }
-        LeaseStatus::Active
     }
 
     fn activate(&self, lease: LeaseHandle, deadline: Option<Arc<LeaseDeadline>>) {
         *self.lease_handle.lock() = Some(lease);
+        let has_deadline = deadline.is_some();
         self.lease_deadline.store(deadline);
-        self.leader_active.store(true, Ordering::Release);
+        self.state.store(
+            if has_deadline {
+                STATE_ACTIVE_LEASED
+            } else {
+                STATE_ACTIVE
+            },
+            Ordering::Release,
+        );
         self.leadership_tx.send_replace(true);
     }
 
     fn try_begin_lease_loss(&self) -> bool {
-        if self.lease_lost.swap(true, Ordering::AcqRel) {
+        if self.state.swap(STATE_LOST, Ordering::AcqRel) == STATE_LOST {
             return false;
         }
-        self.leader_active.store(false, Ordering::Release);
         self.lease_deadline.store(None);
         self.leadership_tx.send_replace(false);
         self.stop_tx.send_replace(true);
@@ -350,7 +368,18 @@ impl LeadershipGate {
     }
 
     fn deactivate_for_shutdown(&self) {
-        self.leader_active.store(false, Ordering::Release);
+        let mut current = self.state.load(Ordering::Acquire);
+        while current != STATE_LOST && current != STATE_STANDBY {
+            match self.state.compare_exchange_weak(
+                current,
+                STATE_STANDBY,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(actual) => current = actual,
+            }
+        }
         self.lease_deadline.store(None);
     }
 
@@ -430,28 +459,37 @@ impl Drop for StateGuard<'_> {
             drop(st);
             return;
         }
-        let mut released = std::mem::take(&mut st.released);
-        let timer_batch = if released.timer_ops.is_empty() {
+        let state::Released {
+            jobs,
+            events,
+            payloads,
+            outputs,
+            index_trees,
+            timer_ops,
+            sends,
+            wakers,
+            consumed_notifies,
+        } = std::mem::take(&mut st.released);
+        let timer_batch = if timer_ops.is_empty() {
             None
         } else {
             st.timer_batch_seq += 1;
-            Some((st.timer_batch_seq, std::mem::take(&mut released.timer_ops)))
+            Some((st.timer_batch_seq, timer_ops))
         };
         drop(st);
         if let Some((seq, ops)) = timer_batch {
             self.inner.timers.apply_batch(seq, ops);
         }
-        if !released.sends.is_empty() {
-            self.inner
-                .flush_deferred_sends(std::mem::take(&mut released.sends));
+        if !sends.is_empty() {
+            self.inner.flush_deferred_sends(sends);
         }
-        for wakers in std::mem::take(&mut released.wakers) {
-            wakers.wake();
+        for waker_set in wakers {
+            waker_set.wake();
         }
-        for log in std::mem::take(&mut released.consumed_notifies) {
+        for log in consumed_notifies {
             log.notify_consumed();
         }
-        drop(released);
+        drop((jobs, events, payloads, outputs, index_trees));
     }
 }
 
@@ -476,7 +514,7 @@ impl Inner {
 
     pub(crate) fn schedule_timer_into(
         &self,
-        ops: &mut Vec<state::TimerOp>,
+        ops: &mut state::OneOrMany<state::TimerOp>,
         at_ms: u64,
         key: TimerKey,
     ) -> u64 {
@@ -485,9 +523,9 @@ impl Inner {
         id
     }
 
-    pub(crate) fn cancel_timers_into(ops: &mut Vec<state::TimerOp>, ids: &[u64]) {
-        if !ids.is_empty() {
-            ops.extend(ids.iter().copied().map(state::TimerOp::Cancel));
+    pub(crate) fn cancel_timers_into(ops: &mut state::OneOrMany<state::TimerOp>, ids: &[u64]) {
+        for &id in ids {
+            ops.push(state::TimerOp::Cancel(id));
         }
     }
 
@@ -1099,7 +1137,7 @@ pub(crate) struct LogFollowStream {
     after: u64,
     track_consumed: bool,
     skip_gaps: bool,
-    pending: VecDeque<LogEntry>,
+    pending: EntryQueue,
     finished: bool,
     done: bool,
 }
@@ -1182,7 +1220,7 @@ fn follow(sub: LogSubscription, after: u64, track_consumed: bool, skip_gaps: boo
         after,
         track_consumed,
         skip_gaps,
-        pending: VecDeque::new(),
+        pending: EntryQueue::new(),
         finished: false,
         done: false,
     })
@@ -1788,10 +1826,11 @@ impl Runtime {
         let (meta, payload) = state::JobMeta::split_spec(spec);
         let payload_bytes = payload.as_ref().map_or(0, |p| p.payload_bytes());
         let assign_inline_bytes = payload.as_ref().map_or(0, |p| p.assign_inline_bytes());
-        let raw_id = machine::new_id_arc();
+        let id_now = now_ms();
+        let raw_id = machine::new_id_arc_at(id_now);
         let scoped_id = identity::encode_scoped_arc(namespace, &raw_id);
-        let attempt_id = machine::new_id_arc();
-        let lease_id = machine::new_lease_id(&self.inner);
+        let attempt_id = machine::new_id_arc_at(id_now);
+        let lease_id = machine::new_lease_id_at(&self.inner, id_now);
         let limits = &self.inner.config.limits;
         let input = (request.input == InputMode::Streaming).then(|| {
             Arc::new(InputLog::new(
@@ -1846,7 +1885,7 @@ impl Runtime {
                         JobInit {
                             id: Arc::clone(&scoped_id),
                             raw_id: Arc::clone(&raw_id),
-                            namespace: namespace.to_string(),
+                            namespace: state::namespace_cow(namespace),
                             meta: meta_slot.expect("meta"),
                             payload: payload_slot,
                             durability: Durability::Ephemeral,

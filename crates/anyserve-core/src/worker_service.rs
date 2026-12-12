@@ -4,8 +4,10 @@
 // Protocol errors are `tonic::Status` values handed straight to the stream.
 #![allow(clippy::result_large_err)]
 
+use std::collections::VecDeque;
+use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -13,24 +15,29 @@ use anyserve_proto::v2::{self as pb, worker_client::WorkerClient, worker_server:
 use bytes::{Bytes, BytesMut};
 use futures::{Stream, StreamExt};
 use pin_project_lite::pin_project;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
+use tonic::metadata::AsciiMetadataKey;
 use tonic::transport::Channel;
 use tonic::{Request, Response, Status, Streaming};
 
 use crate::auth::{
     AuthPolicy, DEFAULT_NAMESPACE, NAMESPACE_HEADER, Principal, Role, validate_namespace,
 };
-use crate::error::ErrorKind;
+use crate::error::{ErrorKind, RuntimeError};
 use crate::grpc_forward::{self, ChannelPool, InboundForwardStream};
 use crate::router::RuntimeRouter;
 use crate::runtime::Runtime;
 use crate::runtime::api::{ErrorInfo, Limits, Metadata, Object, codes, metadata_bytes};
-use crate::runtime::events::{ByteBudget, Permit, budgeted_bytes};
+use crate::runtime::events::{ByteBudget, Permit, budgeted_bytes, budgeted_copy};
 use crate::runtime::input::InputStatus;
 use crate::runtime::state::FinishStatus;
-use crate::runtime::worker::{AttemptLink, AttemptOutcome, InputPlan, WorkerOpenError};
+use crate::runtime::worker::{
+    AttemptLink, AttemptOutcome, BatchFrameOutcome, FinishAttemptStep, InputPlan, PendingFrame,
+    WorkerOpenError,
+};
 
 type ResponseStream<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send>>;
+type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
 
 pin_project! {
     #[project = AttemptResponseProj]
@@ -45,6 +52,9 @@ pin_project! {
         Forwarded {
             #[pin]
             stream: Streaming<pb::AttemptDown>,
+        },
+        Inline {
+            stream: Box<InlineAttemptStream>,
         },
     }
 }
@@ -77,6 +87,14 @@ impl AttemptResponseStream {
             inner: AttemptResponseInner::Forwarded { stream },
         }
     }
+
+    fn inline(stream: InlineAttemptStream) -> Self {
+        Self {
+            inner: AttemptResponseInner::Inline {
+                stream: Box::new(stream),
+            },
+        }
+    }
 }
 
 impl Stream for AttemptResponseStream {
@@ -92,6 +110,7 @@ impl Stream for AttemptResponseStream {
             }
             AttemptResponseProj::Once { item } => Poll::Ready(item.take().map(Ok)),
             AttemptResponseProj::Forwarded { stream } => stream.poll_next(cx),
+            AttemptResponseProj::Inline { stream } => Pin::new(&mut **stream).poll_next(cx),
         }
     }
 }
@@ -145,6 +164,9 @@ impl WorkerGrpcService {
         F: FnOnce(WorkerClient<Channel>, Request<InboundForwardStream<Req>>) -> Fut,
         Fut: std::future::Future<Output = Result<Response<Streaming<Resp>>, Status>>,
     {
+        if runtime.is_leader_active() {
+            return Ok(Err(request));
+        }
         let has_hop = grpc_forward::has_forward_hop(request.metadata());
         let Some((endpoint, channel)) =
             grpc_forward::standby_leader_channel(&self.channels, runtime, has_hop).await?
@@ -200,6 +222,9 @@ pub(crate) fn finish_to_proto(status: FinishStatus) -> pb::AttemptDown {
     }
 }
 
+static NAMESPACE_HEADER_KEY: LazyLock<AsciiMetadataKey> =
+    LazyLock::new(|| AsciiMetadataKey::from_static(NAMESPACE_HEADER));
+
 fn worker_principal<T>(request: &Request<T>) -> Result<Principal, Status> {
     if let Some(principal) = request.extensions().get::<Principal>() {
         if principal.role == Role::Client {
@@ -211,7 +236,7 @@ fn worker_principal<T>(request: &Request<T>) -> Result<Principal, Status> {
     }
     let namespace = match request
         .metadata()
-        .get(NAMESPACE_HEADER)
+        .get(&*NAMESPACE_HEADER_KEY)
         .and_then(|value| value.to_str().ok())
         .map(str::trim)
         .filter(|value| !value.is_empty())
@@ -273,22 +298,55 @@ impl Worker for WorkerGrpcService {
         let (session_id, connection) = (handle.session_id.clone(), handle.connection);
         let (closed_tx, mut closed_rx) = tokio::sync::oneshot::channel::<()>();
         tokio::spawn(async move {
-            let hb_sleep = tokio::time::sleep(timeout);
+            let mut last_activity = tokio::time::Instant::now();
+            let hb_sleep = tokio::time::sleep_until(last_activity + timeout);
             tokio::pin!(hb_sleep);
+            let mut batch = Vec::with_capacity(16);
             loop {
                 tokio::select! {
                     _ = &mut closed_rx => break,
                     _ = &mut hb_sleep => {
-                        tracing::warn!(session_id, "worker session missed its heartbeat timeout");
-                        break;
+                        let now = tokio::time::Instant::now();
+                        let remaining =
+                            timeout.saturating_sub(now.saturating_duration_since(last_activity));
+                        if remaining.is_zero() {
+                            tracing::warn!(session_id, "worker session missed its heartbeat timeout");
+                            break;
+                        }
+                        hb_sleep.as_mut().reset(now + remaining);
                     }
                     next = inbound.message() => match next {
                         Ok(Some(pb::WorkerMessage { msg: Some(msg) })) => {
-                            hb_sleep
-                                .as_mut()
-                                .reset(tokio::time::Instant::now() + timeout);
-                            if let Err(error) = runtime.session_message(&session_id, connection, msg)
-                            {
+                            last_activity = tokio::time::Instant::now();
+                            batch.push(msg);
+                            let closed = std::future::poll_fn(|cx| {
+                                let mut stream = Pin::new(&mut inbound);
+                                for _ in 0..15 {
+                                    match stream.as_mut().poll_next(cx) {
+                                        Poll::Ready(Some(Ok(pb::WorkerMessage { msg: Some(msg) }))) => {
+                                            batch.push(msg);
+                                        }
+                                        Poll::Ready(Some(Ok(pb::WorkerMessage { msg: None }))) => {}
+                                        Poll::Ready(Some(Err(status))) => {
+                                            tracing::debug!(
+                                                session_id,
+                                                status = %status,
+                                                "worker session stream failed"
+                                            );
+                                            return Poll::Ready(true);
+                                        }
+                                        Poll::Ready(None) => return Poll::Ready(true),
+                                        Poll::Pending => break,
+                                    }
+                                }
+                                Poll::Ready(false)
+                            })
+                            .await;
+                            for error in runtime.session_messages_batch(
+                                &session_id,
+                                connection,
+                                &mut batch,
+                            ) {
                                 if error.kind == ErrorKind::StaleLease {
                                     tracing::debug!(
                                         session_id,
@@ -302,6 +360,9 @@ impl Worker for WorkerGrpcService {
                                         "invalid worker message"
                                     );
                                 }
+                            }
+                            if closed {
+                                break;
                             }
                         }
                         Ok(Some(pb::WorkerMessage { msg: None })) => {}
@@ -376,92 +437,82 @@ impl Worker for WorkerGrpcService {
         {
             Ok(opened) => opened,
             Err(WorkerOpenError::Runtime(error)) if error.kind == ErrorKind::StaleLease => {
-                spawn_drain_if_open(inbound, timeout).await;
+                spawn_drain_if_open(inbound, timeout);
                 return Ok(Response::new(AttemptResponseStream::once(finished(
                     pb::attempt_finished::Status::Fenced,
                     error.message(),
                 ))));
             }
             Err(error) => {
-                spawn_drain_if_open(inbound, timeout).await;
+                spawn_drain_if_open(inbound, timeout);
                 return Err(error.into());
             }
         };
-        let opened = down(pb::attempt_down::Msg::Opened(pb::AttemptOpened {
+        let opened = pb::AttemptOpened {
             resume_from_sequence: resume_from,
             terminal_replay: matches!(link, AttemptLink::Replay { .. }),
-        }));
-        let has_inputs = matches!(
-            &link,
-            AttemptLink::Live {
-                inputs: Some(_),
-                ..
-            }
-        );
-        let (tx, rx) =
-            mpsc::channel::<Result<pb::AttemptDown, Status>>(if has_inputs { 16 } else { 4 });
+        };
         let limits = runtime.config().limits;
-        let link = match link {
+        match link {
             AttemptLink::Live {
                 lease_id,
                 resume_from,
-                inputs,
+                ephemeral,
+                inputs: Some(plan),
                 stream,
             } => {
-                if let Some(plan) = inputs {
-                    tokio::spawn(send_inputs(
-                        plan,
-                        tx.clone(),
-                        limits.max_chunk_bytes as usize,
-                    ));
-                }
-                AttemptLink::Live {
+                let (tx, rx) = mpsc::channel::<Result<pb::AttemptDown, Status>>(16);
+                tokio::spawn(send_inputs(
+                    plan,
+                    tx.clone(),
+                    limits.max_chunk_bytes as usize,
+                ));
+                let link = AttemptLink::Live {
                     lease_id,
                     resume_from,
+                    ephemeral,
                     inputs: None,
                     stream,
-                }
+                };
+                tokio::spawn(receive_uploads(
+                    runtime.clone(),
+                    link,
+                    inbound,
+                    tx,
+                    limits,
+                    timeout,
+                    true,
+                ));
+                Ok(Response::new(AttemptResponseStream::channel(
+                    Some(down(pb::attempt_down::Msg::Opened(opened))),
+                    rx,
+                )))
             }
-            replay => replay,
-        };
-        tokio::spawn(receive_uploads(
-            runtime.clone(),
-            link,
-            inbound,
-            tx,
-            limits,
-            timeout,
-            true,
-        ));
-        Ok(Response::new(AttemptResponseStream::channel(
-            Some(opened),
-            rx,
-        )))
+            link => Ok(Response::new(AttemptResponseStream::inline(
+                InlineAttemptStream::new(opened, runtime.clone(), link, inbound, limits, timeout),
+            ))),
+        }
     }
 }
 
-async fn poll_drain_ready<S: Stream<Item = Result<pb::AttemptUp, Status>> + Unpin>(
+fn poll_drain_ready_sync<S: Stream<Item = Result<pb::AttemptUp, Status>> + Unpin>(
     inbound: &mut S,
 ) -> bool {
-    std::future::poll_fn(|cx| {
-        loop {
-            match Pin::new(&mut *inbound).poll_next(cx) {
-                Poll::Ready(Some(Ok(_))) => continue,
-                Poll::Ready(Some(Err(_)) | None) => return Poll::Ready(true),
-                Poll::Pending => return Poll::Ready(false),
-            }
+    let mut cx = Context::from_waker(std::task::Waker::noop());
+    loop {
+        match Pin::new(&mut *inbound).poll_next(&mut cx) {
+            Poll::Ready(Some(Ok(_))) => continue,
+            Poll::Ready(Some(Err(_)) | None) => return true,
+            Poll::Pending => return false,
         }
-    })
-    .await
+    }
 }
 
-async fn spawn_drain_if_open<
-    S: Stream<Item = Result<pb::AttemptUp, Status>> + Unpin + Send + 'static,
->(
+fn spawn_drain_if_open<S: Stream<Item = Result<pb::AttemptUp, Status>> + Unpin + Send + 'static>(
     mut inbound: S,
     limit: Duration,
 ) {
-    if !poll_drain_ready(&mut inbound).await {
+    if !poll_drain_ready_sync(&mut inbound) {
         tokio::spawn(drain(inbound, limit));
     }
 }
@@ -476,7 +527,7 @@ async fn drain<S: Stream<Item = Result<pb::AttemptUp, Status>> + Unpin>(
     mut inbound: S,
     limit: Duration,
 ) {
-    if poll_drain_ready(&mut inbound).await {
+    if poll_drain_ready_sync(&mut inbound) {
         return;
     }
     let _ = tokio::time::timeout(limit, async {
@@ -725,14 +776,11 @@ impl ResultAssembler {
                         // Small retained results copy into a tight buffer so
                         // 10k retained jobs never pin multi-KiB HTTP/2 frames.
                         let data = if chunk.data.len() >= 4096 {
-                            chunk.data
+                            budgeted_bytes(chunk.data, permit)
                         } else {
-                            Bytes::copy_from_slice(&chunk.data)
+                            budgeted_copy(&chunk.data, permit)
                         };
-                        self.objects.push(Object::Inline {
-                            data: budgeted_bytes(data, permit),
-                            metadata,
-                        });
+                        self.objects.push(Object::Inline { data, metadata });
                     }
                 }
                 self.next_index = chunk.index + 1;
@@ -826,6 +874,7 @@ impl ResultAssembler {
 }
 
 const ACK_FRAME_THRESHOLD: usize = 32;
+const FRAME_BATCH_LIMIT: usize = 16;
 
 struct AckState {
     last_frame: u64,
@@ -847,16 +896,28 @@ impl AckState {
     }
 
     fn record_frame(&mut self, sequence: u64, bytes: usize) {
-        self.last_frame = sequence;
+        self.record_frames(sequence, 1, bytes);
+    }
+
+    fn record_frames(&mut self, last_sequence: u64, count: usize, bytes: usize) {
+        if count == 0 {
+            return;
+        }
+        self.last_frame = last_sequence;
         self.pending = true;
         self.unacked_bytes = self.unacked_bytes.saturating_add(bytes);
-        self.unacked_frames += 1;
+        self.unacked_frames += count;
     }
 
     fn record_result(&mut self, bytes: usize) {
         self.pending = true;
         self.unacked_bytes = self.unacked_bytes.saturating_add(bytes);
         self.unacked_frames += 1;
+    }
+
+    fn would_reach_threshold(&self, extra_frames: usize, extra_bytes: usize) -> bool {
+        self.unacked_frames.saturating_add(extra_frames) >= ACK_FRAME_THRESHOLD
+            || self.unacked_bytes.saturating_add(extra_bytes) >= self.byte_threshold
     }
 
     fn threshold_reached(&self) -> bool {
@@ -876,6 +937,412 @@ impl AckState {
             up_to_sequence: self.last_frame,
             result_bytes,
         })))
+    }
+}
+
+enum InlinePhase {
+    EmitOpened(pb::AttemptOpened),
+    Reading,
+    PushingFrame {
+        charged: usize,
+        fut: BoxFuture<Result<u64, RuntimeError>>,
+    },
+    WaitingCommit(oneshot::Receiver<Result<FinishStatus, RuntimeError>>),
+    CheckingDisk(BoxFuture<Result<FinishStatus, RuntimeError>>),
+    Done,
+}
+
+struct InlineAttemptStream<S = Streaming<pb::AttemptUp>> {
+    phase: InlinePhase,
+    results: Option<ResultAssembler>,
+    inbound: Option<S>,
+    pending_frames: VecDeque<PendingFrame>,
+    pending_msg: Option<pb::attempt_up::Msg>,
+    link: AttemptLink,
+    runtime: Runtime,
+    acks: AckState,
+    idle: Duration,
+}
+
+impl<S> InlineAttemptStream<S>
+where
+    S: Stream<Item = Result<pb::AttemptUp, Status>> + Unpin + Send + 'static,
+{
+    fn new(
+        opened: pb::AttemptOpened,
+        runtime: Runtime,
+        link: AttemptLink,
+        inbound: S,
+        limits: Limits,
+        idle: Duration,
+    ) -> Self {
+        let initial_frame = match &link {
+            AttemptLink::Live { resume_from, .. } => *resume_from,
+            AttemptLink::Replay { .. } => 0,
+        };
+        let results = ResultAssembler::new(limits, runtime.result_budget(), runtime.clone());
+        let acks = AckState::new(initial_frame, limits.attempt_window_bytes);
+        Self {
+            phase: InlinePhase::EmitOpened(opened),
+            results: Some(results),
+            inbound: Some(inbound),
+            pending_frames: VecDeque::new(),
+            pending_msg: None,
+            link,
+            runtime,
+            acks,
+            idle,
+        }
+    }
+
+    fn finish_terminal(
+        &mut self,
+        item: Result<pb::AttemptDown, Status>,
+    ) -> Poll<Option<Result<pb::AttemptDown, Status>>> {
+        self.results = None;
+        self.pending_frames.clear();
+        self.pending_msg = None;
+        if let Some(inbound) = self.inbound.take() {
+            spawn_drain_if_open(inbound, self.idle);
+        }
+        self.phase = InlinePhase::Done;
+        Poll::Ready(Some(item))
+    }
+
+    fn flush_pending_frames(
+        &mut self,
+        emit_idle_ack: bool,
+    ) -> Option<Poll<Option<Result<pb::AttemptDown, Status>>>> {
+        let AttemptLink::Live {
+            lease_id, stream, ..
+        } = &self.link
+        else {
+            self.pending_frames.clear();
+            return None;
+        };
+        match self
+            .runtime
+            .try_push_frames_batch(stream, &mut self.pending_frames)
+        {
+            Ok(BatchFrameOutcome::Done {
+                pushed_count,
+                last_seq,
+                charged_bytes,
+            }) => {
+                self.acks
+                    .record_frames(last_seq, pushed_count, charged_bytes);
+                if (self.acks.threshold_reached() || emit_idle_ack)
+                    && let Some(ack) = self
+                        .acks
+                        .take_ack(self.results.as_ref().map_or(0, |r| r.total))
+                {
+                    return Some(Poll::Ready(Some(Ok(ack))));
+                }
+                None
+            }
+            Ok(BatchFrameOutcome::Full {
+                pushed_count,
+                last_seq,
+                charged_bytes,
+            }) => {
+                self.acks
+                    .record_frames(last_seq, pushed_count, charged_bytes);
+                if (self.acks.threshold_reached() || emit_idle_ack)
+                    && let Some(ack) = self
+                        .acks
+                        .take_ack(self.results.as_ref().map_or(0, |r| r.total))
+                {
+                    return Some(Poll::Ready(Some(Ok(ack))));
+                }
+                let next = self
+                    .pending_frames
+                    .pop_front()
+                    .expect("Full implies at least one pending frame");
+                let runtime = self.runtime.clone();
+                let lease_id = lease_id.clone();
+                let stream = Arc::clone(stream);
+                self.phase = InlinePhase::PushingFrame {
+                    charged: next.charged,
+                    fut: Box::pin(async move {
+                        runtime
+                            .push_frame_live_with_meta(
+                                &lease_id,
+                                &stream,
+                                next.frame,
+                                next.metadata,
+                            )
+                            .await
+                    }),
+                };
+                None
+            }
+            Err(error) if error.kind == ErrorKind::StaleLease => Some(self.finish_terminal(Ok(
+                finished(pb::attempt_finished::Status::Fenced, error.message()),
+            ))),
+            Err(error) => Some(self.finish_terminal(Err(error.into()))),
+        }
+    }
+
+    fn handle_non_frame_msg(
+        &mut self,
+        msg: pb::attempt_up::Msg,
+    ) -> Option<Poll<Option<Result<pb::AttemptDown, Status>>>> {
+        match msg {
+            pb::attempt_up::Msg::Open(_) => Some(
+                self.finish_terminal(Err(Status::invalid_argument("Open was already received"))),
+            ),
+            pb::attempt_up::Msg::Result(chunk) => {
+                let charged = chunk.data.len() + 64;
+                let results = self
+                    .results
+                    .as_mut()
+                    .expect("results present while reading");
+                if let Err(status) = results.push(chunk) {
+                    return Some(self.finish_terminal(Err(status)));
+                }
+                self.acks.record_result(charged);
+                if self.acks.threshold_reached()
+                    && let Some(ack) = self.acks.take_ack(results.total)
+                {
+                    return Some(Poll::Ready(Some(Ok(ack))));
+                }
+                None
+            }
+            pb::attempt_up::Msg::Finish(finish) => {
+                let results = self.results.take().expect("results present before finish");
+                match results.finish(finish) {
+                    Err(status) => Some(self.finish_terminal(Err(status))),
+                    Ok((outcome, outputs, handler_duration_ms)) => {
+                        match self.runtime.begin_finish_attempt(
+                            &self.link,
+                            outcome,
+                            outputs,
+                            handler_duration_ms,
+                        ) {
+                            Ok(FinishAttemptStep::Ready(status)) => {
+                                Some(self.finish_terminal(Ok(finish_to_proto(status))))
+                            }
+                            Ok(FinishAttemptStep::WaitCommit(rx)) => {
+                                self.phase = InlinePhase::WaitingCommit(rx);
+                                None
+                            }
+                            Ok(FinishAttemptStep::CheckDisk { lease_id, digest }) => {
+                                let runtime = self.runtime.clone();
+                                self.phase = InlinePhase::CheckingDisk(Box::pin(async move {
+                                    runtime.finish_attempt_disk_replay(lease_id, digest).await
+                                }));
+                                None
+                            }
+                            Err(error) => Some(self.finish_terminal(Err(error.into()))),
+                        }
+                    }
+                }
+            }
+            pb::attempt_up::Msg::Frame(_) => {
+                unreachable!("frames handled before non-frame dispatch")
+            }
+        }
+    }
+}
+
+impl<S> Stream for InlineAttemptStream<S>
+where
+    S: Stream<Item = Result<pb::AttemptUp, Status>> + Unpin + Send + 'static,
+{
+    type Item = Result<pb::AttemptDown, Status>;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        loop {
+            match &mut this.phase {
+                InlinePhase::EmitOpened(_) => {
+                    let InlinePhase::EmitOpened(opened) =
+                        std::mem::replace(&mut this.phase, InlinePhase::Reading)
+                    else {
+                        unreachable!()
+                    };
+                    return Poll::Ready(Some(Ok(down(pb::attempt_down::Msg::Opened(opened)))));
+                }
+                InlinePhase::Done => return Poll::Ready(None),
+                InlinePhase::PushingFrame { charged, fut } => match fut.as_mut().poll(cx) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(result) => {
+                        let charged = *charged;
+                        this.phase = InlinePhase::Reading;
+                        match result {
+                            Ok(sequence) => {
+                                this.acks.record_frame(sequence, charged);
+                                if this.acks.threshold_reached()
+                                    && let Some(ack) = this
+                                        .acks
+                                        .take_ack(this.results.as_ref().map_or(0, |r| r.total))
+                                {
+                                    return Poll::Ready(Some(Ok(ack)));
+                                }
+                            }
+                            Err(error) if error.kind == ErrorKind::StaleLease => {
+                                return this.finish_terminal(Ok(finished(
+                                    pb::attempt_finished::Status::Fenced,
+                                    error.message(),
+                                )));
+                            }
+                            Err(error) => {
+                                return this.finish_terminal(Err(error.into()));
+                            }
+                        }
+                    }
+                },
+                InlinePhase::WaitingCommit(rx) => match Pin::new(rx).poll(cx) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(Ok(Ok(status))) => {
+                        return this.finish_terminal(Ok(finish_to_proto(status)));
+                    }
+                    Poll::Ready(Ok(Err(error))) => {
+                        return this.finish_terminal(Err(error.into()));
+                    }
+                    Poll::Ready(Err(_)) => {
+                        return this
+                            .finish_terminal(Err(
+                                RuntimeError::unavailable("runtime stopped").into()
+                            ));
+                    }
+                },
+                InlinePhase::CheckingDisk(fut) => match fut.as_mut().poll(cx) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(Ok(status)) => {
+                        return this.finish_terminal(Ok(finish_to_proto(status)));
+                    }
+                    Poll::Ready(Err(error)) => {
+                        return this.finish_terminal(Err(error.into()));
+                    }
+                },
+                InlinePhase::Reading => {
+                    if !this.pending_frames.is_empty() {
+                        if let Some(poll) = this.flush_pending_frames(false) {
+                            return poll;
+                        }
+                        continue;
+                    }
+                    if let Some(msg) = this.pending_msg.take() {
+                        if let Some(poll) = this.handle_non_frame_msg(msg) {
+                            return poll;
+                        }
+                        continue;
+                    }
+                    let Some(inbound) = this.inbound.as_mut() else {
+                        this.results = None;
+                        this.phase = InlinePhase::Done;
+                        return Poll::Ready(None);
+                    };
+                    match Pin::new(inbound).poll_next(cx) {
+                        Poll::Ready(Some(Ok(pb::AttemptUp { msg: Some(msg) }))) => match msg {
+                            pb::attempt_up::Msg::Frame(frame) => match &this.link {
+                                AttemptLink::Replay { .. } => {
+                                    let charged = frame.data.len() + 64;
+                                    this.acks.record_frame(
+                                        this.acks.last_frame.max(frame.sequence),
+                                        charged,
+                                    );
+                                    if this.acks.threshold_reached()
+                                        && let Some(ack) = this
+                                            .acks
+                                            .take_ack(this.results.as_ref().map_or(0, |r| r.total))
+                                    {
+                                        return Poll::Ready(Some(Ok(ack)));
+                                    }
+                                }
+                                AttemptLink::Live { .. } => {
+                                    let prepared = match this.runtime.prepare_frame(frame) {
+                                        Ok(prepared) => prepared,
+                                        Err(error) => {
+                                            return this.finish_terminal(Err(error.into()));
+                                        }
+                                    };
+                                    let mut pending_bytes = prepared.charged;
+                                    this.pending_frames.push_back(prepared);
+                                    let mut inbound_pending = false;
+                                    while this.pending_frames.len() < FRAME_BATCH_LIMIT
+                                        && !this.acks.would_reach_threshold(
+                                            this.pending_frames.len(),
+                                            pending_bytes,
+                                        )
+                                    {
+                                        let Some(inbound) = this.inbound.as_mut() else {
+                                            break;
+                                        };
+                                        match Pin::new(inbound).poll_next(cx) {
+                                            Poll::Ready(Some(Ok(pb::AttemptUp {
+                                                msg: Some(pb::attempt_up::Msg::Frame(next_frame)),
+                                            }))) => {
+                                                let prepared =
+                                                    match this.runtime.prepare_frame(next_frame) {
+                                                        Ok(prepared) => prepared,
+                                                        Err(error) => {
+                                                            return this.finish_terminal(Err(
+                                                                error.into(),
+                                                            ));
+                                                        }
+                                                    };
+                                                pending_bytes =
+                                                    pending_bytes.saturating_add(prepared.charged);
+                                                this.pending_frames.push_back(prepared);
+                                            }
+                                            Poll::Ready(Some(Ok(pb::AttemptUp {
+                                                msg: Some(other),
+                                            }))) => {
+                                                this.pending_msg = Some(other);
+                                                break;
+                                            }
+                                            Poll::Ready(Some(Ok(pb::AttemptUp { msg: None }))) => {
+                                                continue;
+                                            }
+                                            Poll::Ready(None | Some(Err(_))) => {
+                                                this.inbound = None;
+                                                break;
+                                            }
+                                            Poll::Pending => {
+                                                inbound_pending = true;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    if let Some(poll) = this.flush_pending_frames(inbound_pending) {
+                                        return poll;
+                                    }
+                                    if inbound_pending
+                                        && matches!(this.phase, InlinePhase::Reading)
+                                        && this.pending_frames.is_empty()
+                                    {
+                                        return Poll::Pending;
+                                    }
+                                }
+                            },
+                            other => {
+                                if let Some(poll) = this.handle_non_frame_msg(other) {
+                                    return poll;
+                                }
+                            }
+                        },
+                        Poll::Ready(Some(Ok(pb::AttemptUp { msg: None }))) => continue,
+                        Poll::Ready(None | Some(Err(_))) => {
+                            this.results = None;
+                            this.inbound = None;
+                            this.phase = InlinePhase::Done;
+                            return Poll::Ready(None);
+                        }
+                        Poll::Pending => {
+                            if let Some(ack) = this
+                                .acks
+                                .take_ack(this.results.as_ref().map_or(0, |r| r.total))
+                            {
+                                return Poll::Ready(Some(Ok(ack)));
+                            }
+                            return Poll::Pending;
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1134,6 +1601,596 @@ mod tests {
             "expected 63-frame burst to coalesce to <=2 Acks, got {acks:?}"
         );
         task.await.unwrap();
+        runtime.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn inline_attempt_stream_handles_ephemeral_durable_drain_and_drop() {
+        use crate::runtime::api::{InvokeRequest, JournalConfig};
+
+        let runtime = Runtime::start(RuntimeConfig::default()).await.unwrap();
+        let mut session = runtime
+            .open_session(pb::Hello {
+                worker_id: "w-inline".into(),
+                interfaces: vec!["stream".into()],
+                max_concurrency: 4,
+                ..Default::default()
+            })
+            .unwrap();
+
+        let submit_one = |durability: Durability| {
+            let mut spec = JobSpec::default();
+            spec.demand.interface = "stream".into();
+            spec.policy.durability = Some(durability);
+            SubmitRequest {
+                spec,
+                ..Default::default()
+            }
+        };
+
+        runtime
+            .submit(submit_one(Durability::Ephemeral))
+            .await
+            .unwrap();
+        let assign = loop {
+            if let pb::server_message::Msg::Assign(assign) =
+                session.messages.recv().await.unwrap().msg.unwrap()
+            {
+                break assign;
+            }
+        };
+        let (link, resume_from) = runtime
+            .open_attempt(&pb::AttemptOpen {
+                lease_id: assign.lease_id,
+                generation: runtime.generation(),
+                resume_after_sequence: 0,
+            })
+            .await
+            .unwrap();
+        let (up_tx, up_rx) = mpsc::channel::<Result<pb::AttemptUp, Status>>(128);
+        let limits = runtime.config().limits;
+        let mut stream = InlineAttemptStream::new(
+            pb::AttemptOpened {
+                resume_from_sequence: resume_from,
+                terminal_replay: false,
+            },
+            runtime.clone(),
+            link,
+            tokio_stream::wrappers::ReceiverStream::new(up_rx),
+            limits,
+            Duration::from_secs(5),
+        );
+
+        let opened = stream.next().await.unwrap().unwrap();
+        assert!(matches!(opened.msg, Some(pb::attempt_down::Msg::Opened(_))));
+
+        up_tx
+            .send(Ok(pb::AttemptUp {
+                msg: Some(pb::attempt_up::Msg::Frame(pb::Frame {
+                    sequence: 1,
+                    data: Bytes::from(vec![1u8; 1024]),
+                    ..Default::default()
+                })),
+            }))
+            .await
+            .unwrap();
+        let first_ack = tokio::time::timeout(Duration::from_secs(2), stream.next())
+            .await
+            .expect("idle ack")
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            first_ack.msg,
+            Some(pb::attempt_down::Msg::Ack(pb::Ack {
+                up_to_sequence: 1,
+                ..
+            }))
+        ));
+
+        for sequence in 2..=64 {
+            up_tx
+                .try_send(Ok(pb::AttemptUp {
+                    msg: Some(pb::attempt_up::Msg::Frame(pb::Frame {
+                        sequence,
+                        data: Bytes::from(vec![2u8; 1024]),
+                        ..Default::default()
+                    })),
+                }))
+                .unwrap();
+        }
+        up_tx
+            .try_send(Ok(pb::AttemptUp {
+                msg: Some(pb::attempt_up::Msg::Result(pb::ResultChunk {
+                    index: 0,
+                    data: Bytes::from_static(b"ok"),
+                    last: true,
+                    ..Default::default()
+                })),
+            }))
+            .unwrap();
+        up_tx
+            .try_send(Ok(pb::AttemptUp {
+                msg: Some(pb::attempt_up::Msg::Finish(pb::Finish {
+                    outcome: Some(pb::finish::Outcome::Succeeded(pb::Succeeded {})),
+                    handler_duration_ms: Some(1),
+                })),
+            }))
+            .unwrap();
+        drop(up_tx);
+
+        let mut acks = Vec::new();
+        let mut saw_finished = false;
+        while let Some(msg) = stream.next().await {
+            match msg.unwrap().msg {
+                Some(pb::attempt_down::Msg::Ack(ack)) => acks.push(ack.up_to_sequence),
+                Some(pb::attempt_down::Msg::Finished(fin)) => {
+                    assert_eq!(fin.status, pb::attempt_finished::Status::Committed as i32);
+                    saw_finished = true;
+                }
+                other => panic!("unexpected down message: {other:?}"),
+            }
+        }
+        assert!(saw_finished);
+        assert!(acks.len() <= 2, "expected <=2 Acks, got {acks:?}");
+
+        runtime
+            .submit(submit_one(Durability::Ephemeral))
+            .await
+            .unwrap();
+        let assign2 = loop {
+            if let pb::server_message::Msg::Assign(assign) =
+                session.messages.recv().await.unwrap().msg.unwrap()
+            {
+                break assign;
+            }
+        };
+        let (link2, resume_from2) = runtime
+            .open_attempt(&pb::AttemptOpen {
+                lease_id: assign2.lease_id.clone(),
+                generation: runtime.generation(),
+                resume_after_sequence: 0,
+            })
+            .await
+            .unwrap();
+        let (up_tx2, up_rx2) = mpsc::channel::<Result<pb::AttemptUp, Status>>(8);
+        let mut stream2 = InlineAttemptStream::new(
+            pb::AttemptOpened {
+                resume_from_sequence: resume_from2,
+                terminal_replay: false,
+            },
+            runtime.clone(),
+            link2,
+            tokio_stream::wrappers::ReceiverStream::new(up_rx2),
+            limits,
+            Duration::from_secs(5),
+        );
+        let _ = stream2.next().await.unwrap().unwrap();
+        let used_before = runtime.result_budget().used();
+        up_tx2
+            .send(Ok(pb::AttemptUp {
+                msg: Some(pb::attempt_up::Msg::Result(pb::ResultChunk {
+                    index: 0,
+                    data: Bytes::from(vec![7u8; 8192]),
+                    last: false,
+                    ..Default::default()
+                })),
+            }))
+            .await
+            .unwrap();
+        let ack = stream2.next().await.unwrap().unwrap();
+        assert!(matches!(ack.msg, Some(pb::attempt_down::Msg::Ack(_))));
+        assert!(runtime.result_budget().used() >= used_before + 8192);
+        drop(stream2);
+        assert_eq!(runtime.result_budget().used(), used_before);
+        runtime.shutdown().await;
+
+        let dir = std::env::temp_dir().join(format!("anyserve-inline-{}", uuid::Uuid::new_v4()));
+        let durable = Runtime::start(RuntimeConfig {
+            journal: Some(JournalConfig::new(dir.join("journal.sqlite"))),
+            ..RuntimeConfig::default()
+        })
+        .await
+        .unwrap();
+        let mut d_session = durable
+            .open_session(pb::Hello {
+                worker_id: "w-durable".into(),
+                interfaces: vec!["stream".into()],
+                max_concurrency: 2,
+                ..Default::default()
+            })
+            .unwrap();
+        let submitted = durable
+            .submit(submit_one(Durability::Durable))
+            .await
+            .unwrap()
+            .job;
+        let d_assign = loop {
+            if let pb::server_message::Msg::Assign(assign) =
+                d_session.messages.recv().await.unwrap().msg.unwrap()
+            {
+                break assign;
+            }
+        };
+        let (d_link, d_resume) = durable
+            .open_attempt(&pb::AttemptOpen {
+                lease_id: d_assign.lease_id,
+                generation: durable.generation(),
+                resume_after_sequence: 0,
+            })
+            .await
+            .unwrap();
+        let (d_up_tx, d_up_rx) = mpsc::channel::<Result<pb::AttemptUp, Status>>(8);
+        let mut d_stream = InlineAttemptStream::new(
+            pb::AttemptOpened {
+                resume_from_sequence: d_resume,
+                terminal_replay: false,
+            },
+            durable.clone(),
+            d_link,
+            tokio_stream::wrappers::ReceiverStream::new(d_up_rx),
+            durable.config().limits,
+            Duration::from_secs(5),
+        );
+        let _ = d_stream.next().await.unwrap().unwrap();
+        d_up_tx
+            .send(Ok(pb::AttemptUp {
+                msg: Some(pb::attempt_up::Msg::Result(pb::ResultChunk {
+                    index: 0,
+                    data: Bytes::from_static(b"durable-ok"),
+                    last: true,
+                    ..Default::default()
+                })),
+            }))
+            .await
+            .unwrap();
+        d_up_tx
+            .send(Ok(pb::AttemptUp {
+                msg: Some(pb::attempt_up::Msg::Finish(pb::Finish {
+                    outcome: Some(pb::finish::Outcome::Succeeded(pb::Succeeded {})),
+                    handler_duration_ms: Some(2),
+                })),
+            }))
+            .await
+            .unwrap();
+        let mut d_finished = false;
+        while let Some(item) = d_stream.next().await {
+            if let Some(pb::attempt_down::Msg::Finished(fin)) = item.unwrap().msg {
+                assert_eq!(fin.status, pb::attempt_finished::Status::Committed as i32);
+                d_finished = true;
+            }
+        }
+        assert!(d_finished);
+        d_up_tx
+            .send(Ok(pb::AttemptUp { msg: None }))
+            .await
+            .expect("spawned drain keeps inbound open for legacy workers");
+        drop(d_up_tx);
+        let job = durable.get_job(&submitted.job_id, true).await.unwrap();
+        assert_eq!(job.state, crate::runtime::api::JobState::Succeeded);
+        durable.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let slow_rt = Runtime::start(RuntimeConfig {
+            event_log_max_events: 2,
+            ..RuntimeConfig::default()
+        })
+        .await
+        .unwrap();
+        let mut s_session = slow_rt
+            .open_session(pb::Hello {
+                worker_id: "w-slow".into(),
+                interfaces: vec!["stream".into()],
+                max_concurrency: 2,
+                ..Default::default()
+            })
+            .unwrap();
+        let mut spec = JobSpec::default();
+        spec.demand.interface = "stream".into();
+        let mut execution = slow_rt
+            .invoke(InvokeRequest {
+                spec,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let s_assign = loop {
+            if let pb::server_message::Msg::Assign(assign) =
+                s_session.messages.recv().await.unwrap().msg.unwrap()
+            {
+                break assign;
+            }
+        };
+        let (s_link, s_resume) = slow_rt
+            .open_attempt(&pb::AttemptOpen {
+                lease_id: s_assign.lease_id,
+                generation: slow_rt.generation(),
+                resume_after_sequence: 0,
+            })
+            .await
+            .unwrap();
+        let (s_up_tx, s_up_rx) = mpsc::channel::<Result<pb::AttemptUp, Status>>(8);
+        let mut s_stream = InlineAttemptStream::new(
+            pb::AttemptOpened {
+                resume_from_sequence: s_resume,
+                terminal_replay: false,
+            },
+            slow_rt.clone(),
+            s_link,
+            tokio_stream::wrappers::ReceiverStream::new(s_up_rx),
+            slow_rt.config().limits,
+            Duration::from_secs(5),
+        );
+        let _ = s_stream.next().await.unwrap().unwrap();
+        s_up_tx
+            .send(Ok(pb::AttemptUp {
+                msg: Some(pb::attempt_up::Msg::Frame(pb::Frame {
+                    sequence: 1,
+                    data: Bytes::from_static(b"slow-frame"),
+                    ..Default::default()
+                })),
+            }))
+            .await
+            .unwrap();
+        s_up_tx
+            .send(Ok(pb::AttemptUp {
+                msg: Some(pb::attempt_up::Msg::Finish(pb::Finish {
+                    outcome: Some(pb::finish::Outcome::Succeeded(pb::Succeeded {})),
+                    handler_duration_ms: Some(1),
+                })),
+            }))
+            .await
+            .unwrap();
+        drop(s_up_tx);
+
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), s_stream.next())
+                .await
+                .is_err()
+        );
+        let consumer = tokio::spawn(async move {
+            let mut saw_output = false;
+            while let Some(ev) = execution.next().await {
+                if let crate::runtime::api::EventKind::Output { data, .. } = ev.unwrap().kind {
+                    assert_eq!(data.as_ref(), b"slow-frame");
+                    saw_output = true;
+                }
+            }
+            saw_output
+        });
+        let mut s_finished = false;
+        while let Some(item) = tokio::time::timeout(Duration::from_secs(2), s_stream.next())
+            .await
+            .expect("slow frame should unblock after consumer reads")
+        {
+            if let Some(pb::attempt_down::Msg::Finished(fin)) = item.unwrap().msg {
+                assert_eq!(fin.status, pb::attempt_finished::Status::Committed as i32);
+                s_finished = true;
+            }
+        }
+        assert!(s_finished);
+        assert!(consumer.await.unwrap());
+        slow_rt.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn inline_attempt_stream_batches_burst_frames_with_mid_batch_backpressure_and_finish() {
+        use crate::runtime::api::{EventKind, InvokeRequest, JobState};
+
+        let runtime = Runtime::start(RuntimeConfig {
+            event_log_max_events: 6,
+            ..RuntimeConfig::default()
+        })
+        .await
+        .unwrap();
+        let mut session = runtime
+            .open_session(pb::Hello {
+                worker_id: "w-batch".into(),
+                interfaces: vec!["stream".into()],
+                max_concurrency: 4,
+                ..Default::default()
+            })
+            .unwrap();
+        let limits = runtime.config().limits;
+
+        async fn open_attempt(
+            runtime: &Runtime,
+            session: &mut crate::runtime::worker::SessionHandle,
+            limits: Limits,
+        ) -> (
+            String,
+            crate::runtime::api::Execution,
+            mpsc::Sender<Result<pb::AttemptUp, Status>>,
+            InlineAttemptStream<
+                tokio_stream::wrappers::ReceiverStream<Result<pb::AttemptUp, Status>>,
+            >,
+        ) {
+            let mut spec = JobSpec::default();
+            spec.demand.interface = "stream".into();
+            let execution = runtime
+                .invoke(InvokeRequest {
+                    spec,
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            let job_id = execution.job_id().to_owned();
+            let assign = loop {
+                if let pb::server_message::Msg::Assign(assign) =
+                    session.messages.recv().await.unwrap().msg.unwrap()
+                {
+                    break assign;
+                }
+            };
+            let (link, resume_from) = runtime
+                .open_attempt(&pb::AttemptOpen {
+                    lease_id: assign.lease_id,
+                    generation: runtime.generation(),
+                    resume_after_sequence: 0,
+                })
+                .await
+                .unwrap();
+            let (up_tx, up_rx) = mpsc::channel::<Result<pb::AttemptUp, Status>>(32);
+            let mut stream = InlineAttemptStream::new(
+                pb::AttemptOpened {
+                    resume_from_sequence: resume_from,
+                    terminal_replay: false,
+                },
+                runtime.clone(),
+                link,
+                tokio_stream::wrappers::ReceiverStream::new(up_rx),
+                limits,
+                Duration::from_secs(5),
+            );
+            let opened = stream.next().await.unwrap().unwrap();
+            assert!(matches!(opened.msg, Some(pb::attempt_down::Msg::Opened(_))));
+            (job_id, execution, up_tx, stream)
+        }
+
+        let (job_id, mut execution, up_tx, mut stream) =
+            open_attempt(&runtime, &mut session, limits).await;
+        for seq in 1..=10u64 {
+            up_tx
+                .try_send(Ok(pb::AttemptUp {
+                    msg: Some(pb::attempt_up::Msg::Frame(pb::Frame {
+                        sequence: seq,
+                        data: Bytes::from(format!("frame-{seq}")),
+                        ..Default::default()
+                    })),
+                }))
+                .unwrap();
+        }
+        up_tx
+            .try_send(Ok(pb::AttemptUp {
+                msg: Some(pb::attempt_up::Msg::Finish(pb::Finish {
+                    outcome: Some(pb::finish::Outcome::Succeeded(pb::Succeeded {})),
+                    handler_duration_ms: Some(3),
+                })),
+            }))
+            .unwrap();
+        drop(up_tx);
+
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), stream.next())
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            runtime.get_job(&job_id, false).await.unwrap().state,
+            JobState::Running
+        );
+
+        let consumer = tokio::spawn(async move {
+            let mut outputs = Vec::new();
+            let mut finished_state = None;
+            while let Some(ev) = execution.next().await {
+                match ev.unwrap().kind {
+                    EventKind::Output { data, .. } => {
+                        assert!(finished_state.is_none());
+                        outputs.push(String::from_utf8(data.to_vec()).unwrap());
+                    }
+                    EventKind::Finished { state, .. } => {
+                        finished_state = Some(state);
+                    }
+                    _ => {}
+                }
+            }
+            (outputs, finished_state)
+        });
+
+        let mut last_ack = 0u64;
+        let mut saw_finished = false;
+        while let Some(item) = tokio::time::timeout(Duration::from_secs(2), stream.next())
+            .await
+            .expect("batched stream should finish once consumer drains")
+        {
+            match item.unwrap().msg {
+                Some(pb::attempt_down::Msg::Ack(ack)) => {
+                    assert!(ack.up_to_sequence >= last_ack && ack.up_to_sequence <= 10);
+                    last_ack = ack.up_to_sequence;
+                }
+                Some(pb::attempt_down::Msg::Finished(fin)) => {
+                    assert_eq!(fin.status, pb::attempt_finished::Status::Committed as i32);
+                    saw_finished = true;
+                }
+                other => panic!("unexpected down message: {other:?}"),
+            }
+        }
+        assert!(saw_finished);
+        let (outputs, finished_state) = consumer.await.unwrap();
+        let expected: Vec<String> = (1..=10).map(|seq| format!("frame-{seq}")).collect();
+        assert_eq!(outputs, expected);
+        assert_eq!(finished_state, Some(JobState::Succeeded));
+
+        let (_, mut dup_exec, dup_tx, mut dup_stream) =
+            open_attempt(&runtime, &mut session, limits).await;
+        for (seq, label) in [(1, "d1"), (2, "d2"), (2, "d2-dup"), (3, "d3")] {
+            dup_tx
+                .try_send(Ok(pb::AttemptUp {
+                    msg: Some(pb::attempt_up::Msg::Frame(pb::Frame {
+                        sequence: seq,
+                        data: Bytes::from_static(label.as_bytes()),
+                        ..Default::default()
+                    })),
+                }))
+                .unwrap();
+        }
+        dup_tx
+            .try_send(Ok(pb::AttemptUp {
+                msg: Some(pb::attempt_up::Msg::Finish(pb::Finish {
+                    outcome: Some(pb::finish::Outcome::Succeeded(pb::Succeeded {})),
+                    handler_duration_ms: Some(1),
+                })),
+            }))
+            .unwrap();
+        drop(dup_tx);
+
+        let mut dup_finished = false;
+        while let Some(item) = dup_stream.next().await {
+            if let Some(pb::attempt_down::Msg::Finished(fin)) = item.unwrap().msg {
+                assert_eq!(fin.status, pb::attempt_finished::Status::Committed as i32);
+                dup_finished = true;
+            }
+        }
+        assert!(dup_finished);
+        let mut dup_outputs = Vec::new();
+        while let Some(ev) = dup_exec.next().await {
+            if let EventKind::Output { data, .. } = ev.unwrap().kind {
+                dup_outputs.push(String::from_utf8(data.to_vec()).unwrap());
+            }
+        }
+        assert_eq!(dup_outputs, vec!["d1", "d2", "d3"]);
+
+        let (_, mut ooo_exec, ooo_tx, mut ooo_stream) =
+            open_attempt(&runtime, &mut session, limits).await;
+        for (seq, label) in [(1, "o1"), (2, "o2"), (5, "o5")] {
+            ooo_tx
+                .try_send(Ok(pb::AttemptUp {
+                    msg: Some(pb::attempt_up::Msg::Frame(pb::Frame {
+                        sequence: seq,
+                        data: Bytes::from_static(label.as_bytes()),
+                        ..Default::default()
+                    })),
+                }))
+                .unwrap();
+        }
+        drop(ooo_tx);
+
+        let err = ooo_stream.next().await.unwrap().unwrap_err();
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+        let mut ooo_outputs = Vec::new();
+        while ooo_outputs.len() < 2 {
+            let ev = tokio::time::timeout(Duration::from_secs(1), ooo_exec.next())
+                .await
+                .expect("already-appended frames before out-of-order error must wake consumer")
+                .unwrap()
+                .unwrap();
+            if let EventKind::Output { data, .. } = ev.kind {
+                ooo_outputs.push(String::from_utf8(data.to_vec()).unwrap());
+            }
+        }
+        assert_eq!(ooo_outputs, vec!["o1", "o2"]);
+        drop(ooo_exec);
+
         runtime.shutdown().await;
     }
 }

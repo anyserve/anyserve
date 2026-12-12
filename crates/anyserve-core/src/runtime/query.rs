@@ -151,7 +151,7 @@ fn matches_job(
         return false;
     }
     if let Some(ns) = query.namespace.as_deref()
-        && job.namespace != ns
+        && job.namespace.as_ref() != ns
     {
         return false;
     }
