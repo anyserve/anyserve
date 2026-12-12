@@ -132,6 +132,17 @@ pub(crate) enum AttemptOutcome {
     Cancelled,
 }
 
+pub(crate) enum FastFrameOutcome {
+    Done(u64),
+    Slow(pb::Frame, Metadata),
+}
+
+pub(crate) enum FinishAttemptStep {
+    Ready(FinishStatus),
+    WaitCommit(oneshot::Receiver<Result<FinishStatus, RuntimeError>>),
+    CheckDisk { lease_id: String, digest: [u8; 32] },
+}
+
 enum AppendFrameOutcome {
     Done(u64),
     Full {
@@ -1077,16 +1088,11 @@ impl Runtime {
         }
     }
 
-    /// Appends one output frame using the attempt's direct stream handle,
-    /// avoiding the global runtime state mutex on the fast path. Waits while a
-    /// streamed consumer is behind, and fails the job if it stays behind for
-    /// `consumer_stall_timeout`.
-    pub(crate) async fn push_frame_live(
+    pub(crate) fn try_push_frame_fast(
         &self,
-        lease_id: &str,
         stream: &Arc<AttemptStream>,
         mut frame: pb::Frame,
-    ) -> Result<u64, RuntimeError> {
+    ) -> Result<FastFrameOutcome, RuntimeError> {
         let limits = &self.inner.config.limits;
         if frame.data.len() > limits.max_chunk_bytes as usize {
             return Err(RuntimeError::invalid(format!(
@@ -1104,6 +1110,24 @@ impl Runtime {
             }
             meta
         };
+        if !self.inner.has_valid_lease_now() {
+            return Err(RuntimeError::unavailable(
+                "control plane lost its leadership lease",
+            ));
+        }
+        match try_append_frame(stream, &mut frame, &mut metadata, now_ms(), false)? {
+            AppendFrameOutcome::Done(seq) => Ok(FastFrameOutcome::Done(seq)),
+            AppendFrameOutcome::Full { .. } => Ok(FastFrameOutcome::Slow(frame, metadata)),
+        }
+    }
+
+    pub(crate) async fn push_frame_live_with_meta(
+        &self,
+        lease_id: &str,
+        stream: &Arc<AttemptStream>,
+        mut frame: pb::Frame,
+        mut metadata: Metadata,
+    ) -> Result<u64, RuntimeError> {
         // Terminal jobs are evicted for room at most once per frame.
         let mut reclaimed = false;
         let mut stall_deadline: Option<(Duration, tokio::time::Instant)> = None;
@@ -1159,6 +1183,25 @@ impl Runtime {
                 Err(_) => {
                     return Err(RuntimeError::exhausted("event buffers stayed at capacity"));
                 }
+            }
+        }
+    }
+
+    /// Appends one output frame using the attempt's direct stream handle,
+    /// avoiding the global runtime state mutex on the fast path. Waits while a
+    /// streamed consumer is behind, and fails the job if it stays behind for
+    /// `consumer_stall_timeout`.
+    pub(crate) async fn push_frame_live(
+        &self,
+        lease_id: &str,
+        stream: &Arc<AttemptStream>,
+        frame: pb::Frame,
+    ) -> Result<u64, RuntimeError> {
+        match self.try_push_frame_fast(stream, frame)? {
+            FastFrameOutcome::Done(seq) => Ok(seq),
+            FastFrameOutcome::Slow(frame, metadata) => {
+                self.push_frame_live_with_meta(lease_id, stream, frame, metadata)
+                    .await
             }
         }
     }
@@ -1235,15 +1278,13 @@ impl Runtime {
             .await
     }
 
-    /// Records a worker's outcome for its lease along with optional
-    /// worker-measured monotonic handler execution time.
-    pub(crate) async fn finish_attempt_with_duration(
+    pub(crate) fn begin_finish_attempt(
         &self,
         link: &AttemptLink,
         outcome: AttemptOutcome,
         outputs: Vec<Object>,
         handler_duration_ms: Option<u64>,
-    ) -> Result<FinishStatus, RuntimeError> {
+    ) -> Result<FinishAttemptStep, RuntimeError> {
         self.ensure_active_leader()?;
         let (error, outputs) = match outcome {
             AttemptOutcome::Succeeded => (None, outputs),
@@ -1268,126 +1309,154 @@ impl Runtime {
                 )
             }
         };
-        let receiver: Option<oneshot::Receiver<Result<FinishStatus, RuntimeError>>> = 'lock: {
-            let inner = &self.inner;
-            let mut st = inner.lock();
-            let now = now_ms();
-            if let Some((_, recorded)) = st.finished_leases.get(lease_id) {
-                return Ok(compare_bytes(recorded));
+        let inner = &self.inner;
+        let mut st = inner.lock();
+        let now = now_ms();
+        if let Some((_, recorded)) = st.finished_leases.get(lease_id) {
+            return Ok(FinishAttemptStep::Ready(compare_bytes(recorded)));
+        }
+        let Some((lease_arc_id, job_id, cancelling)) = st
+            .leases
+            .get_key_value(lease_id)
+            .map(|(k, lease)| (Arc::clone(k), Arc::clone(&lease.job_id), lease.cancelling))
+        else {
+            if inner.journal.is_none() {
+                return Ok(FinishAttemptStep::Ready(FinishStatus::Fenced(
+                    "lease is no longer active".to_string(),
+                )));
             }
-            // No live lease and no receipt in memory: ask the journal below.
-            let Some((lease_arc_id, job_id, cancelling)) = st
-                .leases
-                .get_key_value(lease_id)
-                .map(|(k, lease)| (Arc::clone(k), Arc::clone(&lease.job_id), lease.cancelling))
-            else {
-                break 'lock None;
-            };
-            if matches!(link, AttemptLink::Replay { .. }) {
-                return Ok(FinishStatus::Fenced("lease is not finished".to_string()));
-            }
-            if let Some(job) = st.jobs.get(&job_id) {
-                job.ensure_accessible()?;
-            }
-            if cancelling {
-                inner.release_lease_locked(&mut st, lease_id);
-                inner.dispatch_locked(&mut st, now);
-                return Ok(FinishStatus::Fenced("the job was cancelled".to_string()));
-            }
-            let job = st.jobs.get_mut(&job_id).expect("leased job");
-            match &job.phase {
-                Phase::Terminating(plan)
-                    if plan
-                        .finished
-                        .as_ref()
-                        .is_some_and(|(lease, _)| lease.as_ref() == lease_id) =>
-                {
-                    let same = plan.finished.as_ref().is_some_and(|(_, d)| *d == digest);
-                    if !same {
-                        return Ok(FinishStatus::Rejected(
-                            "a different outcome is being recorded for this lease".to_string(),
-                        ));
-                    }
-                    let (tx, rx) = oneshot::channel();
-                    job.finish_waiters.push(tx);
-                    Some(rx)
-                }
-                Phase::Assigned | Phase::Running
-                    if job
-                        .attempt
-                        .as_ref()
-                        .is_some_and(|a| a.lease_id.as_ref() == lease_id) =>
-                {
-                    let receipt = Some((Arc::clone(&lease_arc_id), digest));
-                    match error {
-                        None => {
-                            if let Some(sid) =
-                                job.attempt.as_ref().map(|a| Arc::clone(&a.session_id))
-                                && let Some(session) = st.sessions.get_mut(&sid)
-                            {
-                                session.consecutive_failures = 0;
-                                session.cooldown_until_ms = 0;
-                            }
-                            inner.finish_job_locked(
-                                &mut st,
-                                &job_id,
-                                TerminalPlan {
-                                    outputs,
-                                    release_lease: Some(lease_arc_id),
-                                    finished: receipt,
-                                    handler_duration_ms,
-                                    ..TerminalPlan::new(JobState::Succeeded, None)
-                                },
-                                now,
-                            );
-                        }
-                        Some(error) => {
-                            let error = if error.code.is_empty() {
-                                ErrorInfo::new(codes::WORKER_FAILED, error.message, error.retryable)
-                            } else {
-                                error
-                            };
-                            if inner.attempt_ended_locked(
-                                &mut st,
-                                &job_id,
-                                error,
-                                LeaseEnd::Release,
-                                receipt,
-                                now,
-                            ) {
-                                inner.dispatch_locked(&mut st, now);
-                                return Ok(FinishStatus::Committed);
-                            }
-                        }
-                    }
-                    let Some(job) = st.jobs.get_mut(&job_id) else {
-                        return Ok(FinishStatus::Committed);
-                    };
-                    if job.is_terminal() {
-                        return Ok(FinishStatus::Committed);
-                    }
-                    let (tx, rx) = oneshot::channel();
-                    job.finish_waiters.push(tx);
-                    Some(rx)
-                }
-                _ => {
-                    return Ok(FinishStatus::Fenced(
-                        "lease is not the job's current attempt".to_string(),
-                    ));
-                }
-            }
+            return Ok(FinishAttemptStep::CheckDisk {
+                lease_id: lease_id.to_owned(),
+                digest,
+            });
         };
-        match receiver {
-            Some(receiver) => receiver
+        if matches!(link, AttemptLink::Replay { .. }) {
+            return Ok(FinishAttemptStep::Ready(FinishStatus::Fenced(
+                "lease is not finished".to_string(),
+            )));
+        }
+        if let Some(job) = st.jobs.get(&job_id) {
+            job.ensure_accessible()?;
+        }
+        if cancelling {
+            inner.release_lease_locked(&mut st, lease_id);
+            inner.dispatch_locked(&mut st, now);
+            return Ok(FinishAttemptStep::Ready(FinishStatus::Fenced(
+                "the job was cancelled".to_string(),
+            )));
+        }
+        let job = st.jobs.get_mut(&job_id).expect("leased job");
+        match &job.phase {
+            Phase::Terminating(plan)
+                if plan
+                    .finished
+                    .as_ref()
+                    .is_some_and(|(lease, _)| lease.as_ref() == lease_id) =>
+            {
+                let same = plan.finished.as_ref().is_some_and(|(_, d)| *d == digest);
+                if !same {
+                    return Ok(FinishAttemptStep::Ready(FinishStatus::Rejected(
+                        "a different outcome is being recorded for this lease".to_string(),
+                    )));
+                }
+                let (tx, rx) = oneshot::channel();
+                job.finish_waiters.push(tx);
+                Ok(FinishAttemptStep::WaitCommit(rx))
+            }
+            Phase::Assigned | Phase::Running
+                if job
+                    .attempt
+                    .as_ref()
+                    .is_some_and(|a| a.lease_id.as_ref() == lease_id) =>
+            {
+                let receipt = Some((Arc::clone(&lease_arc_id), digest));
+                match error {
+                    None => {
+                        if let Some(sid) = job.attempt.as_ref().map(|a| Arc::clone(&a.session_id))
+                            && let Some(session) = st.sessions.get_mut(&sid)
+                        {
+                            session.consecutive_failures = 0;
+                            session.cooldown_until_ms = 0;
+                        }
+                        inner.finish_job_locked(
+                            &mut st,
+                            &job_id,
+                            TerminalPlan {
+                                outputs,
+                                release_lease: Some(lease_arc_id),
+                                finished: receipt,
+                                handler_duration_ms,
+                                ..TerminalPlan::new(JobState::Succeeded, None)
+                            },
+                            now,
+                        );
+                    }
+                    Some(error) => {
+                        let error = if error.code.is_empty() {
+                            ErrorInfo::new(codes::WORKER_FAILED, error.message, error.retryable)
+                        } else {
+                            error
+                        };
+                        if inner.attempt_ended_locked(
+                            &mut st,
+                            &job_id,
+                            error,
+                            LeaseEnd::Release,
+                            receipt,
+                            now,
+                        ) {
+                            inner.dispatch_locked(&mut st, now);
+                            return Ok(FinishAttemptStep::Ready(FinishStatus::Committed));
+                        }
+                    }
+                }
+                let Some(job) = st.jobs.get_mut(&job_id) else {
+                    return Ok(FinishAttemptStep::Ready(FinishStatus::Committed));
+                };
+                if job.is_terminal() {
+                    return Ok(FinishAttemptStep::Ready(FinishStatus::Committed));
+                }
+                let (tx, rx) = oneshot::channel();
+                job.finish_waiters.push(tx);
+                Ok(FinishAttemptStep::WaitCommit(rx))
+            }
+            _ => Ok(FinishAttemptStep::Ready(FinishStatus::Fenced(
+                "lease is not the job's current attempt".to_string(),
+            ))),
+        }
+    }
+
+    pub(crate) async fn finish_attempt_disk_replay(
+        &self,
+        lease_id: String,
+        digest: [u8; 32],
+    ) -> Result<FinishStatus, RuntimeError> {
+        Ok(match self.receipt_on_disk(&lease_id).await? {
+            Some((_, recorded)) if recorded == hex(&digest) => FinishStatus::Committed,
+            Some(_) => FinishStatus::Rejected(
+                "a different outcome was already recorded for this lease".to_string(),
+            ),
+            None => FinishStatus::Fenced("lease is no longer active".to_string()),
+        })
+    }
+
+    /// Records a worker's outcome for its lease along with optional
+    /// worker-measured monotonic handler execution time.
+    pub(crate) async fn finish_attempt_with_duration(
+        &self,
+        link: &AttemptLink,
+        outcome: AttemptOutcome,
+        outputs: Vec<Object>,
+        handler_duration_ms: Option<u64>,
+    ) -> Result<FinishStatus, RuntimeError> {
+        match self.begin_finish_attempt(link, outcome, outputs, handler_duration_ms)? {
+            FinishAttemptStep::Ready(status) => Ok(status),
+            FinishAttemptStep::WaitCommit(receiver) => receiver
                 .await
                 .map_err(|_| RuntimeError::unavailable("runtime stopped"))?,
-            None => Ok(match self.receipt_on_disk(lease_id).await? {
-                Some((_, recorded)) if recorded == hex(&digest) => FinishStatus::Committed,
-                Some(_) => FinishStatus::Rejected(
-                    "a different outcome was already recorded for this lease".to_string(),
-                ),
-                None => FinishStatus::Fenced("lease is no longer active".to_string()),
-            }),
+            FinishAttemptStep::CheckDisk { lease_id, digest } => {
+                self.finish_attempt_disk_replay(lease_id, digest).await
+            }
         }
     }
 }
