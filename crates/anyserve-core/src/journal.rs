@@ -9,13 +9,14 @@ mod preview;
 mod sqlite_writer;
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use ahash::AHashSet;
 use anyhow::{Context, Result, anyhow};
 use bytes::Bytes;
 use fs2::FileExt;
@@ -446,25 +447,85 @@ impl BatchMetrics {
     }
 }
 
-#[derive(PartialEq, Eq, Hash)]
-pub(crate) enum OpBatchKey {
-    Job(String),
-    Worker(String, String),
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum OpBatchKeyRef<'a> {
+    Job(&'a str),
+    Worker(&'a str, &'a str),
 }
 
-pub(crate) fn op_batch_key(op: &JournalOp) -> Option<OpBatchKey> {
+pub(crate) fn op_batch_key_ref(op: &JournalOp) -> Option<OpBatchKeyRef<'_>> {
     match op {
-        JournalOp::Accept(r) => Some(OpBatchKey::Job(r.job_id.clone())),
-        JournalOp::AttemptStart(r) => Some(OpBatchKey::Job(r.job_id.clone())),
-        JournalOp::Terminal(r) => Some(OpBatchKey::Job(r.job_id.clone())),
-        JournalOp::WorkerUpsert(r) => {
-            Some(OpBatchKey::Worker(r.namespace.clone(), r.worker_id.clone()))
-        }
+        JournalOp::Accept(r) => Some(OpBatchKeyRef::Job(&r.job_id)),
+        JournalOp::AttemptStart(r) => Some(OpBatchKeyRef::Job(&r.job_id)),
+        JournalOp::Terminal(r) => Some(OpBatchKeyRef::Job(&r.job_id)),
+        JournalOp::WorkerUpsert(r) => Some(OpBatchKeyRef::Worker(&r.namespace, &r.worker_id)),
         JournalOp::WorkerForget {
             namespace,
             worker_id,
-        } => Some(OpBatchKey::Worker(namespace.clone(), worker_id.clone())),
+        } => Some(OpBatchKeyRef::Worker(namespace, worker_id)),
         JournalOp::Probe => None,
+    }
+}
+
+const BATCH_KEY_LINEAR_LIMIT: usize = 16;
+
+pub(crate) struct BatchKeyIndex {
+    hashes: AHashSet<u64>,
+    populated: bool,
+}
+
+impl BatchKeyIndex {
+    pub(crate) fn with_capacity(capacity: usize) -> Self {
+        let hashes = if capacity > BATCH_KEY_LINEAR_LIMIT {
+            AHashSet::with_capacity(capacity)
+        } else {
+            AHashSet::new()
+        };
+        Self {
+            hashes,
+            populated: false,
+        }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        if self.populated {
+            self.hashes.clear();
+            self.populated = false;
+        }
+    }
+
+    #[inline]
+    fn hash_key(&self, key: OpBatchKeyRef<'_>) -> u64 {
+        self.hashes.hasher().hash_one(key)
+    }
+
+    pub(crate) fn try_admit(&mut self, existing_ops: &[JournalOp], candidate: &JournalOp) -> bool {
+        let Some(key) = op_batch_key_ref(candidate) else {
+            return true;
+        };
+        if !self.populated && existing_ops.len() <= BATCH_KEY_LINEAR_LIMIT {
+            return !existing_ops
+                .iter()
+                .any(|existing| op_batch_key_ref(existing) == Some(key));
+        }
+        if !self.populated {
+            for existing in existing_ops {
+                if let Some(existing_key) = op_batch_key_ref(existing) {
+                    let h = self.hash_key(existing_key);
+                    self.hashes.insert(h);
+                }
+            }
+            self.populated = true;
+        }
+        let h = self.hash_key(key);
+        if !self.hashes.insert(h)
+            && existing_ops
+                .iter()
+                .any(|existing| op_batch_key_ref(existing) == Some(key))
+        {
+            return false;
+        }
+        true
     }
 }
 
@@ -544,15 +605,16 @@ fn drain_term_op_batch(
     first_op: JournalOp,
     first_reply: oneshot::Sender<CommitOutcome>,
     rx: &mut mpsc::Receiver<WriteRequest>,
+    seen_keys: &mut BatchKeyIndex,
     max_batch: usize,
 ) -> (
     Vec<JournalOp>,
     Vec<oneshot::Sender<CommitOutcome>>,
     Option<WriteRequest>,
 ) {
+    seen_keys.clear();
     let mut ops = vec![first_op];
     let mut replies = vec![first_reply];
-    let mut seen_keys: Option<HashSet<OpBatchKey>> = None;
     let mut deferred = None;
     while ops.len() < max_batch {
         match rx.try_recv() {
@@ -561,21 +623,13 @@ fn drain_term_op_batch(
                 op: next_op,
                 reply: next_reply,
             }) => {
-                let seen =
-                    seen_keys.get_or_insert_with(|| op_batch_key(&ops[0]).into_iter().collect());
-                let next_key = op_batch_key(&next_op);
-                if next_term != first_term
-                    || next_key.as_ref().is_some_and(|key| seen.contains(key))
-                {
+                if next_term != first_term || !seen_keys.try_admit(&ops, &next_op) {
                     deferred = Some(WriteRequest::Op {
                         term: next_term,
                         op: next_op,
                         reply: next_reply,
                     });
                     break;
-                }
-                if let Some(key) = next_key {
-                    seen.insert(key);
                 }
                 ops.push(next_op);
                 replies.push(next_reply);
@@ -626,6 +680,7 @@ impl JournalQueue {
         let max_batch = max_batch.max(1);
         tokio::spawn(async move {
             let mut deferred: Option<WriteRequest> = None;
+            let mut seen_keys = BatchKeyIndex::with_capacity(max_batch);
             loop {
                 let first = match deferred.take() {
                     Some(req) => req,
@@ -642,8 +697,14 @@ impl JournalQueue {
                         while let Some(req) = tail.take() {
                             match req {
                                 WriteRequest::Op { term, op, reply } => {
-                                    let (ops, replies, next_deferred) =
-                                        drain_term_op_batch(term, op, reply, &mut rx, max_batch);
+                                    let (ops, replies, next_deferred) = drain_term_op_batch(
+                                        term,
+                                        op,
+                                        reply,
+                                        &mut rx,
+                                        &mut seen_keys,
+                                        max_batch,
+                                    );
                                     let started = Instant::now();
                                     let outcomes = commit(term, ops).await;
                                     finish_batch(
@@ -666,8 +727,14 @@ impl JournalQueue {
                         return;
                     }
                     WriteRequest::Op { term, op, reply } => {
-                        let (ops, replies, next_deferred) =
-                            drain_term_op_batch(term, op, reply, &mut rx, max_batch);
+                        let (ops, replies, next_deferred) = drain_term_op_batch(
+                            term,
+                            op,
+                            reply,
+                            &mut rx,
+                            &mut seen_keys,
+                            max_batch,
+                        );
                         deferred = next_deferred;
                         let started = Instant::now();
                         let outcomes = commit(term, ops).await;
@@ -2904,5 +2971,49 @@ mod tests {
         assert_eq!(recovered.last_worker_id.as_deref(), Some("worker-1"));
         assert_eq!(recovered.spec, spec);
         reopened.close().await;
+    }
+
+    #[test]
+    fn batch_key_index_detects_conflicts_below_and_above_linear_threshold() {
+        let mut index = BatchKeyIndex::with_capacity(64);
+        let mut ops = Vec::new();
+        for i in 0..40 {
+            let op = start(&format!("job-{i}"), 1);
+            assert!(index.try_admit(&ops, &op));
+            ops.push(op);
+        }
+        assert!(!index.try_admit(&ops, &start("job-0", 2)));
+        assert!(!index.try_admit(&ops, &start("job-39", 2)));
+        assert!(index.try_admit(&ops, &JournalOp::Probe));
+
+        let worker = JournalOp::WorkerUpsert(Box::new(WorkerRecord {
+            namespace: "ns".into(),
+            worker_id: "w1".into(),
+            ..Default::default()
+        }));
+        assert!(index.try_admit(&ops, &worker));
+        ops.push(worker);
+        assert!(!index.try_admit(
+            &ops,
+            &JournalOp::WorkerForget {
+                namespace: "ns".into(),
+                worker_id: "w1".into(),
+            }
+        ));
+        assert!(index.try_admit(
+            &ops,
+            &JournalOp::WorkerForget {
+                namespace: "other".into(),
+                worker_id: "w1".into(),
+            }
+        ));
+
+        index.clear();
+        ops.clear();
+        let first = start("job-0", 1);
+        assert!(index.try_admit(&ops, &first));
+        ops.push(first);
+        assert!(!index.try_admit(&ops, &start("job-0", 2)));
+        assert!(index.try_admit(&ops, &start("job-1", 1)));
     }
 }

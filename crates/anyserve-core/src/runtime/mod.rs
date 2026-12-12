@@ -1826,10 +1826,11 @@ impl Runtime {
         let (meta, payload) = state::JobMeta::split_spec(spec);
         let payload_bytes = payload.as_ref().map_or(0, |p| p.payload_bytes());
         let assign_inline_bytes = payload.as_ref().map_or(0, |p| p.assign_inline_bytes());
-        let raw_id = machine::new_id_arc();
+        let id_now = now_ms();
+        let raw_id = machine::new_id_arc_at(id_now);
         let scoped_id = identity::encode_scoped_arc(namespace, &raw_id);
-        let attempt_id = machine::new_id_arc();
-        let lease_id = machine::new_lease_id(&self.inner);
+        let attempt_id = machine::new_id_arc_at(id_now);
+        let lease_id = machine::new_lease_id_at(&self.inner, id_now);
         let limits = &self.inner.config.limits;
         let input = (request.input == InputMode::Streaming).then(|| {
             Arc::new(InputLog::new(
