@@ -13,7 +13,7 @@ use axum::body::{Body, Bytes, HttpBody, to_bytes};
 use axum::extract::{Extension, Path, Query, State};
 use axum::http::header::{
     ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_ALLOW_METHODS, ACCESS_CONTROL_ALLOW_ORIGIN,
-    ACCESS_CONTROL_EXPOSE_HEADERS, CACHE_CONTROL, CONTENT_TYPE, ORIGIN, VARY,
+    ACCESS_CONTROL_EXPOSE_HEADERS, CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE, ORIGIN, VARY,
 };
 use axum::http::{HeaderMap, HeaderValue, Method, Request, StatusCode};
 use axum::middleware::{self, Next};
@@ -50,34 +50,63 @@ struct CachedPublicDemoResponse {
     expires_at: Instant,
 }
 
+#[derive(Default)]
+struct PublicDemoCacheInner {
+    overview: Option<CachedPublicDemoResponse>,
+    workers: Option<CachedPublicDemoResponse>,
+    queries: HashMap<String, CachedPublicDemoResponse>,
+}
+
 #[derive(Clone, Default)]
 struct PublicDemoCache {
-    entries: Arc<Mutex<HashMap<String, CachedPublicDemoResponse>>>,
+    inner: Arc<Mutex<PublicDemoCacheInner>>,
+}
+
+enum PublicDemoCacheKey {
+    Overview,
+    Workers,
+    Query(String),
 }
 
 impl PublicDemoCache {
-    fn get(&self, key: &str, now: Instant) -> Option<CachedPublicDemoResponse> {
-        let guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        let entry = guard.get(key)?;
+    fn get(&self, key: &PublicDemoCacheKey, now: Instant) -> Option<CachedPublicDemoResponse> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = match key {
+            PublicDemoCacheKey::Overview => guard.overview.as_ref()?,
+            PublicDemoCacheKey::Workers => guard.workers.as_ref()?,
+            PublicDemoCacheKey::Query(k) => guard.queries.get(k)?,
+        };
         (entry.expires_at > now).then(|| entry.clone())
     }
 
-    fn insert(&self, key: String, content_type: HeaderValue, body: Bytes, now: Instant) {
-        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.len() >= PUBLIC_DEMO_CACHE_MAX_ENTRIES && !guard.contains_key(&key) {
-            guard.retain(|_, entry| entry.expires_at > now);
-            if guard.len() >= PUBLIC_DEMO_CACHE_MAX_ENTRIES {
-                return;
+    fn insert(
+        &self,
+        key: PublicDemoCacheKey,
+        content_type: HeaderValue,
+        body: Bytes,
+        now: Instant,
+    ) {
+        let entry = CachedPublicDemoResponse {
+            content_type,
+            body,
+            expires_at: now + PUBLIC_DEMO_CACHE_TTL,
+        };
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        match key {
+            PublicDemoCacheKey::Overview => guard.overview = Some(entry),
+            PublicDemoCacheKey::Workers => guard.workers = Some(entry),
+            PublicDemoCacheKey::Query(k) => {
+                if guard.queries.len() >= PUBLIC_DEMO_CACHE_MAX_ENTRIES
+                    && !guard.queries.contains_key(&k)
+                {
+                    guard.queries.retain(|_, v| v.expires_at > now);
+                    if guard.queries.len() >= PUBLIC_DEMO_CACHE_MAX_ENTRIES {
+                        return;
+                    }
+                }
+                guard.queries.insert(k, entry);
             }
         }
-        guard.insert(
-            key,
-            CachedPublicDemoResponse {
-                content_type,
-                body,
-                expires_at: now + PUBLIC_DEMO_CACHE_TTL,
-            },
-        );
     }
 }
 
@@ -87,25 +116,86 @@ fn is_public_demo_principal(principal: &Principal) -> bool {
         .starts_with(crate::serve_auth::PUBLIC_DEMO_SUBJECT_PREFIX)
 }
 
+fn has_only_allowed_query_params(query: Option<&str>, allowed: &[&str]) -> bool {
+    match query {
+        None | Some("") => true,
+        Some(raw) => raw.split('&').all(|pair| {
+            let key = pair.split('=').next().unwrap_or("");
+            allowed.contains(&key)
+        }),
+    }
+}
+
+fn public_demo_cache_key(uri: &axum::http::Uri) -> Option<PublicDemoCacheKey> {
+    let path = uri.path();
+    let query = uri.query();
+    if path == "/api/overview" && query.is_none() {
+        return Some(PublicDemoCacheKey::Overview);
+    }
+    if path == "/api/workers" && query.is_none() {
+        return Some(PublicDemoCacheKey::Workers);
+    }
+    let cacheable = match path {
+        "/api/jobs" => has_only_allowed_query_params(
+            query,
+            &[
+                "states",
+                "interface",
+                "namespace",
+                "worker",
+                "limit",
+                "offset",
+                "page_token",
+                "window_ms",
+                "from_ms",
+                "to_ms",
+                "buckets",
+            ],
+        ),
+        "/api/analytics/jobs" => has_only_allowed_query_params(
+            query,
+            &["source", "from_ms", "to_ms", "limit", "cursor", "namespace"],
+        ),
+        p if p.starts_with("/api/jobs/") && !p.ends_with("/cancel") => {
+            has_only_allowed_query_params(query, &["namespace"])
+        }
+        _ => false,
+    };
+    if !cacheable {
+        return None;
+    }
+    let pq = uri.path_and_query()?.as_str();
+    (pq.len() <= PUBLIC_DEMO_CACHE_MAX_KEY_BYTES).then(|| PublicDemoCacheKey::Query(pq.to_owned()))
+}
+
+fn merge_vary(headers: &mut HeaderMap, token: &'static str) {
+    let existing = headers
+        .get(VARY)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let Some(existing) = existing else {
+        headers.insert(VARY, HeaderValue::from_static(token));
+        return;
+    };
+    if existing
+        .split(',')
+        .any(|part| part.trim().eq_ignore_ascii_case(token))
+    {
+        return;
+    }
+    let combined = format!("{existing}, {token}");
+    if let Ok(value) = HeaderValue::from_str(&combined) {
+        headers.insert(VARY, value);
+    }
+}
+
 fn apply_public_demo_cache_headers(headers: &mut HeaderMap) {
     headers.insert(
         CACHE_CONTROL,
         HeaderValue::from_static(PUBLIC_DEMO_CACHE_CONTROL),
     );
-    let vary = match headers.get(VARY).and_then(|v| v.to_str().ok()) {
-        Some(existing) if existing.eq_ignore_ascii_case("origin") => {
-            HeaderValue::from_static("Origin, Authorization")
-        }
-        Some(existing)
-            if existing
-                .split(',')
-                .any(|part| part.trim().eq_ignore_ascii_case("authorization")) =>
-        {
-            return;
-        }
-        _ => HeaderValue::from_static("Authorization"),
-    };
-    headers.insert(VARY, vary);
+    merge_vary(headers, "Authorization");
 }
 
 async fn public_demo_cache_middleware(
@@ -122,27 +212,18 @@ async fn public_demo_cache_middleware(
         return next.run(request).await;
     }
 
-    let has_search_query = request
-        .uri()
-        .query()
-        .is_some_and(|q| q.split('&').any(|pair| pair.starts_with("q=")));
-    let cache_key = (!has_search_query)
-        .then(|| {
-            request
-                .uri()
-                .path_and_query()
-                .map(|pq| pq.as_str())
-                .filter(|key| key.len() <= PUBLIC_DEMO_CACHE_MAX_KEY_BYTES)
-                .map(str::to_owned)
-        })
-        .flatten();
+    let cache_key = public_demo_cache_key(request.uri());
 
     if let Some(ref key) = cache_key
         && let Some(hit) = cache.get(key, Instant::now())
     {
+        let len = hit.body.len();
         let mut response = (
             StatusCode::OK,
-            [(CONTENT_TYPE, hit.content_type)],
+            [
+                (CONTENT_TYPE, hit.content_type),
+                (CONTENT_LENGTH, HeaderValue::from(len)),
+            ],
             Body::from(hit.body),
         )
             .into_response();
@@ -865,20 +946,7 @@ async fn cors_middleware(
     };
 
     let headers = response.headers_mut();
-    let vary = match headers.get(VARY).and_then(|v| v.to_str().ok()) {
-        Some(existing) if existing.eq_ignore_ascii_case("authorization") => {
-            HeaderValue::from_static("Origin, Authorization")
-        }
-        Some(existing)
-            if existing
-                .split(',')
-                .any(|part| part.trim().eq_ignore_ascii_case("origin")) =>
-        {
-            headers.get(VARY).cloned().unwrap()
-        }
-        _ => HeaderValue::from_static("Origin"),
-    };
-    headers.insert(VARY, vary);
+    merge_vary(headers, "Origin");
     if let Some(origin) = allowed_origin {
         headers.insert(ACCESS_CONTROL_ALLOW_ORIGIN, origin);
         if is_preflight {

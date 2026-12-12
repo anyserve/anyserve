@@ -132,7 +132,7 @@ Open the hosted Web Console with no sign-in required to watch a live simulated m
 - **Web Console (no login required)**: [https://anyserve.arcosx.org](https://anyserve.arcosx.org)
 - **GitHub Login Token Portal**: [https://anyserve.arcosx.org/tokens](https://anyserve.arcosx.org/tokens)
 
-To connect your own outbound worker without running a server, start a one-click guest sandbox from the Console or sign in with GitHub at `/tokens` to mint scoped `client` and `worker` tokens in your isolated `gh-<id>` namespace. Connect over native HTTP/2 gRPC (`https://anyserve.arcosx.org`) or WebSocket (`wss://anyserve.arcosx.org`), then invoke it from another terminal.
+Use the one-click guest sandbox in the Console to run jobs in the browser Playground. To connect your own Python or CLI worker over native HTTP/2 gRPC (`https://anyserve.arcosx.org`) or WebSocket (`wss://anyserve.arcosx.org`), sign in with GitHub at `/tokens` to mint scoped `client` and `worker` tokens in your isolated `gh-<id>` namespace, then invoke it from another terminal.
 
 ```bash
 pip install anyserve-runtime

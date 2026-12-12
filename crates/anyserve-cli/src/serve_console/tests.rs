@@ -3195,7 +3195,7 @@ async fn public_demo_caches_read_only_responses_and_sets_poll_cadence() {
     let first_resp = c.send(Method::GET, "/api/overview", None).await;
     assert_eq!(first_resp.status().as_u16(), 200);
     assert_eq!(first_resp.headers()["cache-control"], "public, max-age=2");
-    assert_eq!(first_resp.headers()["vary"], "Origin, Authorization");
+    assert_eq!(first_resp.headers()["vary"], "Authorization, Origin");
     let first_body: Value = first_resp.json().await.unwrap();
     assert_eq!(first_body["control_plane"]["recommended_poll_ms"], 5_000);
     assert_eq!(first_body["queue"]["active"], 1);
@@ -3210,13 +3210,20 @@ async fn public_demo_caches_read_only_responses_and_sets_poll_cadence() {
     let cached_resp = c.send(Method::GET, "/api/overview", None).await;
     assert_eq!(cached_resp.status().as_u16(), 200);
     assert_eq!(cached_resp.headers()["cache-control"], "public, max-age=2");
-    assert_eq!(cached_resp.headers()["vary"], "Origin, Authorization");
+    assert_eq!(cached_resp.headers()["vary"], "Authorization, Origin");
+    assert!(cached_resp.headers().get("content-length").is_some());
     let cached_body: Value = cached_resp.json().await.unwrap();
     assert_eq!(cached_body["queue"]["active"], 1);
     assert_eq!(
         cached_body["refreshed_at_ms"],
         first_body["refreshed_at_ms"]
     );
+
+    let forbidden = c
+        .send(Method::GET, "/api/jobs?namespace=gh-alice", None)
+        .await;
+    assert_eq!(forbidden.status().as_u16(), 403);
+    assert!(forbidden.headers().get("cache-control").is_none());
 
     let op_resp = c.send(Method::GET, "/api/overview", Some("op-tok")).await;
     assert_eq!(op_resp.status().as_u16(), 200);
@@ -3241,12 +3248,56 @@ async fn public_demo_caches_read_only_responses_and_sets_poll_cadence() {
     assert_eq!(alice_body["queue"]["active"], 0);
 
     for i in 0..80 {
-        let resp = c
+        let q_resp = c
             .send(Method::GET, &format!("/api/jobs?q=burst{i}"), None)
             .await;
-        assert_eq!(resp.status().as_u16(), 200);
-        assert_eq!(resp.headers()["cache-control"], "public, max-age=2");
+        assert_eq!(q_resp.status().as_u16(), 200);
+        let buster_resp = c.send(Method::GET, &format!("/api/jobs?_={i}"), None).await;
+        assert_eq!(buster_resp.status().as_u16(), 200);
     }
+
+    let post_flood = c.json(Method::GET, "/api/overview", None).await;
+    assert_eq!(post_flood["refreshed_at_ms"], first_body["refreshed_at_ms"]);
+
+    let empty_cors_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let empty_cors_addr = empty_cors_listener.local_addr().unwrap();
+    let empty_cors_app = router(AppState {
+        router: anyserve_core::router::RuntimeRouter::single(runtime.clone()),
+        auth: Arc::new(AuthPolicy::new(
+            ["op-tok".to_string()],
+            ["w-op".to_string()],
+        )),
+        revocation_sync_ok: None,
+        allowed_origins: Arc::new(BTreeSet::new()),
+        mode: runtime_mode_summary(RuntimeMode::Memory),
+        control_plane: Arc::new(ControlPlaneStatic {
+            grpc_enabled: true,
+            grpc_listen: "127.0.0.1:50052".into(),
+            grpc_tls_enabled: false,
+            console_listen: empty_cors_addr.to_string(),
+            public_endpoint: None,
+            auth_portal_url: None,
+            public_demo_namespace: Some("demo-live".into()),
+        }),
+        settings: super::settings::SettingsStore::new(None),
+    });
+    let empty_cors_task = tokio::spawn(async move {
+        axum::serve(empty_cors_listener, empty_cors_app)
+            .await
+            .unwrap()
+    });
+    let empty_cors_resp = Client::new()
+        .get(format!("http://{empty_cors_addr}/api/overview"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(empty_cors_resp.status().as_u16(), 200);
+    assert_eq!(
+        empty_cors_resp.headers()["cache-control"],
+        "public, max-age=2"
+    );
+    assert_eq!(empty_cors_resp.headers()["vary"], "Authorization");
+    empty_cors_task.abort();
 
     drop(c);
     runtime.shutdown().await;
