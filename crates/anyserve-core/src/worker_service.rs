@@ -4,6 +4,7 @@
 // Protocol errors are `tonic::Status` values handed straight to the stream.
 #![allow(clippy::result_large_err)]
 
+use std::collections::VecDeque;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -30,7 +31,8 @@ use crate::runtime::events::{ByteBudget, Permit, budgeted_bytes};
 use crate::runtime::input::InputStatus;
 use crate::runtime::state::FinishStatus;
 use crate::runtime::worker::{
-    AttemptLink, AttemptOutcome, FastFrameOutcome, FinishAttemptStep, InputPlan, WorkerOpenError,
+    AttemptLink, AttemptOutcome, BatchFrameOutcome, FinishAttemptStep, InputPlan, PendingFrame,
+    WorkerOpenError,
 };
 
 type ResponseStream<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send>>;
@@ -835,6 +837,7 @@ impl ResultAssembler {
 }
 
 const ACK_FRAME_THRESHOLD: usize = 32;
+const FRAME_BATCH_LIMIT: usize = 16;
 
 struct AckState {
     last_frame: u64,
@@ -856,16 +859,28 @@ impl AckState {
     }
 
     fn record_frame(&mut self, sequence: u64, bytes: usize) {
-        self.last_frame = sequence;
+        self.record_frames(sequence, 1, bytes);
+    }
+
+    fn record_frames(&mut self, last_sequence: u64, count: usize, bytes: usize) {
+        if count == 0 {
+            return;
+        }
+        self.last_frame = last_sequence;
         self.pending = true;
         self.unacked_bytes = self.unacked_bytes.saturating_add(bytes);
-        self.unacked_frames += 1;
+        self.unacked_frames += count;
     }
 
     fn record_result(&mut self, bytes: usize) {
         self.pending = true;
         self.unacked_bytes = self.unacked_bytes.saturating_add(bytes);
         self.unacked_frames += 1;
+    }
+
+    fn would_reach_threshold(&self, extra_frames: usize, extra_bytes: usize) -> bool {
+        self.unacked_frames.saturating_add(extra_frames) >= ACK_FRAME_THRESHOLD
+            || self.unacked_bytes.saturating_add(extra_bytes) >= self.byte_threshold
     }
 
     fn threshold_reached(&self) -> bool {
@@ -904,6 +919,8 @@ struct InlineAttemptStream<S = Streaming<pb::AttemptUp>> {
     phase: InlinePhase,
     results: Option<ResultAssembler>,
     inbound: Option<S>,
+    pending_frames: VecDeque<PendingFrame>,
+    pending_msg: Option<pb::attempt_up::Msg>,
     link: AttemptLink,
     runtime: Runtime,
     acks: AckState,
@@ -932,6 +949,8 @@ where
             phase: InlinePhase::EmitOpened(opened),
             results: Some(results),
             inbound: Some(inbound),
+            pending_frames: VecDeque::new(),
+            pending_msg: None,
             link,
             runtime,
             acks,
@@ -944,11 +963,148 @@ where
         item: Result<pb::AttemptDown, Status>,
     ) -> Poll<Option<Result<pb::AttemptDown, Status>>> {
         self.results = None;
+        self.pending_frames.clear();
+        self.pending_msg = None;
         if let Some(inbound) = self.inbound.take() {
             spawn_drain_if_open(inbound, self.idle);
         }
         self.phase = InlinePhase::Done;
         Poll::Ready(Some(item))
+    }
+
+    fn flush_pending_frames(
+        &mut self,
+        emit_idle_ack: bool,
+    ) -> Option<Poll<Option<Result<pb::AttemptDown, Status>>>> {
+        let AttemptLink::Live {
+            lease_id, stream, ..
+        } = &self.link
+        else {
+            self.pending_frames.clear();
+            return None;
+        };
+        match self
+            .runtime
+            .try_push_frames_batch(stream, &mut self.pending_frames)
+        {
+            Ok(BatchFrameOutcome::Done {
+                pushed_count,
+                last_seq,
+                charged_bytes,
+            }) => {
+                self.acks
+                    .record_frames(last_seq, pushed_count, charged_bytes);
+                if (self.acks.threshold_reached() || emit_idle_ack)
+                    && let Some(ack) = self
+                        .acks
+                        .take_ack(self.results.as_ref().map_or(0, |r| r.total))
+                {
+                    return Some(Poll::Ready(Some(Ok(ack))));
+                }
+                None
+            }
+            Ok(BatchFrameOutcome::Full {
+                pushed_count,
+                last_seq,
+                charged_bytes,
+            }) => {
+                self.acks
+                    .record_frames(last_seq, pushed_count, charged_bytes);
+                if (self.acks.threshold_reached() || emit_idle_ack)
+                    && let Some(ack) = self
+                        .acks
+                        .take_ack(self.results.as_ref().map_or(0, |r| r.total))
+                {
+                    return Some(Poll::Ready(Some(Ok(ack))));
+                }
+                let next = self
+                    .pending_frames
+                    .pop_front()
+                    .expect("Full implies at least one pending frame");
+                let runtime = self.runtime.clone();
+                let lease_id = lease_id.clone();
+                let stream = Arc::clone(stream);
+                self.phase = InlinePhase::PushingFrame {
+                    charged: next.charged,
+                    fut: Box::pin(async move {
+                        runtime
+                            .push_frame_live_with_meta(
+                                &lease_id,
+                                &stream,
+                                next.frame,
+                                next.metadata,
+                            )
+                            .await
+                    }),
+                };
+                None
+            }
+            Err(error) if error.kind == ErrorKind::StaleLease => Some(self.finish_terminal(Ok(
+                finished(pb::attempt_finished::Status::Fenced, error.message()),
+            ))),
+            Err(error) => Some(self.finish_terminal(Err(error.into()))),
+        }
+    }
+
+    fn handle_non_frame_msg(
+        &mut self,
+        msg: pb::attempt_up::Msg,
+    ) -> Option<Poll<Option<Result<pb::AttemptDown, Status>>>> {
+        match msg {
+            pb::attempt_up::Msg::Open(_) => Some(
+                self.finish_terminal(Err(Status::invalid_argument("Open was already received"))),
+            ),
+            pb::attempt_up::Msg::Result(chunk) => {
+                let charged = chunk.data.len() + 64;
+                let results = self
+                    .results
+                    .as_mut()
+                    .expect("results present while reading");
+                if let Err(status) = results.push(chunk) {
+                    return Some(self.finish_terminal(Err(status)));
+                }
+                self.acks.record_result(charged);
+                if self.acks.threshold_reached()
+                    && let Some(ack) = self.acks.take_ack(results.total)
+                {
+                    return Some(Poll::Ready(Some(Ok(ack))));
+                }
+                None
+            }
+            pb::attempt_up::Msg::Finish(finish) => {
+                let results = self.results.take().expect("results present before finish");
+                match results.finish(finish) {
+                    Err(status) => Some(self.finish_terminal(Err(status))),
+                    Ok((outcome, outputs, handler_duration_ms)) => {
+                        match self.runtime.begin_finish_attempt(
+                            &self.link,
+                            outcome,
+                            outputs,
+                            handler_duration_ms,
+                        ) {
+                            Ok(FinishAttemptStep::Ready(status)) => {
+                                Some(self.finish_terminal(Ok(finish_to_proto(status))))
+                            }
+                            Ok(FinishAttemptStep::WaitCommit(rx)) => {
+                                self.phase = InlinePhase::WaitingCommit(rx);
+                                None
+                            }
+                            Ok(FinishAttemptStep::CheckDisk { lease_id, digest }) => {
+                                let runtime = self.runtime.clone();
+                                self.phase = InlinePhase::CheckingDisk(Box::pin(async move {
+                                    runtime.finish_attempt_disk_replay(lease_id, digest).await
+                                }));
+                                None
+                            }
+                            Err(error) => Some(self.finish_terminal(Err(error.into()))),
+                        }
+                    }
+                }
+            }
+            pb::attempt_up::Msg::Frame(_) => {
+                unreachable!("frames handled before non-frame dispatch")
+            }
+        }
     }
 }
 
@@ -1024,124 +1180,109 @@ where
                     }
                 },
                 InlinePhase::Reading => {
+                    if !this.pending_frames.is_empty() {
+                        if let Some(poll) = this.flush_pending_frames(false) {
+                            return poll;
+                        }
+                        continue;
+                    }
+                    if let Some(msg) = this.pending_msg.take() {
+                        if let Some(poll) = this.handle_non_frame_msg(msg) {
+                            return poll;
+                        }
+                        continue;
+                    }
                     let Some(inbound) = this.inbound.as_mut() else {
+                        this.results = None;
                         this.phase = InlinePhase::Done;
                         return Poll::Ready(None);
                     };
                     match Pin::new(inbound).poll_next(cx) {
                         Poll::Ready(Some(Ok(pb::AttemptUp { msg: Some(msg) }))) => match msg {
-                            pb::attempt_up::Msg::Open(_) => {
-                                return this.finish_terminal(Err(Status::invalid_argument(
-                                    "Open was already received",
-                                )));
-                            }
-                            pb::attempt_up::Msg::Frame(frame) => {
-                                let charged = frame.data.len() + 64;
-                                match &this.link {
-                                    AttemptLink::Replay { .. } => {
-                                        this.acks.record_frame(
-                                            this.acks.last_frame.max(frame.sequence),
-                                            charged,
-                                        );
+                            pb::attempt_up::Msg::Frame(frame) => match &this.link {
+                                AttemptLink::Replay { .. } => {
+                                    let charged = frame.data.len() + 64;
+                                    this.acks.record_frame(
+                                        this.acks.last_frame.max(frame.sequence),
+                                        charged,
+                                    );
+                                    if this.acks.threshold_reached()
+                                        && let Some(ack) = this
+                                            .acks
+                                            .take_ack(this.results.as_ref().map_or(0, |r| r.total))
+                                    {
+                                        return Poll::Ready(Some(Ok(ack)));
                                     }
-                                    AttemptLink::Live {
-                                        lease_id, stream, ..
-                                    } => match this.runtime.try_push_frame_fast(stream, frame) {
-                                        Ok(FastFrameOutcome::Done(sequence)) => {
-                                            this.acks.record_frame(sequence, charged);
-                                        }
-                                        Ok(FastFrameOutcome::Slow(frame, metadata)) => {
-                                            let runtime = this.runtime.clone();
-                                            let lease_id = lease_id.clone();
-                                            let stream = Arc::clone(stream);
-                                            this.phase = InlinePhase::PushingFrame {
-                                                charged,
-                                                fut: Box::pin(async move {
-                                                    runtime
-                                                        .push_frame_live_with_meta(
-                                                            &lease_id, &stream, frame, metadata,
-                                                        )
-                                                        .await
-                                                }),
-                                            };
-                                            continue;
-                                        }
-                                        Err(error) if error.kind == ErrorKind::StaleLease => {
-                                            return this.finish_terminal(Ok(finished(
-                                                pb::attempt_finished::Status::Fenced,
-                                                error.message(),
-                                            )));
-                                        }
+                                }
+                                AttemptLink::Live { .. } => {
+                                    let prepared = match this.runtime.prepare_frame(frame) {
+                                        Ok(prepared) => prepared,
                                         Err(error) => {
                                             return this.finish_terminal(Err(error.into()));
                                         }
-                                    },
-                                }
-                                if this.acks.threshold_reached()
-                                    && let Some(ack) = this
-                                        .acks
-                                        .take_ack(this.results.as_ref().map_or(0, |r| r.total))
-                                {
-                                    return Poll::Ready(Some(Ok(ack)));
-                                }
-                            }
-                            pb::attempt_up::Msg::Result(chunk) => {
-                                let charged = chunk.data.len() + 64;
-                                let results = this
-                                    .results
-                                    .as_mut()
-                                    .expect("results present while reading");
-                                if let Err(status) = results.push(chunk) {
-                                    return this.finish_terminal(Err(status));
-                                }
-                                this.acks.record_result(charged);
-                                if this.acks.threshold_reached()
-                                    && let Some(ack) = this.acks.take_ack(results.total)
-                                {
-                                    return Poll::Ready(Some(Ok(ack)));
-                                }
-                            }
-                            pb::attempt_up::Msg::Finish(finish) => {
-                                let results =
-                                    this.results.take().expect("results present before finish");
-                                match results.finish(finish) {
-                                    Err(status) => return this.finish_terminal(Err(status)),
-                                    Ok((outcome, outputs, handler_duration_ms)) => {
-                                        match this.runtime.begin_finish_attempt(
-                                            &this.link,
-                                            outcome,
-                                            outputs,
-                                            handler_duration_ms,
-                                        ) {
-                                            Ok(FinishAttemptStep::Ready(status)) => {
-                                                return this
-                                                    .finish_terminal(Ok(finish_to_proto(status)));
+                                    };
+                                    let mut pending_bytes = prepared.charged;
+                                    this.pending_frames.push_back(prepared);
+                                    let mut inbound_pending = false;
+                                    while this.pending_frames.len() < FRAME_BATCH_LIMIT
+                                        && !this.acks.would_reach_threshold(
+                                            this.pending_frames.len(),
+                                            pending_bytes,
+                                        )
+                                    {
+                                        let Some(inbound) = this.inbound.as_mut() else {
+                                            break;
+                                        };
+                                        match Pin::new(inbound).poll_next(cx) {
+                                            Poll::Ready(Some(Ok(pb::AttemptUp {
+                                                msg: Some(pb::attempt_up::Msg::Frame(next_frame)),
+                                            }))) => {
+                                                let prepared =
+                                                    match this.runtime.prepare_frame(next_frame) {
+                                                        Ok(prepared) => prepared,
+                                                        Err(error) => {
+                                                            return this.finish_terminal(Err(
+                                                                error.into(),
+                                                            ));
+                                                        }
+                                                    };
+                                                pending_bytes =
+                                                    pending_bytes.saturating_add(prepared.charged);
+                                                this.pending_frames.push_back(prepared);
                                             }
-                                            Ok(FinishAttemptStep::WaitCommit(rx)) => {
-                                                this.phase = InlinePhase::WaitingCommit(rx);
+                                            Poll::Ready(Some(Ok(pb::AttemptUp {
+                                                msg: Some(other),
+                                            }))) => {
+                                                this.pending_msg = Some(other);
+                                                break;
+                                            }
+                                            Poll::Ready(Some(Ok(pb::AttemptUp { msg: None }))) => {
                                                 continue;
                                             }
-                                            Ok(FinishAttemptStep::CheckDisk {
-                                                lease_id,
-                                                digest,
-                                            }) => {
-                                                let runtime = this.runtime.clone();
-                                                this.phase = InlinePhase::CheckingDisk(Box::pin(
-                                                    async move {
-                                                        runtime
-                                                            .finish_attempt_disk_replay(
-                                                                lease_id, digest,
-                                                            )
-                                                            .await
-                                                    },
-                                                ));
-                                                continue;
+                                            Poll::Ready(None | Some(Err(_))) => {
+                                                this.inbound = None;
+                                                break;
                                             }
-                                            Err(error) => {
-                                                return this.finish_terminal(Err(error.into()));
+                                            Poll::Pending => {
+                                                inbound_pending = true;
+                                                break;
                                             }
                                         }
                                     }
+                                    if let Some(poll) = this.flush_pending_frames(inbound_pending) {
+                                        return poll;
+                                    }
+                                    if inbound_pending
+                                        && matches!(this.phase, InlinePhase::Reading)
+                                        && this.pending_frames.is_empty()
+                                    {
+                                        return Poll::Pending;
+                                    }
+                                }
+                            },
+                            other => {
+                                if let Some(poll) = this.handle_non_frame_msg(other) {
+                                    return poll;
                                 }
                             }
                         },
@@ -1792,5 +1933,227 @@ mod tests {
         assert!(s_finished);
         assert!(consumer.await.unwrap());
         slow_rt.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn inline_attempt_stream_batches_burst_frames_with_mid_batch_backpressure_and_finish() {
+        use crate::runtime::api::{EventKind, InvokeRequest, JobState};
+
+        let runtime = Runtime::start(RuntimeConfig {
+            event_log_max_events: 6,
+            ..RuntimeConfig::default()
+        })
+        .await
+        .unwrap();
+        let mut session = runtime
+            .open_session(pb::Hello {
+                worker_id: "w-batch".into(),
+                interfaces: vec!["stream".into()],
+                max_concurrency: 4,
+                ..Default::default()
+            })
+            .unwrap();
+        let limits = runtime.config().limits;
+
+        async fn open_attempt(
+            runtime: &Runtime,
+            session: &mut crate::runtime::worker::SessionHandle,
+            limits: Limits,
+        ) -> (
+            String,
+            crate::runtime::api::Execution,
+            mpsc::Sender<Result<pb::AttemptUp, Status>>,
+            InlineAttemptStream<
+                tokio_stream::wrappers::ReceiverStream<Result<pb::AttemptUp, Status>>,
+            >,
+        ) {
+            let mut spec = JobSpec::default();
+            spec.demand.interface = "stream".into();
+            let execution = runtime
+                .invoke(InvokeRequest {
+                    spec,
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            let job_id = execution.job_id().to_owned();
+            let assign = loop {
+                if let pb::server_message::Msg::Assign(assign) =
+                    session.messages.recv().await.unwrap().msg.unwrap()
+                {
+                    break assign;
+                }
+            };
+            let (link, resume_from) = runtime
+                .open_attempt(&pb::AttemptOpen {
+                    lease_id: assign.lease_id,
+                    generation: runtime.generation(),
+                    resume_after_sequence: 0,
+                })
+                .await
+                .unwrap();
+            let (up_tx, up_rx) = mpsc::channel::<Result<pb::AttemptUp, Status>>(32);
+            let mut stream = InlineAttemptStream::new(
+                pb::AttemptOpened {
+                    resume_from_sequence: resume_from,
+                    terminal_replay: false,
+                },
+                runtime.clone(),
+                link,
+                tokio_stream::wrappers::ReceiverStream::new(up_rx),
+                limits,
+                Duration::from_secs(5),
+            );
+            let opened = stream.next().await.unwrap().unwrap();
+            assert!(matches!(opened.msg, Some(pb::attempt_down::Msg::Opened(_))));
+            (job_id, execution, up_tx, stream)
+        }
+
+        let (job_id, mut execution, up_tx, mut stream) =
+            open_attempt(&runtime, &mut session, limits).await;
+        for seq in 1..=10u64 {
+            up_tx
+                .try_send(Ok(pb::AttemptUp {
+                    msg: Some(pb::attempt_up::Msg::Frame(pb::Frame {
+                        sequence: seq,
+                        data: Bytes::from(format!("frame-{seq}")),
+                        ..Default::default()
+                    })),
+                }))
+                .unwrap();
+        }
+        up_tx
+            .try_send(Ok(pb::AttemptUp {
+                msg: Some(pb::attempt_up::Msg::Finish(pb::Finish {
+                    outcome: Some(pb::finish::Outcome::Succeeded(pb::Succeeded {})),
+                    handler_duration_ms: Some(3),
+                })),
+            }))
+            .unwrap();
+        drop(up_tx);
+
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), stream.next())
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            runtime.get_job(&job_id, false).await.unwrap().state,
+            JobState::Running
+        );
+
+        let consumer = tokio::spawn(async move {
+            let mut outputs = Vec::new();
+            let mut finished_state = None;
+            while let Some(ev) = execution.next().await {
+                match ev.unwrap().kind {
+                    EventKind::Output { data, .. } => {
+                        assert!(finished_state.is_none());
+                        outputs.push(String::from_utf8(data.to_vec()).unwrap());
+                    }
+                    EventKind::Finished { state, .. } => {
+                        finished_state = Some(state);
+                    }
+                    _ => {}
+                }
+            }
+            (outputs, finished_state)
+        });
+
+        let mut last_ack = 0u64;
+        let mut saw_finished = false;
+        while let Some(item) = tokio::time::timeout(Duration::from_secs(2), stream.next())
+            .await
+            .expect("batched stream should finish once consumer drains")
+        {
+            match item.unwrap().msg {
+                Some(pb::attempt_down::Msg::Ack(ack)) => {
+                    assert!(ack.up_to_sequence >= last_ack && ack.up_to_sequence <= 10);
+                    last_ack = ack.up_to_sequence;
+                }
+                Some(pb::attempt_down::Msg::Finished(fin)) => {
+                    assert_eq!(fin.status, pb::attempt_finished::Status::Committed as i32);
+                    saw_finished = true;
+                }
+                other => panic!("unexpected down message: {other:?}"),
+            }
+        }
+        assert!(saw_finished);
+        let (outputs, finished_state) = consumer.await.unwrap();
+        let expected: Vec<String> = (1..=10).map(|seq| format!("frame-{seq}")).collect();
+        assert_eq!(outputs, expected);
+        assert_eq!(finished_state, Some(JobState::Succeeded));
+
+        let (_, mut dup_exec, dup_tx, mut dup_stream) =
+            open_attempt(&runtime, &mut session, limits).await;
+        for (seq, label) in [(1, "d1"), (2, "d2"), (2, "d2-dup"), (3, "d3")] {
+            dup_tx
+                .try_send(Ok(pb::AttemptUp {
+                    msg: Some(pb::attempt_up::Msg::Frame(pb::Frame {
+                        sequence: seq,
+                        data: Bytes::from_static(label.as_bytes()),
+                        ..Default::default()
+                    })),
+                }))
+                .unwrap();
+        }
+        dup_tx
+            .try_send(Ok(pb::AttemptUp {
+                msg: Some(pb::attempt_up::Msg::Finish(pb::Finish {
+                    outcome: Some(pb::finish::Outcome::Succeeded(pb::Succeeded {})),
+                    handler_duration_ms: Some(1),
+                })),
+            }))
+            .unwrap();
+        drop(dup_tx);
+
+        let mut dup_finished = false;
+        while let Some(item) = dup_stream.next().await {
+            if let Some(pb::attempt_down::Msg::Finished(fin)) = item.unwrap().msg {
+                assert_eq!(fin.status, pb::attempt_finished::Status::Committed as i32);
+                dup_finished = true;
+            }
+        }
+        assert!(dup_finished);
+        let mut dup_outputs = Vec::new();
+        while let Some(ev) = dup_exec.next().await {
+            if let EventKind::Output { data, .. } = ev.unwrap().kind {
+                dup_outputs.push(String::from_utf8(data.to_vec()).unwrap());
+            }
+        }
+        assert_eq!(dup_outputs, vec!["d1", "d2", "d3"]);
+
+        let (_, mut ooo_exec, ooo_tx, mut ooo_stream) =
+            open_attempt(&runtime, &mut session, limits).await;
+        for (seq, label) in [(1, "o1"), (2, "o2"), (5, "o5")] {
+            ooo_tx
+                .try_send(Ok(pb::AttemptUp {
+                    msg: Some(pb::attempt_up::Msg::Frame(pb::Frame {
+                        sequence: seq,
+                        data: Bytes::from_static(label.as_bytes()),
+                        ..Default::default()
+                    })),
+                }))
+                .unwrap();
+        }
+        drop(ooo_tx);
+
+        let err = ooo_stream.next().await.unwrap().unwrap_err();
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+        let mut ooo_outputs = Vec::new();
+        while ooo_outputs.len() < 2 {
+            let ev = tokio::time::timeout(Duration::from_secs(1), ooo_exec.next())
+                .await
+                .expect("already-appended frames before out-of-order error must wake consumer")
+                .unwrap()
+                .unwrap();
+            if let EventKind::Output { data, .. } = ev.kind {
+                ooo_outputs.push(String::from_utf8(data.to_vec()).unwrap());
+            }
+        }
+        assert_eq!(ooo_outputs, vec!["o1", "o2"]);
+        drop(ooo_exec);
+
+        runtime.shutdown().await;
     }
 }

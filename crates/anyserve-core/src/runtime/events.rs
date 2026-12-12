@@ -524,6 +524,74 @@ pub(crate) enum LogFull {
     BudgetFull,
 }
 
+pub(crate) struct OutputBatch<'a> {
+    log: &'a JobLog,
+    inner: MutexGuard<'a, LogInner>,
+    attempt_id: Option<Arc<str>>,
+    attempt_id_str: &'a str,
+    at_ms: u64,
+    appended: bool,
+}
+
+impl OutputBatch<'_> {
+    pub(crate) fn push_owned(
+        &mut self,
+        data: &mut Bytes,
+        metadata: &mut Metadata,
+        progress: bool,
+        last_try: bool,
+    ) -> Result<u64, LogFull> {
+        if self.inner.finished {
+            return Ok(self.inner.last_sequence);
+        }
+        let meta_bytes = if metadata.is_empty() {
+            0
+        } else {
+            metadata_bytes(metadata)
+        };
+        let size = EVENT_OVERHEAD + data.len() + meta_bytes;
+        let sequence = self.inner.last_sequence + 1;
+        if self.log.reserve(&mut self.inner, size, true) {
+            let attempt_id = Arc::clone(
+                self.attempt_id
+                    .get_or_insert_with(|| self.inner.intern_attempt_id(self.attempt_id_str)),
+            );
+            let data = std::mem::take(data);
+            let kind = if meta_bytes == 0 {
+                if progress {
+                    CompactEventKind::Progress(data)
+                } else {
+                    CompactEventKind::Output(data)
+                }
+            } else {
+                CompactEventKind::OutputWithMeta(Box::new(OutputWithMeta {
+                    data,
+                    metadata: std::mem::take(metadata),
+                    meta_bytes,
+                    progress,
+                }))
+            };
+            let entry = LogEntry {
+                sequence,
+                at_ms: self.at_ms,
+                attempt_id: Some(attempt_id),
+                kind,
+            };
+            self.log.push(&mut self.inner, entry, size);
+            self.appended = true;
+        } else if self.inner.primary.is_some() && !self.inner.events.is_empty() {
+            return Err(LogFull::ConsumerBehind);
+        } else if self.inner.primary.is_some() || !last_try {
+            return Err(LogFull::BudgetFull);
+        } else {
+            self.inner.last_sequence = sequence;
+            self.inner.evicted_through = sequence;
+            self.appended = true;
+        }
+        Ok(sequence)
+    }
+}
+
 const EVENT_OVERHEAD: usize = 96;
 const BUDGET_CHUNK_BYTES: usize = 16 * 1024;
 const BUDGET_BATCH_MIN_LIMIT: u64 = 256 * 1024;
@@ -836,6 +904,30 @@ impl JobLog {
         (wakers, compacted, notify_consumed)
     }
 
+    pub(crate) fn append_output_batch_owned<R>(
+        &self,
+        attempt_id: &str,
+        at_ms: u64,
+        f: impl FnOnce(&mut OutputBatch<'_>) -> R,
+    ) -> (R, PendingWakers) {
+        let inner = self.lock();
+        let mut batch = OutputBatch {
+            log: self,
+            inner,
+            attempt_id: None,
+            attempt_id_str: attempt_id,
+            at_ms,
+            appended: false,
+        };
+        let result = f(&mut batch);
+        let wakers = if batch.appended {
+            batch.inner.take_wakers()
+        } else {
+            PendingWakers::empty()
+        };
+        (result, wakers)
+    }
+
     pub(crate) fn append_output_owned(
         &self,
         attempt_id: &str,
@@ -845,54 +937,16 @@ impl JobLog {
         at_ms: u64,
         last_try: bool,
     ) -> Result<(u64, PendingWakers), LogFull> {
-        let mut inner = self.lock();
-        if inner.finished {
-            return Ok((inner.last_sequence, PendingWakers::empty()));
+        let (result, wakers) = self.append_output_batch_owned(attempt_id, at_ms, |batch| {
+            batch.push_owned(data, metadata, progress, last_try)
+        });
+        match result {
+            Ok(sequence) => Ok((sequence, wakers)),
+            Err(cause) => {
+                debug_assert!(wakers.is_empty());
+                Err(cause)
+            }
         }
-        let meta_bytes = if metadata.is_empty() {
-            0
-        } else {
-            metadata_bytes(metadata)
-        };
-        let size = EVENT_OVERHEAD + data.len() + meta_bytes;
-        let sequence = inner.last_sequence + 1;
-        if self.reserve(&mut inner, size, true) {
-            let attempt_id = inner.intern_attempt_id(attempt_id);
-            let data = std::mem::take(data);
-            let kind = if meta_bytes == 0 {
-                if progress {
-                    CompactEventKind::Progress(data)
-                } else {
-                    CompactEventKind::Output(data)
-                }
-            } else {
-                CompactEventKind::OutputWithMeta(Box::new(OutputWithMeta {
-                    data,
-                    metadata: std::mem::take(metadata),
-                    meta_bytes,
-                    progress,
-                }))
-            };
-            let entry = LogEntry {
-                sequence,
-                at_ms,
-                attempt_id: Some(attempt_id),
-                kind,
-            };
-            self.push(&mut inner, entry, size);
-        } else if inner.primary.is_some() && !inner.events.is_empty() {
-            // `reserve` already dropped everything evictable: what remains is
-            // unread.
-            return Err(LogFull::ConsumerBehind);
-        } else if inner.primary.is_some() || !last_try {
-            return Err(LogFull::BudgetFull);
-        } else {
-            // No reader must see it: record it as dropped so followers get a
-            // cursor error instead of a silent gap.
-            inner.last_sequence = sequence;
-            inner.evicted_through = sequence;
-        }
-        Ok((sequence, inner.take_wakers()))
     }
 
     #[cfg(test)]

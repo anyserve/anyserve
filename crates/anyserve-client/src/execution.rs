@@ -34,7 +34,7 @@ pub use attempt::{DirectAttempt, DirectAttemptError};
 mod events;
 pub use events::{ExecutionEvents, RpcStream};
 
-const SEND_QUEUE: usize = 8;
+const SEND_QUEUE: usize = 64;
 const CONTROL_MESSAGE_BYTES: usize = 256 * 1024;
 const FAILOVER_TIMEOUT_ENV: &str = "ANYSERVE_FAILOVER_TIMEOUT_MS";
 const MAX_FAILOVER_TIMEOUT_MS: u64 = 60_000;

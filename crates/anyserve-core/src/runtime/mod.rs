@@ -17,7 +17,7 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap, VecDeque};
 use std::ops::{Deref, DerefMut};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -262,9 +262,13 @@ pub(crate) enum LeaseStatus {
     Expired,
 }
 
+const STATE_STANDBY: u8 = 0;
+const STATE_ACTIVE: u8 = 1;
+const STATE_ACTIVE_LEASED: u8 = 2;
+const STATE_LOST: u8 = 3;
+
 pub(crate) struct LeadershipGate {
-    leader_active: AtomicBool,
-    lease_lost: AtomicBool,
+    state: AtomicU8,
     leadership_tx: watch::Sender<bool>,
     lease_lost_tx: watch::Sender<bool>,
     stop_tx: watch::Sender<bool>,
@@ -279,8 +283,11 @@ impl LeadershipGate {
         let (stop_tx, stop_rx) = watch::channel(false);
         (
             Self {
-                leader_active: AtomicBool::new(initially_active),
-                lease_lost: AtomicBool::new(false),
+                state: AtomicU8::new(if initially_active {
+                    STATE_ACTIVE
+                } else {
+                    STATE_STANDBY
+                }),
                 leadership_tx,
                 lease_lost_tx,
                 stop_tx,
@@ -292,7 +299,7 @@ impl LeadershipGate {
     }
 
     pub(crate) fn is_lease_lost(&self) -> bool {
-        self.lease_lost.load(Ordering::Acquire)
+        self.state.load(Ordering::Acquire) == STATE_LOST
     }
 
     fn is_stopped_or_lost(&self) -> bool {
@@ -300,35 +307,44 @@ impl LeadershipGate {
     }
 
     pub(crate) fn check(&self) -> LeaseStatus {
-        if self.is_lease_lost() {
-            return LeaseStatus::Lost;
+        match self.state.load(Ordering::Acquire) {
+            STATE_ACTIVE => LeaseStatus::Active,
+            STATE_ACTIVE_LEASED => {
+                if self
+                    .lease_deadline
+                    .load()
+                    .as_ref()
+                    .is_some_and(|d| d.is_expired())
+                {
+                    LeaseStatus::Expired
+                } else {
+                    LeaseStatus::Active
+                }
+            }
+            STATE_STANDBY => LeaseStatus::Standby,
+            _ => LeaseStatus::Lost,
         }
-        if !self.leader_active.load(Ordering::Acquire) {
-            return LeaseStatus::Standby;
-        }
-        if self
-            .lease_deadline
-            .load()
-            .as_ref()
-            .is_some_and(|d| d.is_expired())
-        {
-            return LeaseStatus::Expired;
-        }
-        LeaseStatus::Active
     }
 
     fn activate(&self, lease: LeaseHandle, deadline: Option<Arc<LeaseDeadline>>) {
         *self.lease_handle.lock() = Some(lease);
+        let has_deadline = deadline.is_some();
         self.lease_deadline.store(deadline);
-        self.leader_active.store(true, Ordering::Release);
+        self.state.store(
+            if has_deadline {
+                STATE_ACTIVE_LEASED
+            } else {
+                STATE_ACTIVE
+            },
+            Ordering::Release,
+        );
         self.leadership_tx.send_replace(true);
     }
 
     fn try_begin_lease_loss(&self) -> bool {
-        if self.lease_lost.swap(true, Ordering::AcqRel) {
+        if self.state.swap(STATE_LOST, Ordering::AcqRel) == STATE_LOST {
             return false;
         }
-        self.leader_active.store(false, Ordering::Release);
         self.lease_deadline.store(None);
         self.leadership_tx.send_replace(false);
         self.stop_tx.send_replace(true);
@@ -350,7 +366,18 @@ impl LeadershipGate {
     }
 
     fn deactivate_for_shutdown(&self) {
-        self.leader_active.store(false, Ordering::Release);
+        let mut current = self.state.load(Ordering::Acquire);
+        while current != STATE_LOST && current != STATE_STANDBY {
+            match self.state.compare_exchange_weak(
+                current,
+                STATE_STANDBY,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(actual) => current = actual,
+            }
+        }
         self.lease_deadline.store(None);
     }
 

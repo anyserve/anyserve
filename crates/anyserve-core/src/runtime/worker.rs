@@ -1,7 +1,7 @@
 //! Worker-facing operations: control sessions and attempt data streams. Only
 //! the worker gRPC service calls these.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -132,9 +132,28 @@ pub(crate) enum AttemptOutcome {
     Cancelled,
 }
 
+pub(crate) struct PendingFrame {
+    pub(crate) frame: pb::Frame,
+    pub(crate) metadata: Metadata,
+    pub(crate) charged: usize,
+}
+
 pub(crate) enum FastFrameOutcome {
     Done(u64),
     Slow(pb::Frame, Metadata),
+}
+
+pub(crate) enum BatchFrameOutcome {
+    Done {
+        pushed_count: usize,
+        last_seq: u64,
+        charged_bytes: usize,
+    },
+    Full {
+        pushed_count: usize,
+        last_seq: u64,
+        charged_bytes: usize,
+    },
 }
 
 pub(crate) enum FinishAttemptStep {
@@ -1088,11 +1107,7 @@ impl Runtime {
         }
     }
 
-    pub(crate) fn try_push_frame_fast(
-        &self,
-        stream: &Arc<AttemptStream>,
-        mut frame: pb::Frame,
-    ) -> Result<FastFrameOutcome, RuntimeError> {
+    pub(crate) fn prepare_frame(&self, mut frame: pb::Frame) -> Result<PendingFrame, RuntimeError> {
         let limits = &self.inner.config.limits;
         if frame.data.len() > limits.max_chunk_bytes as usize {
             return Err(RuntimeError::invalid(format!(
@@ -1101,7 +1116,7 @@ impl Runtime {
                 limits.max_chunk_bytes
             )));
         }
-        let mut metadata = if frame.metadata.is_empty() {
+        let metadata = if frame.metadata.is_empty() {
             Metadata::new()
         } else {
             let meta = to_metadata(std::mem::take(&mut frame.metadata));
@@ -1110,6 +1125,24 @@ impl Runtime {
             }
             meta
         };
+        let charged = frame.data.len() + 64;
+        Ok(PendingFrame {
+            frame,
+            metadata,
+            charged,
+        })
+    }
+
+    pub(crate) fn try_push_frame_fast(
+        &self,
+        stream: &Arc<AttemptStream>,
+        frame: pb::Frame,
+    ) -> Result<FastFrameOutcome, RuntimeError> {
+        let PendingFrame {
+            mut frame,
+            mut metadata,
+            ..
+        } = self.prepare_frame(frame)?;
         if !self.inner.has_valid_lease_now() {
             return Err(RuntimeError::unavailable(
                 "control plane lost its leadership lease",
@@ -1119,6 +1152,89 @@ impl Runtime {
             AppendFrameOutcome::Done(seq) => Ok(FastFrameOutcome::Done(seq)),
             AppendFrameOutcome::Full { .. } => Ok(FastFrameOutcome::Slow(frame, metadata)),
         }
+    }
+
+    pub(crate) fn try_push_frames_batch(
+        &self,
+        stream: &Arc<AttemptStream>,
+        pending: &mut VecDeque<PendingFrame>,
+    ) -> Result<BatchFrameOutcome, RuntimeError> {
+        if !self.inner.has_valid_lease_now() {
+            return Err(RuntimeError::unavailable(
+                "control plane lost its leadership lease",
+            ));
+        }
+        if pending.is_empty() {
+            return Ok(BatchFrameOutcome::Done {
+                pushed_count: 0,
+                last_seq: 0,
+                charged_bytes: 0,
+            });
+        }
+        let now = now_ms();
+        let (result, wakers) = {
+            let mut st = stream.state.lock();
+            let state = &mut *st;
+            if !state.active {
+                return Err(RuntimeError::stale("lease is no longer active"));
+            }
+            let Some(log) = state.log.as_ref() else {
+                return Err(RuntimeError::stale("lease is no longer active"));
+            };
+            let last_frame_seq = &mut state.last_frame_seq;
+            let exposed = &mut state.exposed;
+            let mut pushed_count = 0usize;
+            let mut last_seq = *last_frame_seq;
+            let mut charged_bytes = 0usize;
+            log.append_output_batch_owned(&stream.attempt_id, now, |batch| {
+                while let Some(front) = pending.front_mut() {
+                    if front.frame.sequence <= *last_frame_seq {
+                        let dup = pending.pop_front().expect("front exists");
+                        pushed_count += 1;
+                        last_seq = *last_frame_seq;
+                        charged_bytes = charged_bytes.saturating_add(dup.charged);
+                        continue;
+                    }
+                    if front.frame.sequence != *last_frame_seq + 1 {
+                        return Err(RuntimeError::invalid(format!(
+                            "frame sequence {} does not follow {}",
+                            front.frame.sequence, *last_frame_seq
+                        )));
+                    }
+                    match batch.push_owned(
+                        &mut front.frame.data,
+                        &mut front.metadata,
+                        front.frame.progress,
+                        false,
+                    ) {
+                        Ok(_) => {
+                            let pushed = pending.pop_front().expect("front exists");
+                            *last_frame_seq = pushed.frame.sequence;
+                            if stream.streamed && !pushed.frame.progress {
+                                *exposed = true;
+                            }
+                            pushed_count += 1;
+                            last_seq = pushed.frame.sequence;
+                            charged_bytes = charged_bytes.saturating_add(pushed.charged);
+                        }
+                        Err(_) => {
+                            return Ok(BatchFrameOutcome::Full {
+                                pushed_count,
+                                last_seq,
+                                charged_bytes,
+                            });
+                        }
+                    }
+                }
+                Ok(BatchFrameOutcome::Done {
+                    pushed_count,
+                    last_seq,
+                    charged_bytes,
+                })
+            })
+        };
+        wakers.wake();
+        result
     }
 
     pub(crate) async fn push_frame_live_with_meta(
