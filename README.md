@@ -2,7 +2,7 @@
 
 Call the GPU under your desk from anywhere. AnyServe is a self-hosted outbound execution and scheduling control plane packaged as a single Rust binary. Clients and workers both dial out over HTTP/2 gRPC or WebSocket (`wss://`) with zero open inbound ports. The control plane handles placement, streaming backpressure, cancellation, retries, and optional durable recovery, while workers keep all model and application code.
 
-**[Documentation](https://anyserve.github.io/anyserve/)** | **[Live Demo](https://anyserve.arcosx.org)** | **[Architecture](https://anyserve.github.io/anyserve/guides/architecture/)** | **[Benchmarks](BENCHMARKS.md)** | **[Changelog](CHANGELOG.md)** | **[Releases](https://github.com/anyserve/anyserve/releases)**
+**[Documentation](https://anyserve.github.io/anyserve/)** | **[Live Demo](https://anyserve.arcosx.org)** | **[Architecture](https://anyserve.github.io/anyserve/guides/architecture/)** | **[Benchmarks](BENCHMARKS.md)** | **[Security](SECURITY.md)** | **[Changelog](CHANGELOG.md)** | **[Releases](https://github.com/anyserve/anyserve/releases)**
 
 <p align="center">
   <img src="https://github.com/anyserve/anyserve/releases/download/media-v0.8/demo-live.webp" alt="AnyServe v0.8.0 3D topology and live Web Console walkthrough showing outbound NAT traversal, live RTX 4090 disconnect spillover, W3C trace waterfall, DuckDB-WASM SQL, and PostgreSQL v6 sharded HA" width="100%" />
@@ -127,12 +127,12 @@ Run `./bench/load/run.sh --cases S1-c16,S1-c64,S2-c16,S3-c16 --duration 10s --wa
 
 ## Live demo
 
-Try the hosted instance without running a server:
+Open the hosted Web Console with no sign-in required to watch a live simulated multi-GPU fleet (local RTX 4090 spillover to Cloud Spot A100, edge Jetson Orin, trace waterfalls, and DuckDB-WASM SQL):
 
-- **Web Console**: [https://anyserve.arcosx.org](https://anyserve.arcosx.org)
+- **Web Console (no login required)**: [https://anyserve.arcosx.org](https://anyserve.arcosx.org)
 - **GitHub Login Token Portal**: [https://anyserve.arcosx.org/tokens](https://anyserve.arcosx.org/tokens)
 
-Sign in with GitHub to mint scoped `client` and `worker` tokens in your isolated `gh-<id>` namespace. Connect a local worker over native HTTP/2 gRPC (`https://anyserve.arcosx.org`) or WebSocket (`wss://anyserve.arcosx.org`), then invoke it from another terminal.
+Use the one-click guest sandbox in the Console to run jobs in the browser Playground. To connect your own Python or CLI worker over native HTTP/2 gRPC (`https://anyserve.arcosx.org`) or WebSocket (`wss://anyserve.arcosx.org`), sign in with GitHub at `/tokens` to mint scoped `client` and `worker` tokens in your isolated `gh-<id>` namespace, then invoke it from another terminal.
 
 ```bash
 pip install anyserve-runtime
@@ -174,7 +174,7 @@ ANYSERVE_ENDPOINT=https://anyserve.arcosx.org ANYSERVE_TOKEN="<client-token>" \
 - **Not a model host or LLM gateway**: Core does not host weights, shard tensors, or enforce OpenAI schemas. Workers own model integration.
 - **Cloudflare Workers Free differences**: Supports WebSocket and HTTP transport only (no native HTTP/2 gRPC) and omits `tenant_quotas`.
 - **Optional direct transfers**: Rust `anyserve+iroh://` (`--features direct`) transfers static large objects only and is not cross-WAN verified. Browser WebRTC uses STUN only and falls back to WebSocket relay automatically.
-- **Guest sandbox disabled by default**: Enable it explicitly in `plugins/anyserve-auth-github` by setting `ANYSERVE_AUTH_GUEST_ENABLED=true`.
+- **Guest sandbox disabled by default**: Self-hosted deployments must enable `ANYSERVE_AUTH_GUEST_ENABLED=true` in `plugins/anyserve-auth-github` and pair it with `guest-` prefix quotas (the hosted demo at `anyserve.arcosx.org` enables it with the bounded caps in [deploy/vps/server.toml](deploy/vps/server.toml)).
 
 ## Repository layout
 
@@ -202,4 +202,5 @@ Regenerate this workspace member list with `cargo metadata --no-deps --format-ve
 - **[Python SDK](docs/python-sdk.md)**: Sync and async clients, duplex streaming, `ExecutionOptions`, and `@worker`.
 - **[Deployment and recovery](docs/deployment.md)**: Quick Tunnel, VPS, Fly.io, Docker, PostgreSQL HA, Helm, and Cloudflare.
 - **[HA architecture](docs/ha-architecture.md)** and **[Distributed sharding design](docs/distributed-sharding-design.md)**: Lease fencing, failover behavior, and multi-shard gateway design.
+- **[Security policy](SECURITY.md)**: Supported versions, vulnerability reporting, and control-plane trust boundaries.
 - **[Contributing](docs/contributing.md)**: Local checks, PostgreSQL tests, and releases.

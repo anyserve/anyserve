@@ -3156,3 +3156,149 @@ async fn public_demo_namespace_is_strictly_read_only_and_isolated() {
     drop(c);
     runtime.shutdown().await;
 }
+
+#[tokio::test]
+async fn public_demo_caches_read_only_responses_and_sets_poll_cadence() {
+    let runtime = test_runtime().await;
+    submit(
+        &runtime,
+        Some("demo-live"),
+        spec("llm.vllm.chat.v1", Durability::Ephemeral),
+    )
+    .await;
+
+    let auth = AuthPolicy::new(["op-tok".to_string()], ["w-op".to_string()]).with_scoped_tokens([
+        ScopedToken {
+            token: "c-alice".into(),
+            role: Role::Client,
+            namespace: "gh-alice".into(),
+            subject: "gh:alice".into(),
+            forced_pool: None,
+        },
+    ]);
+    let c = ConsoleClient::spawn(
+        runtime.clone(),
+        auth,
+        ControlPlaneMetadata {
+            grpc_enabled: true,
+            grpc_listen: "127.0.0.1:50052".into(),
+            grpc_tls_enabled: false,
+            public_endpoint: Some("https://demo.example.com".into()),
+            auth_portal_url: Some("https://demo.example.com/tokens".into()),
+            public_demo_namespace: Some("demo-live".into()),
+            revocation_sync_ok: None,
+            settings_path: None,
+        },
+    )
+    .await;
+
+    let first_resp = c.send(Method::GET, "/api/overview", None).await;
+    assert_eq!(first_resp.status().as_u16(), 200);
+    assert_eq!(first_resp.headers()["cache-control"], "public, max-age=2");
+    assert_eq!(first_resp.headers()["vary"], "Authorization, Origin");
+    let first_body: Value = first_resp.json().await.unwrap();
+    assert_eq!(first_body["control_plane"]["recommended_poll_ms"], 5_000);
+    assert_eq!(first_body["queue"]["active"], 1);
+
+    submit(
+        &runtime,
+        Some("demo-live"),
+        spec("llm.vllm.chat.v1", Durability::Ephemeral),
+    )
+    .await;
+
+    let cached_resp = c.send(Method::GET, "/api/overview", None).await;
+    assert_eq!(cached_resp.status().as_u16(), 200);
+    assert_eq!(cached_resp.headers()["cache-control"], "public, max-age=2");
+    assert_eq!(cached_resp.headers()["vary"], "Authorization, Origin");
+    assert!(cached_resp.headers().get("content-length").is_some());
+    let cached_body: Value = cached_resp.json().await.unwrap();
+    assert_eq!(cached_body["queue"]["active"], 1);
+    assert_eq!(
+        cached_body["refreshed_at_ms"],
+        first_body["refreshed_at_ms"]
+    );
+
+    let forbidden = c
+        .send(Method::GET, "/api/jobs?namespace=gh-alice", None)
+        .await;
+    assert_eq!(forbidden.status().as_u16(), 403);
+    assert!(forbidden.headers().get("cache-control").is_none());
+
+    let op_resp = c.send(Method::GET, "/api/overview", Some("op-tok")).await;
+    assert_eq!(op_resp.status().as_u16(), 200);
+    assert!(op_resp.headers().get("cache-control").is_none());
+    let op_body: Value = op_resp.json().await.unwrap();
+    assert!(
+        op_body["control_plane"]
+            .get("recommended_poll_ms")
+            .is_none()
+    );
+    assert_eq!(op_body["queue"]["active"], 2);
+
+    let alice_resp = c.send(Method::GET, "/api/overview", Some("c-alice")).await;
+    assert_eq!(alice_resp.status().as_u16(), 200);
+    assert!(alice_resp.headers().get("cache-control").is_none());
+    let alice_body: Value = alice_resp.json().await.unwrap();
+    assert!(
+        alice_body["control_plane"]
+            .get("recommended_poll_ms")
+            .is_none()
+    );
+    assert_eq!(alice_body["queue"]["active"], 0);
+
+    for i in 0..80 {
+        let q_resp = c
+            .send(Method::GET, &format!("/api/jobs?q=burst{i}"), None)
+            .await;
+        assert_eq!(q_resp.status().as_u16(), 200);
+        let buster_resp = c.send(Method::GET, &format!("/api/jobs?_={i}"), None).await;
+        assert_eq!(buster_resp.status().as_u16(), 200);
+    }
+
+    let post_flood = c.json(Method::GET, "/api/overview", None).await;
+    assert_eq!(post_flood["refreshed_at_ms"], first_body["refreshed_at_ms"]);
+
+    let empty_cors_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let empty_cors_addr = empty_cors_listener.local_addr().unwrap();
+    let empty_cors_app = router(AppState {
+        router: anyserve_core::router::RuntimeRouter::single(runtime.clone()),
+        auth: Arc::new(AuthPolicy::new(
+            ["op-tok".to_string()],
+            ["w-op".to_string()],
+        )),
+        revocation_sync_ok: None,
+        allowed_origins: Arc::new(BTreeSet::new()),
+        mode: runtime_mode_summary(RuntimeMode::Memory),
+        control_plane: Arc::new(ControlPlaneStatic {
+            grpc_enabled: true,
+            grpc_listen: "127.0.0.1:50052".into(),
+            grpc_tls_enabled: false,
+            console_listen: empty_cors_addr.to_string(),
+            public_endpoint: None,
+            auth_portal_url: None,
+            public_demo_namespace: Some("demo-live".into()),
+        }),
+        settings: super::settings::SettingsStore::new(None),
+    });
+    let empty_cors_task = tokio::spawn(async move {
+        axum::serve(empty_cors_listener, empty_cors_app)
+            .await
+            .unwrap()
+    });
+    let empty_cors_resp = Client::new()
+        .get(format!("http://{empty_cors_addr}/api/overview"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(empty_cors_resp.status().as_u16(), 200);
+    assert_eq!(
+        empty_cors_resp.headers()["cache-control"],
+        "public, max-age=2"
+    );
+    assert_eq!(empty_cors_resp.headers()["vary"], "Authorization");
+    empty_cors_task.abort();
+
+    drop(c);
+    runtime.shutdown().await;
+}

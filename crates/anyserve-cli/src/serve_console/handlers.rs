@@ -1,6 +1,7 @@
-use std::collections::BTreeSet;
-use std::sync::Arc;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use anyserve_core::auth::{AuthPolicy, DEFAULT_NAMESPACE, Principal};
 use anyserve_core::error::{ErrorKind, RuntimeError};
@@ -8,11 +9,11 @@ use anyserve_core::http_ws_service::GRPC_CODE_HEADER;
 use anyserve_core::now_ms;
 use anyserve_core::router::RuntimeRouter;
 use anyserve_core::runtime::api::{JobQuery, JobScan, JobState};
-use axum::body::Body;
+use axum::body::{Body, Bytes, HttpBody, to_bytes};
 use axum::extract::{Extension, Path, Query, State};
 use axum::http::header::{
     ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_ALLOW_METHODS, ACCESS_CONTROL_ALLOW_ORIGIN,
-    ACCESS_CONTROL_EXPOSE_HEADERS, ORIGIN, VARY,
+    ACCESS_CONTROL_EXPOSE_HEADERS, CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE, ORIGIN, VARY,
 };
 use axum::http::{HeaderMap, HeaderValue, Method, Request, StatusCode};
 use axum::middleware::{self, Next};
@@ -35,6 +36,233 @@ use super::snapshot::{
 };
 use crate::serve_config::{InterfacePolicyDto, duration_ms, nonempty_trimmed};
 
+const PUBLIC_DEMO_RECOMMENDED_POLL_MS: u64 = 5_000;
+const PUBLIC_DEMO_CACHE_TTL: Duration = Duration::from_secs(2);
+const PUBLIC_DEMO_CACHE_MAX_ENTRIES: usize = 64;
+const PUBLIC_DEMO_CACHE_MAX_KEY_BYTES: usize = 512;
+const PUBLIC_DEMO_CACHE_MAX_BODY_BYTES: usize = 1024 * 1024;
+const PUBLIC_DEMO_CACHE_CONTROL: &str = "public, max-age=2";
+
+#[derive(Clone)]
+struct CachedPublicDemoResponse {
+    content_type: HeaderValue,
+    body: Bytes,
+    expires_at: Instant,
+}
+
+#[derive(Default)]
+struct PublicDemoCacheInner {
+    overview: Option<CachedPublicDemoResponse>,
+    workers: Option<CachedPublicDemoResponse>,
+    queries: HashMap<String, CachedPublicDemoResponse>,
+}
+
+#[derive(Clone, Default)]
+struct PublicDemoCache {
+    inner: Arc<Mutex<PublicDemoCacheInner>>,
+}
+
+enum PublicDemoCacheKey {
+    Overview,
+    Workers,
+    Query(String),
+}
+
+impl PublicDemoCache {
+    fn get(&self, key: &PublicDemoCacheKey, now: Instant) -> Option<CachedPublicDemoResponse> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = match key {
+            PublicDemoCacheKey::Overview => guard.overview.as_ref()?,
+            PublicDemoCacheKey::Workers => guard.workers.as_ref()?,
+            PublicDemoCacheKey::Query(k) => guard.queries.get(k)?,
+        };
+        (entry.expires_at > now).then(|| entry.clone())
+    }
+
+    fn insert(
+        &self,
+        key: PublicDemoCacheKey,
+        content_type: HeaderValue,
+        body: Bytes,
+        now: Instant,
+    ) {
+        let entry = CachedPublicDemoResponse {
+            content_type,
+            body,
+            expires_at: now + PUBLIC_DEMO_CACHE_TTL,
+        };
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        match key {
+            PublicDemoCacheKey::Overview => guard.overview = Some(entry),
+            PublicDemoCacheKey::Workers => guard.workers = Some(entry),
+            PublicDemoCacheKey::Query(k) => {
+                if guard.queries.len() >= PUBLIC_DEMO_CACHE_MAX_ENTRIES
+                    && !guard.queries.contains_key(&k)
+                {
+                    guard.queries.retain(|_, v| v.expires_at > now);
+                    if guard.queries.len() >= PUBLIC_DEMO_CACHE_MAX_ENTRIES {
+                        return;
+                    }
+                }
+                guard.queries.insert(k, entry);
+            }
+        }
+    }
+}
+
+fn is_public_demo_principal(principal: &Principal) -> bool {
+    principal
+        .subject
+        .starts_with(crate::serve_auth::PUBLIC_DEMO_SUBJECT_PREFIX)
+}
+
+fn has_only_allowed_query_params(query: Option<&str>, allowed: &[&str]) -> bool {
+    match query {
+        None | Some("") => true,
+        Some(raw) => raw.split('&').all(|pair| {
+            let key = pair.split('=').next().unwrap_or("");
+            allowed.contains(&key)
+        }),
+    }
+}
+
+fn public_demo_cache_key(uri: &axum::http::Uri) -> Option<PublicDemoCacheKey> {
+    let path = uri.path();
+    let query = uri.query();
+    if path == "/api/overview" && query.is_none() {
+        return Some(PublicDemoCacheKey::Overview);
+    }
+    if path == "/api/workers" && query.is_none() {
+        return Some(PublicDemoCacheKey::Workers);
+    }
+    let cacheable = match path {
+        "/api/jobs" => has_only_allowed_query_params(
+            query,
+            &[
+                "states",
+                "interface",
+                "namespace",
+                "worker",
+                "limit",
+                "offset",
+                "page_token",
+                "window_ms",
+                "from_ms",
+                "to_ms",
+                "buckets",
+            ],
+        ),
+        "/api/analytics/jobs" => has_only_allowed_query_params(
+            query,
+            &["source", "from_ms", "to_ms", "limit", "cursor", "namespace"],
+        ),
+        p if p.starts_with("/api/jobs/") && !p.ends_with("/cancel") => {
+            has_only_allowed_query_params(query, &["namespace"])
+        }
+        _ => false,
+    };
+    if !cacheable {
+        return None;
+    }
+    let pq = uri.path_and_query()?.as_str();
+    (pq.len() <= PUBLIC_DEMO_CACHE_MAX_KEY_BYTES).then(|| PublicDemoCacheKey::Query(pq.to_owned()))
+}
+
+fn merge_vary(headers: &mut HeaderMap, token: &'static str) {
+    let existing = headers
+        .get(VARY)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let Some(existing) = existing else {
+        headers.insert(VARY, HeaderValue::from_static(token));
+        return;
+    };
+    if existing
+        .split(',')
+        .any(|part| part.trim().eq_ignore_ascii_case(token))
+    {
+        return;
+    }
+    let combined = format!("{existing}, {token}");
+    if let Ok(value) = HeaderValue::from_str(&combined) {
+        headers.insert(VARY, value);
+    }
+}
+
+fn apply_public_demo_cache_headers(headers: &mut HeaderMap) {
+    headers.insert(
+        CACHE_CONTROL,
+        HeaderValue::from_static(PUBLIC_DEMO_CACHE_CONTROL),
+    );
+    merge_vary(headers, "Authorization");
+}
+
+async fn public_demo_cache_middleware(
+    State(cache): State<PublicDemoCache>,
+    request: Request<Body>,
+    next: Next,
+) -> Response {
+    let is_public_demo = request.method() == Method::GET
+        && request
+            .extensions()
+            .get::<Principal>()
+            .is_some_and(is_public_demo_principal);
+    if !is_public_demo {
+        return next.run(request).await;
+    }
+
+    let cache_key = public_demo_cache_key(request.uri());
+
+    if let Some(ref key) = cache_key
+        && let Some(hit) = cache.get(key, Instant::now())
+    {
+        let len = hit.body.len();
+        let mut response = (
+            StatusCode::OK,
+            [
+                (CONTENT_TYPE, hit.content_type),
+                (CONTENT_LENGTH, HeaderValue::from(len)),
+            ],
+            Body::from(hit.body),
+        )
+            .into_response();
+        apply_public_demo_cache_headers(response.headers_mut());
+        return response;
+    }
+
+    let mut response = next.run(request).await;
+    if response.status() != StatusCode::OK {
+        return response;
+    }
+
+    apply_public_demo_cache_headers(response.headers_mut());
+
+    let Some(key) = cache_key else {
+        return response;
+    };
+    let within_limit = response
+        .body()
+        .size_hint()
+        .exact()
+        .is_some_and(|len| len <= PUBLIC_DEMO_CACHE_MAX_BODY_BYTES as u64);
+    if !within_limit {
+        return response;
+    }
+
+    let (parts, body) = response.into_parts();
+    let Ok(bytes) = to_bytes(body, PUBLIC_DEMO_CACHE_MAX_BODY_BYTES).await else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    let content_type = parts
+        .headers
+        .get(CONTENT_TYPE)
+        .cloned()
+        .unwrap_or_else(|| HeaderValue::from_static("application/json"));
+    cache.insert(key, content_type, bytes.clone(), Instant::now());
+    Response::from_parts(parts, Body::from(bytes))
+}
+
 pub(crate) fn router(state: AppState) -> Router {
     let auth = Arc::clone(&state.auth);
     let console_auth = crate::serve_auth::ConsoleAuthState {
@@ -45,6 +273,7 @@ pub(crate) fn router(state: AppState) -> Router {
             .as_deref()
             .map(Arc::<str>::from),
     };
+    let public_demo_cache = PublicDemoCache::default();
     let allowed_origins = Arc::clone(&state.allowed_origins);
     let http_ws =
         anyserve_core::http_ws_service::router_from_router(state.router.clone(), Arc::clone(&auth));
@@ -65,6 +294,10 @@ pub(crate) fn router(state: AppState) -> Router {
         .route("/api/settings", get(get_settings).put(update_settings))
         .route("/api/settings/reset", post(reset_settings))
         .with_state(state)
+        .layer(middleware::from_fn_with_state(
+            public_demo_cache,
+            public_demo_cache_middleware,
+        ))
         .layer(middleware::from_fn_with_state(
             console_auth,
             crate::serve_auth::require_client_token,
@@ -258,12 +491,11 @@ async fn overview(
         })
         .collect();
 
+    let is_public_demo = is_public_demo_principal(&principal);
     let scope = state.auth.is_enabled().then(|| ConsoleScopeSummary {
         is_operator: principal.is_operator,
         namespace: principal.namespace.clone(),
-        read_only: principal
-            .subject
-            .starts_with(crate::serve_auth::PUBLIC_DEMO_SUBJECT_PREFIX),
+        read_only: is_public_demo,
         subject: principal.subject.clone(),
     });
     let budgets = if principal.is_operator {
@@ -321,7 +553,7 @@ async fn overview(
             heartbeat_interval_ms: duration_ms(live.heartbeat_interval),
             heartbeat_timeout_ms: duration_ms(live.heartbeat_timeout),
             reconnect_grace_ms: live.reconnect_grace.map(duration_ms),
-            recommended_poll_ms: None,
+            recommended_poll_ms: is_public_demo.then_some(PUBLIC_DEMO_RECOMMENDED_POLL_MS),
         },
         scope,
         budgets,
@@ -714,7 +946,7 @@ async fn cors_middleware(
     };
 
     let headers = response.headers_mut();
-    headers.insert(VARY, HeaderValue::from_static("Origin"));
+    merge_vary(headers, "Origin");
     if let Some(origin) = allowed_origin {
         headers.insert(ACCESS_CONTROL_ALLOW_ORIGIN, origin);
         if is_preflight {
