@@ -1,6 +1,7 @@
 //! In-memory execution state. Only `machine.rs` and `worker.rs` mutate it, and
 //! always under the single runtime lock.
 
+use std::borrow::Cow;
 use std::cmp::Reverse;
 use std::collections::{BTreeSet, BinaryHeap, Bound, VecDeque};
 use std::sync::Arc;
@@ -25,6 +26,82 @@ pub(crate) const DEFAULT_FAIRNESS_KEY: &str = "_default";
 
 pub(crate) type JobWaiter = oneshot::Sender<Result<JobView, RuntimeError>>;
 pub(crate) type FinishWaiter = oneshot::Sender<Result<FinishStatus, RuntimeError>>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LeaseDigest {
+    Computed([u8; 32]),
+    DeferredJobOutcome,
+}
+
+pub(crate) fn namespace_cow(namespace: &str) -> Cow<'static, str> {
+    if namespace == crate::auth::DEFAULT_NAMESPACE {
+        Cow::Borrowed(crate::auth::DEFAULT_NAMESPACE)
+    } else {
+        Cow::Owned(namespace.to_owned())
+    }
+}
+
+pub(crate) struct OneOrMany<T> {
+    first: Option<T>,
+    rest: Vec<T>,
+}
+
+impl<T> Default for OneOrMany<T> {
+    fn default() -> Self {
+        Self {
+            first: None,
+            rest: Vec::new(),
+        }
+    }
+}
+
+impl<T> OneOrMany<T> {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.first.is_none()
+    }
+
+    pub(crate) fn push(&mut self, item: T) {
+        if self.first.is_none() {
+            self.first = Some(item);
+        } else {
+            self.rest.push(item);
+        }
+    }
+}
+
+pub(crate) struct OneOrManyIter<T> {
+    first: Option<T>,
+    rest: std::vec::IntoIter<T>,
+}
+
+impl<T> Iterator for OneOrManyIter<T> {
+    type Item = T;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if let Some(item) = self.first.take() {
+            return Some(item);
+        }
+        self.rest.next()
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let first = usize::from(self.first.is_some());
+        let (lo, hi) = self.rest.size_hint();
+        (lo + first, hi.map(|h| h + first))
+    }
+}
+
+impl<T> IntoIterator for OneOrMany<T> {
+    type Item = T;
+    type IntoIter = OneOrManyIter<T>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        OneOrManyIter {
+            first: self.first,
+            rest: self.rest.into_iter(),
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum FinishStatus {
@@ -283,7 +360,7 @@ pub(crate) struct State {
     /// sessions end so operators can inspect offline workers and historical jobs.
     pub workers: AHashMap<(Arc<str>, Arc<str>), WorkerRecord>,
     pub leases: AHashMap<Arc<str>, Lease>,
-    pub finished_leases: AHashMap<Arc<str>, (Arc<str>, [u8; 32])>,
+    pub finished_leases: AHashMap<Arc<str>, (Arc<str>, LeaseDigest)>,
     pub terminal_order: VecDeque<(u64, Arc<str>)>,
     pub rng: u64,
     pub connection_seq: u64,
@@ -697,14 +774,14 @@ pub(crate) struct DeferredSend {
 
 #[derive(Default)]
 pub(crate) struct Released {
-    pub jobs: Vec<Job>,
+    pub jobs: OneOrMany<Job>,
     pub events: Vec<VecDeque<LogEntry>>,
-    pub payloads: Vec<Arc<JobPayload>>,
+    pub payloads: OneOrMany<Arc<JobPayload>>,
     pub outputs: Vec<Vec<Object>>,
     pub index_trees: Vec<DroppedIndexTrees>,
-    pub timer_ops: Vec<TimerOp>,
-    pub sends: Vec<DeferredSend>,
-    pub wakers: Vec<PendingWakers>,
+    pub timer_ops: OneOrMany<TimerOp>,
+    pub sends: OneOrMany<DeferredSend>,
+    pub wakers: OneOrMany<PendingWakers>,
     pub consumed_notifies: Vec<Arc<JobLog>>,
 }
 
@@ -751,7 +828,7 @@ pub(crate) struct TerminalPlan {
     pub release_lease: Option<Arc<str>>,
     /// Lease to cancel at the worker; its reservation ends on acknowledgement.
     pub cancel_lease: Option<(Arc<str>, String)>,
-    pub finished: Option<(Arc<str>, [u8; 32])>,
+    pub finished: Option<(Arc<str>, LeaseDigest)>,
     /// Worker-measured monotonic handler execution time, when reported.
     pub handler_duration_ms: Option<u64>,
     /// Phase the job was in when the plan was made; `finish_job_locked` sets
@@ -903,7 +980,7 @@ pub(crate) struct Job {
     /// Internal scoped storage ID (`encode_scoped_id(namespace, raw_id)`).
     pub id: Arc<str>,
     pub raw_id: Arc<str>,
-    pub namespace: String,
+    pub namespace: Cow<'static, str>,
     pub meta: Arc<JobMeta>,
     pub payload: Option<Arc<JobPayload>>,
     pub durability: Durability,
@@ -958,7 +1035,7 @@ pub(crate) struct Job {
 pub(crate) struct JobInit {
     pub id: Arc<str>,
     pub raw_id: Arc<str>,
-    pub namespace: String,
+    pub namespace: Cow<'static, str>,
     pub meta: Arc<JobMeta>,
     pub payload: Option<Arc<JobPayload>>,
     pub durability: Durability,
@@ -1070,7 +1147,7 @@ impl Job {
     pub(crate) fn view(&self, include_outputs: bool) -> JobView {
         JobView {
             job_id: self.raw_id.to_string(),
-            namespace: self.namespace.clone(),
+            namespace: self.namespace.as_ref().to_owned(),
             state: self.state(),
             durability: self.durability,
             interface: self.meta.demand.interface.clone(),
@@ -1127,7 +1204,7 @@ pub(crate) struct Session {
     pub assigned_since_report: u32,
     /// Leases holding this session's capacity; change only through
     /// `attach` / `detach` so `reserved` stays their sum.
-    pub active: BTreeSet<Arc<str>>,
+    pub active: AHashSet<Arc<str>>,
     /// Capacity reserved by `active`, kept incrementally so dispatch does not
     /// walk the leases.
     pub reserved: Capacity,

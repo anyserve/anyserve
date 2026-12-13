@@ -8,16 +8,14 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use ahash::AHashSet;
 use anyhow::{Context, Result, anyhow};
 use libsqlite3_sys as ffi;
 use parking_lot::{Condvar, Mutex};
 use tokio::sync::{Notify, oneshot};
 
 use super::{
-    AcceptRecord, AttemptStartRecord, BatchMetrics, CommitOutcome, JournalOp, OpBatchKey,
-    ROLE_INPUT, ROLE_OUTPUT, ROLE_PARAMS, StoredSpecRef, TerminalRecord, finish_batch,
-    op_batch_key, state_text,
+    AcceptRecord, AttemptStartRecord, BatchKeyIndex, BatchMetrics, CommitOutcome, JournalOp,
+    ROLE_INPUT, ROLE_OUTPUT, ROLE_PARAMS, StoredSpecRef, TerminalRecord, finish_batch, state_text,
 };
 use crate::error::RuntimeError;
 use crate::runtime::api::{Object, WorkerRecord};
@@ -629,7 +627,7 @@ impl WriterConn {
             c"PRAGMA synchronous = NORMAL;"
         })
         .map_err(|e| anyhow!("configure SQLite synchronous: {e}"))?;
-        db.exec(c"PRAGMA cache_size = -8192;")
+        db.exec(c"PRAGMA cache_size = -32768;")
             .map_err(|e| anyhow!("configure SQLite cache_size: {e}"))?;
         db.exec(c"PRAGMA temp_store = MEMORY;")
             .map_err(|e| anyhow!("configure SQLite temp_store: {e}"))?;
@@ -1241,7 +1239,7 @@ fn pop_compatible_ops(
     items: &mut VecDeque<WriterCommand>,
     ops: &mut Vec<JournalOp>,
     replies: &mut Vec<oneshot::Sender<CommitOutcome>>,
-    seen_keys: &mut AHashSet<OpBatchKey>,
+    seen_keys: &mut BatchKeyIndex,
     max_batch: usize,
 ) -> bool {
     while ops.len() < max_batch {
@@ -1251,11 +1249,8 @@ fn pop_compatible_ops(
         let WriterCommand::Op { op, .. } = front else {
             return true;
         };
-        if let Some(key) = op_batch_key(op) {
-            if seen_keys.contains(&key) {
-                return true;
-            }
-            seen_keys.insert(key);
+        if !seen_keys.try_admit(ops, op) {
+            return true;
         }
         let Some(WriterCommand::Op { op, reply }) = items.pop_front() else {
             unreachable!()
@@ -1283,7 +1278,7 @@ fn writer_loop(
     let mut ops: Vec<JournalOp> = Vec::with_capacity(max_batch);
     let mut replies: Vec<oneshot::Sender<CommitOutcome>> = Vec::with_capacity(max_batch);
     let mut prepared_buf: Vec<PreparedOp> = Vec::with_capacity(max_batch);
-    let mut seen_keys: AHashSet<OpBatchKey> = AHashSet::with_capacity(max_batch);
+    let mut seen_keys = BatchKeyIndex::with_capacity(max_batch);
     let mut prev_batch_size = 0usize;
     let mut last_commit_done: Option<Instant> = None;
     let mut ops_since_checkpoint = 0u64;
@@ -1303,9 +1298,6 @@ fn writer_loop(
                 None => break,
                 Some(WriterCommand::Op { op, reply }) => {
                     seen_keys.clear();
-                    if let Some(key) = op_batch_key(&op) {
-                        seen_keys.insert(key);
-                    }
                     ops.push(op);
                     replies.push(reply);
                     let mut blocked = pop_compatible_ops(
@@ -1380,9 +1372,6 @@ fn writer_loop(
                         match item {
                             WriterCommand::Op { op, reply } => {
                                 seen_keys.clear();
-                                if let Some(key) = op_batch_key(&op) {
-                                    seen_keys.insert(key);
-                                }
                                 ops.push(op);
                                 replies.push(reply);
                                 let _ = pop_compatible_ops(

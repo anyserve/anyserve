@@ -24,7 +24,8 @@ use super::identity::{decode_scoped_id, hex};
 use super::input::InputLog;
 use super::state::{
     Attempt, AttemptStream, DeferredAssign, DeferredControlMsg, DeferredSend, FinishStatus, Job,
-    JobInit, JobMeta, JobPayload, JobWaiter, Lease, Phase, QueueKey, Session, State, TerminalPlan,
+    JobInit, JobMeta, JobPayload, JobWaiter, Lease, LeaseDigest, OneOrMany, Phase, QueueKey,
+    Session, State, TerminalPlan, namespace_cow,
 };
 use super::{Inner, JournalStatus, TimerKey};
 use crate::error::RuntimeError;
@@ -48,6 +49,8 @@ pub(crate) fn ms(duration: Duration) -> u64 {
 
 struct FastUuidRng {
     s: [u64; 4],
+    last_ms: u64,
+    seq: u16,
 }
 
 impl FastUuidRng {
@@ -68,7 +71,11 @@ impl FastUuidRng {
                 0x5DEE_CE66_D1CE_4E5B,
             ];
         }
-        Self { s }
+        Self {
+            s,
+            last_ms: 0,
+            seq: 0,
+        }
     }
 
     #[inline]
@@ -88,13 +95,24 @@ impl FastUuidRng {
     }
 
     #[inline]
-    fn next_uuid_buf(&mut self) -> [u8; 36] {
+    fn next_uuid_buf_at(&mut self, now_ms: u64) -> [u8; 36] {
         const HEX: &[u8; 16] = b"0123456789abcdef";
         const POS: [usize; 16] = [0, 2, 4, 6, 9, 11, 14, 16, 19, 21, 24, 26, 28, 30, 32, 34];
+        let ms = now_ms & 0x0000_FFFF_FFFF_FFFF;
+        if ms > self.last_ms {
+            self.last_ms = ms;
+            self.seq = (self.next_u64() & 0x03ff) as u16;
+        } else {
+            self.seq = (self.seq + 1) & 0x0fff;
+            if self.seq == 0 {
+                self.last_ms = (self.last_ms + 1) & 0x0000_FFFF_FFFF_FFFF;
+            }
+        }
         let mut bytes = [0u8; 16];
-        bytes[0..8].copy_from_slice(&self.next_u64().to_le_bytes());
+        bytes[0..6].copy_from_slice(&self.last_ms.to_be_bytes()[2..8]);
+        bytes[6] = 0x70 | ((self.seq >> 8) as u8 & 0x0f);
+        bytes[7] = (self.seq & 0xff) as u8;
         bytes[8..16].copy_from_slice(&self.next_u64().to_le_bytes());
-        bytes[6] = (bytes[6] & 0x0f) | 0x40;
         bytes[8] = (bytes[8] & 0x3f) | 0x80;
         let mut out = [b'-'; 36];
         for (i, &byte) in bytes.iter().enumerate() {
@@ -110,24 +128,34 @@ thread_local! {
     static FAST_UUID_RNG: RefCell<FastUuidRng> = RefCell::new(FastUuidRng::seeded());
 }
 
-fn with_uuid_str<R>(f: impl FnOnce(&str) -> R) -> R {
-    let buf = FAST_UUID_RNG.with(|rng| rng.borrow_mut().next_uuid_buf());
+fn with_uuid_str_at<R>(now_ms: u64, f: impl FnOnce(&str) -> R) -> R {
+    let buf = FAST_UUID_RNG.with(|rng| rng.borrow_mut().next_uuid_buf_at(now_ms));
     let s = std::str::from_utf8(&buf).expect("UUID hex bytes are ASCII");
     f(s)
 }
 
 pub(crate) fn new_id() -> String {
-    with_uuid_str(str::to_owned)
+    with_uuid_str_at(crate::now_ms(), str::to_owned)
 }
 
 pub(crate) fn new_id_arc() -> Arc<str> {
-    with_uuid_str(|s| Arc::from(s))
+    new_id_arc_at(crate::now_ms())
+}
+
+pub(crate) fn new_id_arc_at(now_ms: u64) -> Arc<str> {
+    with_uuid_str_at(now_ms, |s| Arc::from(s))
 }
 
 pub(crate) fn new_lease_id(inner: &Inner) -> Arc<str> {
+    new_lease_id_at(inner, crate::now_ms())
+}
+
+pub(crate) fn new_lease_id_at(inner: &Inner, now_ms: u64) -> Arc<str> {
     match inner.postgres_config().filter(|pg| pg.shard_count > 1) {
-        Some(postgres) => with_uuid_str(|raw| Arc::from(encode_lease_id(postgres.shard_id, raw))),
-        None => new_id_arc(),
+        Some(postgres) => with_uuid_str_at(now_ms, |raw| {
+            Arc::from(encode_lease_id(postgres.shard_id, raw))
+        }),
+        None => new_id_arc_at(now_ms),
     }
 }
 
@@ -541,7 +569,7 @@ impl Inner {
         now: u64,
     ) {
         let (namespace, raw_id_str) = decode_scoped_id(&job_id);
-        let namespace = namespace.to_string();
+        let namespace = namespace_cow(namespace);
         let raw_id = if job_id.as_ref() == raw_id_str {
             Arc::clone(&job_id)
         } else {
@@ -1094,7 +1122,7 @@ impl Inner {
         };
         let priority_cap = self.config.priority_levels.saturating_sub(1);
         let priority = job.meta.policy.priority.min(priority_cap);
-        let namespace = job.namespace.as_str();
+        let namespace = job.namespace.as_ref();
         let interface = job.meta.demand.interface.as_str();
         // Field access (not `State::queue_mut`) keeps `st.queues` disjoint from the `st.jobs` borrow.
         let Some(queue) = st
@@ -1376,7 +1404,7 @@ impl Inner {
         let mut job = Job::new(JobInit {
             id: Arc::clone(&scoped_id),
             raw_id,
-            namespace: namespace.to_string(),
+            namespace: namespace_cow(namespace),
             meta: Arc::clone(&meta),
             payload,
             durability: Durability::Ephemeral,
@@ -1729,7 +1757,7 @@ impl Inner {
         }
     }
 
-    pub(crate) fn flush_deferred_sends(&self, sends: Vec<DeferredSend>) {
+    pub(crate) fn flush_deferred_sends(&self, sends: OneOrMany<DeferredSend>) {
         for send in sends {
             let msg = match send.msg {
                 DeferredControlMsg::Assign(assign) => {
@@ -1978,7 +2006,8 @@ impl Inner {
                     .expect("job")
                     .finished_leases
                     .push(Arc::clone(&lease));
-                st.finished_leases.insert(lease, (job_arc_id, digest));
+                st.finished_leases
+                    .insert(lease, (job_arc_id, LeaseDigest::Computed(digest)));
             }
             self.end_lease_locked(st, &lease_id, lease_end, now);
             self.enqueue_locked(st, job_id, now);
@@ -2017,7 +2046,7 @@ impl Inner {
             TerminalPlan {
                 release_lease,
                 cancel_lease,
-                finished: receipt,
+                finished: receipt.map(|(lease, digest)| (lease, LeaseDigest::Computed(digest))),
                 ..TerminalPlan::new(JobState::Failed, Some(error))
             },
             now,
@@ -2138,7 +2167,12 @@ impl Inner {
                 .map(|a| a.worker_id.to_string())
                 .or_else(|| job.last_worker_id.as_deref().map(str::to_owned)),
             winning_lease_id: plan.finished.as_ref().map(|(lease, _)| lease.to_string()),
-            outcome_digest: plan.finished.as_ref().map(|(_, digest)| hex(digest)),
+            outcome_digest: plan.finished.as_ref().map(|(_, digest)| match digest {
+                LeaseDigest::Computed(bytes) => hex(bytes),
+                LeaseDigest::DeferredJobOutcome => {
+                    unreachable!("durable terminal commits always compute their outcome digest")
+                }
+            }),
             at_ms: now,
         }));
         let id = Arc::clone(&job.id);
@@ -2408,7 +2442,7 @@ impl Inner {
     ) {
         let job_id: Arc<str> = Arc::from(stored.job_id);
         let (namespace, raw_id_str) = decode_scoped_id(&job_id);
-        let namespace = namespace.to_string();
+        let namespace = namespace_cow(namespace);
         let raw_id = if job_id.as_ref() == raw_id_str {
             Arc::clone(&job_id)
         } else {
@@ -2769,14 +2803,55 @@ mod tests {
     use super::*;
 
     #[test]
-    fn fast_uuid_generator_produces_valid_unique_v4_uuids() {
+    fn fast_uuid_generator_produces_valid_unique_monotonic_v7_uuids() {
         let mut seen = AHashSet::new();
+        let mut prev: Option<String> = None;
         for _ in 0..1_000 {
             let id = new_id();
             let parsed = Uuid::parse_str(&id).expect("valid UUID");
-            assert_eq!(parsed.get_version(), Some(uuid::Version::Random));
+            assert_eq!(parsed.get_version(), Some(uuid::Version::SortRand));
             assert_eq!(parsed.get_variant(), uuid::Variant::RFC4122);
+            if let Some(prev_id) = &prev {
+                assert!(id > *prev_id, "UUIDv7 must be monotonically increasing");
+            }
+            prev = Some(id.clone());
             assert!(seen.insert(id), "duplicate UUID generated");
         }
+
+        let mut rng = FastUuidRng::seeded();
+        let mut rng_seen = AHashSet::new();
+        let mut prev_buf: Option<String> = None;
+        let base_ms = 1_700_000_000_000u64;
+        for _ in 0..5_000 {
+            let buf = rng.next_uuid_buf_at(base_ms);
+            let id = std::str::from_utf8(&buf).expect("ASCII").to_owned();
+            let parsed = Uuid::parse_str(&id).expect("valid UUID");
+            assert_eq!(parsed.get_version(), Some(uuid::Version::SortRand));
+            assert_eq!(parsed.get_variant(), uuid::Variant::RFC4122);
+            if let Some(prev_id) = &prev_buf {
+                assert!(id > *prev_id, "same-ms UUIDv7 must stay strictly ordered");
+            }
+            prev_buf = Some(id.clone());
+            assert!(rng_seen.insert(id), "duplicate same-ms UUID generated");
+        }
+        for ts in [base_ms - 5, base_ms + 1, base_ms + 10, base_ms + 1_000] {
+            let buf = rng.next_uuid_buf_at(ts);
+            let id = std::str::from_utf8(&buf).expect("ASCII").to_owned();
+            let parsed = Uuid::parse_str(&id).expect("valid UUID");
+            assert_eq!(parsed.get_version(), Some(uuid::Version::SortRand));
+            assert_eq!(parsed.get_variant(), uuid::Variant::RFC4122);
+            if let Some(prev_id) = &prev_buf {
+                assert!(id > *prev_id, "UUIDv7 must stay ordered across ms changes");
+            }
+            prev_buf = Some(id.clone());
+            assert!(rng_seen.insert(id), "duplicate UUID generated");
+        }
+
+        let now = crate::now_ms();
+        let a = new_id_arc_at(now);
+        let b = new_id_arc_at(now);
+        let c = new_id_arc_at(now + 1);
+        assert!(b > a);
+        assert!(c > b);
     }
 }

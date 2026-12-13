@@ -728,6 +728,7 @@ async fn handle_worker_attempt(
         crate::runtime::worker::AttemptLink::Live {
             lease_id,
             resume_from,
+            ephemeral,
             inputs,
             stream,
         } => {
@@ -743,6 +744,7 @@ async fn handle_worker_attempt(
                 crate::runtime::worker::AttemptLink::Live {
                     lease_id,
                     resume_from,
+                    ephemeral,
                     inputs: None,
                     stream,
                 },

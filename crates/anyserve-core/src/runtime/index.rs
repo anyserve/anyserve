@@ -178,7 +178,7 @@ impl JobIndex {
             let state = slot(job.state());
             let ns = self
                 .namespaces
-                .get_mut(&job.namespace)
+                .get_mut(job.namespace.as_ref())
                 .expect("namespace tracked in counts");
             ns.created.insert(
                 IndexedKey(job.created_at_ms, Arc::clone(&job.raw_id)),
@@ -252,10 +252,12 @@ impl JobIndex {
         self.counts[state] += 1;
         let active = self.index_active;
         let pending = {
-            let ns = if let Some(ns) = self.namespaces.get_mut(&job.namespace) {
+            let ns = if let Some(ns) = self.namespaces.get_mut(job.namespace.as_ref()) {
                 ns
             } else {
-                self.namespaces.entry(job.namespace.clone()).or_default()
+                self.namespaces
+                    .entry(job.namespace.as_ref().to_owned())
+                    .or_default()
             };
             ns.counts[state] += 1;
             if active {
@@ -302,7 +304,7 @@ impl JobIndex {
             self.counts[next_slot] += 1;
         }
         let pending = {
-            let Some(ns) = self.namespaces.get_mut(&job.namespace) else {
+            let Some(ns) = self.namespaces.get_mut(job.namespace.as_ref()) else {
                 return;
             };
             if prev_slot != next_slot {
@@ -352,7 +354,7 @@ impl JobIndex {
         let active = self.index_active;
         let name = &job.meta.demand.interface;
         let (prune_ns, pending) = {
-            let Some(ns) = self.namespaces.get_mut(&job.namespace) else {
+            let Some(ns) = self.namespaces.get_mut(job.namespace.as_ref()) else {
                 return;
             };
             ns.counts[state] = ns.counts[state].saturating_sub(1);
@@ -380,7 +382,7 @@ impl JobIndex {
             self.sync_pending_namespace(&job.namespace, pending);
         }
         if prune_ns {
-            self.namespaces.remove(&job.namespace);
+            self.namespaces.remove(job.namespace.as_ref());
         }
     }
 
@@ -771,7 +773,7 @@ pub(crate) fn assert_matches_jobs(st: &mut super::state::State) {
         for job in st.jobs.values() {
             if !job.is_terminal() {
                 *expected_pending_namespaces
-                    .entry(job.namespace.clone())
+                    .entry(job.namespace.as_ref().to_owned())
                     .or_default() += 1;
             }
         }

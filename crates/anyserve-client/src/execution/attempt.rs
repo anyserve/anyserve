@@ -2,15 +2,17 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::time::Duration;
 
 use bytes::Bytes;
+use tokio::sync::mpsc;
 use tokio::time::Instant;
 use tonic::Status;
 
-use super::{AttemptClient, AttemptLink, JitteredBackoff, v2};
+use super::{AttemptClient, AttemptLink, JitteredBackoff, RpcStream, v2};
 
 /// One attempt's ordered data path with a byte window shared by frames/results.
 /// The control session runs independently while this object waits on a slow reader.
 pub struct Attempt {
-    link: AttemptLink,
+    send: Option<mpsc::Sender<v2::AttemptUp>>,
+    events: RpcStream<v2::AttemptDown>,
     heartbeat_timeout: Duration,
     chunk_bytes: usize,
     window_bytes: usize,
@@ -424,12 +426,13 @@ impl Attempt {
         if limits.max_chunk_bytes == 0 || limits.attempt_window_bytes < limits.max_chunk_bytes {
             return Err(Status::invalid_argument("invalid attempt byte window"));
         }
-        let link = client
+        let AttemptLink { send, events } = client
             .open(assignment.lease_id.clone(), assignment.generation, 0)
             .await?;
         let via_attempt = assignment.inputs_via_attempt;
         let mut attempt = Self {
-            link,
+            send: Some(send),
+            events,
             heartbeat_timeout,
             chunk_bytes: limits.max_chunk_bytes as usize,
             window_bytes: limits.attempt_window_bytes as usize,
@@ -535,16 +538,39 @@ impl Attempt {
             ));
         }
         let overhead = 64
-            + metadata
-                .iter()
-                .map(|(key, value)| key.len() + value.len())
-                .sum::<usize>();
+            + if metadata.is_empty() {
+                0
+            } else {
+                metadata
+                    .iter()
+                    .map(|(key, value)| key.len() + value.len())
+                    .sum::<usize>()
+            };
         let payload = self
             .window_bytes
             .checked_sub(overhead)
             .filter(|size| *size > 0)
             .ok_or_else(|| Status::resource_exhausted("frame metadata exceeds the attempt window"))?
             .min(self.chunk_bytes);
+        if self.unacked.capacity() == 0 {
+            self.unacked.reserve(32);
+        }
+        if data.len() <= payload {
+            let charged = data.len() + overhead;
+            self.reserve(charged).await?;
+            let sequence = self.next_sequence;
+            self.send(v2::attempt_up::Msg::Frame(v2::Frame {
+                sequence,
+                data,
+                metadata,
+                progress,
+            }))
+            .await?;
+            self.unacked.push_back((sequence, charged));
+            self.frame_bytes += charged;
+            self.next_sequence += 1;
+            return Ok(());
+        }
         let chunks = data.len().div_ceil(payload).max(1);
         for index in 0..chunks {
             let start = index * payload;
@@ -740,6 +766,18 @@ impl Attempt {
                     uri,
                 }))
                 .await?;
+            } else if data.len() <= self.chunk_bytes {
+                let len = data.len();
+                self.reserve(len).await?;
+                self.send(v2::attempt_up::Msg::Result(v2::ResultChunk {
+                    index: index as u32,
+                    data,
+                    last: true,
+                    metadata: object.metadata.clone(),
+                    uri: String::new(),
+                }))
+                .await?;
+                self.result_sent += len as u64;
             } else {
                 let mut offset = 0;
                 while offset < data.len() {
@@ -770,9 +808,13 @@ impl Attempt {
             handler_duration_ms,
         }))
         .await?;
+        self.send.take();
         loop {
             match self.receive().await? {
                 v2::attempt_down::Msg::Finished(message) => {
+                    if matches!(self.events, RpcStream::Grpc(_)) {
+                        let _ = self.events.message().await;
+                    }
                     return match v2::attempt_finished::Status::try_from(message.status) {
                         Ok(v2::attempt_finished::Status::Committed) => Ok(()),
                         _ => Err(finish_status(message)),
@@ -900,16 +942,16 @@ impl Attempt {
     }
 
     async fn send(&mut self, message: v2::attempt_up::Msg) -> Result<(), Status> {
-        self.link
-            .send
-            .send(v2::AttemptUp { msg: Some(message) })
+        let Some(send) = self.send.as_ref() else {
+            return Err(Status::unavailable("attempt upload closed"));
+        };
+        send.send(v2::AttemptUp { msg: Some(message) })
             .await
             .map_err(|_| Status::unavailable("attempt upload closed"))
     }
 
     async fn receive(&mut self) -> Result<v2::attempt_down::Msg, Status> {
-        self.link
-            .events
+        self.events
             .message()
             .await?
             .and_then(|message| message.msg)
@@ -1188,5 +1230,119 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 3);
         assert!(attempt.pending_input.is_empty());
         assert_eq!(attempt.pending_input_bytes, 0);
+    }
+
+    #[tokio::test]
+    async fn finish_half_closes_upload_and_drains_grpc_trailer() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+        use tokio_stream::wrappers::{ReceiverStream, TcpListenerStream};
+
+        struct HalfCloseWorker {
+            saw_half_close: Arc<AtomicBool>,
+            trailer_sent: Arc<AtomicBool>,
+        }
+
+        #[tonic::async_trait]
+        impl v2::worker_server::Worker for HalfCloseWorker {
+            type SessionStream = ReceiverStream<Result<v2::ServerMessage, Status>>;
+            type AttemptStream = ReceiverStream<Result<v2::AttemptDown, Status>>;
+
+            async fn session(
+                &self,
+                _: tonic::Request<tonic::Streaming<v2::WorkerMessage>>,
+            ) -> Result<tonic::Response<Self::SessionStream>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+
+            async fn attempt(
+                &self,
+                request: tonic::Request<tonic::Streaming<v2::AttemptUp>>,
+            ) -> Result<tonic::Response<Self::AttemptStream>, Status> {
+                let mut inbound = request.into_inner();
+                let saw_half_close = Arc::clone(&self.saw_half_close);
+                let trailer_sent = Arc::clone(&self.trailer_sent);
+                let (tx, rx) = mpsc::channel(4);
+                tokio::spawn(async move {
+                    let _ = inbound.message().await;
+                    let _ = tx
+                        .send(Ok(v2::AttemptDown {
+                            msg: Some(v2::attempt_down::Msg::Opened(v2::AttemptOpened {
+                                resume_from_sequence: 0,
+                                terminal_replay: false,
+                            })),
+                        }))
+                        .await;
+                    while let Ok(Some(msg)) = inbound.message().await {
+                        if matches!(msg.msg, Some(v2::attempt_up::Msg::Finish(_))) {
+                            let eof =
+                                tokio::time::timeout(Duration::from_secs(1), inbound.message())
+                                    .await
+                                    .expect("upload should half-close immediately after Finish")
+                                    .unwrap();
+                            if eof.is_none() {
+                                saw_half_close.store(true, Ordering::SeqCst);
+                            }
+                            let _ = tx
+                                .send(Ok(v2::AttemptDown {
+                                    msg: Some(v2::attempt_down::Msg::Finished(
+                                        v2::AttemptFinished {
+                                            status: v2::attempt_finished::Status::Committed as i32,
+                                            reason: String::new(),
+                                        },
+                                    )),
+                                }))
+                                .await;
+                            tokio::time::sleep(Duration::from_millis(30)).await;
+                            trailer_sent.store(true, Ordering::SeqCst);
+                            drop(tx);
+                            break;
+                        }
+                    }
+                });
+                Ok(tonic::Response::new(ReceiverStream::new(rx)))
+            }
+        }
+
+        let saw_half_close = Arc::new(AtomicBool::new(false));
+        let trailer_sent = Arc::new(AtomicBool::new(false));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let service = HalfCloseWorker {
+            saw_half_close: Arc::clone(&saw_half_close),
+            trailer_sent: Arc::clone(&trailer_sent),
+        };
+        let task = tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(v2::worker_server::WorkerServer::new(service))
+                .serve_with_incoming(TcpListenerStream::new(listener))
+                .await
+                .unwrap();
+        });
+        let mut client = AttemptClient::connect(&endpoint, None).await.unwrap();
+        let assignment = v2::Assign::default();
+        let limits = v2::Limits {
+            max_chunk_bytes: 1024,
+            attempt_window_bytes: 4096,
+            ..Default::default()
+        };
+        let mut attempt = Attempt::open(&mut client, &assignment, &limits, Duration::from_secs(1))
+            .await
+            .unwrap();
+        attempt
+            .finish(&[], v2::finish::Outcome::Succeeded(v2::Succeeded {}))
+            .await
+            .unwrap();
+        assert!(
+            saw_half_close.load(Ordering::SeqCst),
+            "server did not observe upload EOF immediately after Finish"
+        );
+        assert!(
+            trailer_sent.load(Ordering::SeqCst),
+            "Attempt::finish returned before gRPC response trailer EOF"
+        );
+        task.abort();
     }
 }
