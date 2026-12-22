@@ -1,0 +1,91 @@
+WEBVTT
+
+1
+00:00:00.180 --> 00:00:05.820
+Your app is waiting. A GPU you own is idle.
+AnyServe connects them.
+
+2
+00:00:06.180 --> 00:00:11.820
+Your workers dial out to AnyServe.
+They need no open inbound ports.
+
+3
+00:00:12.180 --> 00:00:17.820
+Connect an existing chat app to a
+model running on vLLM or Ollama.
+
+4
+00:00:18.180 --> 00:00:23.820
+An embedding worker turns the question
+into a vector. Your app finds the passage.
+
+5
+00:00:24.180 --> 00:00:29.820
+Your ranking model scores accessories.
+Triton can batch requests from many shoppers.
+
+6
+00:00:30.180 --> 00:00:35.820
+ComfyUI can call remote workers for captions,
+prompts and masks from a laptop.
+
+7
+00:00:36.180 --> 00:00:41.820
+Connect your own speech model to turn
+launch footage into timed captions.
+
+8
+00:00:42.180 --> 00:00:47.820
+A YOLO worker detects vehicles in
+camera frames or a recorded video.
+
+9
+00:00:48.180 --> 00:00:53.820
+ROS 2 plays actions locally after a SmolVLA
+worker processes images and joint state.
+
+10
+00:00:54.180 --> 00:00:59.820
+Submit journals the job. Your OCR worker can
+retry eligible work before output begins.
+
+11
+00:01:00.180 --> 00:01:05.820
+Set a pool order. A matching worker in
+another cloud can take the next queued call.
+
+12
+00:01:06.180 --> 00:01:11.820
+We stopped each of the first two local workers
+after it answered. All three calls succeeded.
+
+13
+00:01:12.180 --> 00:01:17.820
+Inspect the trace, query job data
+with DuckDB or change live settings.
+
+14
+00:01:18.180 --> 00:01:23.820
+Assign each team a namespace,
+scoped access and its own limits.
+
+15
+00:01:24.180 --> 00:01:29.820
+Your workers keep the models and code.
+AnyServe handles routing and streaming.
+
+16
+00:01:30.180 --> 00:01:35.820
+Start locally with SQLite. Add PostgreSQL
+and standby servers for high availability.
+
+17
+00:01:36.180 --> 00:01:41.820
+The project measured these medians on one
+16-vCPU host, without model inference.
+
+18
+00:01:42.180 --> 00:01:47.820
+Try the AnyServe guest demo
+at anyserve.arcosx.org.

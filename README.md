@@ -5,10 +5,14 @@ Call the GPU under your desk from anywhere. AnyServe is a self-hosted outbound e
 **[Documentation](https://anyserve.github.io/anyserve/)** | **[Live Demo](https://anyserve.arcosx.org)** | **[Architecture](https://anyserve.github.io/anyserve/guides/architecture/)** | **[Benchmarks](BENCHMARKS.md)** | **[Security](SECURITY.md)** | **[Changelog](CHANGELOG.md)** | **[Releases](https://github.com/anyserve/anyserve/releases)**
 
 <p align="center">
-  <img src="https://github.com/anyserve/anyserve/releases/download/media-v0.8/demo-live.webp" alt="AnyServe v0.8.0 3D topology and live Web Console walkthrough showing outbound NAT traversal, live RTX 4090 disconnect spillover, W3C trace waterfall, DuckDB-WASM SQL, and PostgreSQL v6 sharded HA" width="100%" />
+  <a href="https://anyserve.github.io/anyserve/#product-tour">
+    <img src="https://github.com/anyserve/anyserve/releases/download/media-v0.8/anyserve-launch.webp" alt="AnyServe product tour showing a store assistant, product recommendations, a creative workflow, vehicle detection, robotics and multi-cloud GPU routing" width="100%" />
+  </a>
 </p>
 
-*18fps 24-bit animated highlight of AnyServe `v0.8.0`: outbound-only NAT traversal, live RTX 4090 disconnect failover to Cloud Spot A100, real 2x Retina Web Console (`--features embed-console`) with W3C Trace Waterfall and DuckDB-WASM SQL, and PostgreSQL v6 multi-shard HA. Explore the **interactive 3D topology** and watch the **1080p 60fps video** on the [documentation site](https://anyserve.github.io/anyserve/).*
+**[Watch the product tour · 1:48](https://anyserve.github.io/anyserve/#product-tour)** · [Download in 4K](https://github.com/anyserve/anyserve/releases/download/media-v0.8/anyserve-launch-4k.mp4)
+
+See how one team could use its GPUs for eight applications, from answering product questions to processing invoices. Watch a multi-cloud routing simulation, then follow three real local calls in the Web Console.
 
 ## Architecture
 
