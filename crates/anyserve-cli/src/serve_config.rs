@@ -86,11 +86,45 @@ impl From<InterfacePolicyDto> for InterfacePolicy {
 }
 
 const DEFAULT_CONSOLE_LISTEN: &str = "127.0.0.1:3001";
+pub(crate) const DEFAULT_P2P_MAX_RELAY_CLIENTS: usize = 4096;
 const DEFAULT_REVOCATION_POLL_MS: u64 = 2_000;
 const MIN_REVOCATION_POLL_MS: u64 = 250;
 const AUTO_TOKEN_FILE_NAME: &str = "tokens.env";
 const CLIENT_TOKEN_PREFIX: &str = "as_c_";
 const WORKER_TOKEN_PREFIX: &str = "as_w_";
+
+#[derive(Clone, Eq, PartialEq)]
+pub struct P2pConfig {
+    pub relay_enabled: bool,
+    pub relay_url: Option<String>,
+    pub relay_auth_token: Option<String>,
+    pub max_relay_clients: usize,
+}
+
+impl Default for P2pConfig {
+    fn default() -> Self {
+        Self {
+            relay_enabled: false,
+            relay_url: None,
+            relay_auth_token: None,
+            max_relay_clients: DEFAULT_P2P_MAX_RELAY_CLIENTS,
+        }
+    }
+}
+
+impl std::fmt::Debug for P2pConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("P2pConfig")
+            .field("relay_enabled", &self.relay_enabled)
+            .field("relay_url", &self.relay_url)
+            .field(
+                "relay_auth_token",
+                &self.relay_auth_token.as_ref().map(|_| "[redacted]"),
+            )
+            .field("max_relay_clients", &self.max_relay_clients)
+            .finish()
+    }
+}
 
 #[derive(Clone, Eq, PartialEq)]
 pub struct AuthRevocationConfig {
@@ -171,6 +205,12 @@ pub struct ServeOverrides {
     /// Public endpoint URL advertised to clients and workers (overrides [console].public_endpoint and ANYSERVE_PUBLIC_ENDPOINT).
     #[arg(long = "public-endpoint", value_name = "URL")]
     pub public_endpoint: Option<String>,
+    /// Enable the embedded authenticated iroh P2P relay under /p2p/ on the HTTP console listener.
+    #[arg(long = "p2p-relay")]
+    pub p2p_relay: bool,
+    /// Advertised iroh P2P relay URL (e.g. https://relay.example.com/p2p; overrides [p2p].relay_url and ANYSERVE_P2P_RELAY_URL).
+    #[arg(long = "p2p-relay-url", value_name = "URL")]
+    pub p2p_relay_url: Option<String>,
     /// Static client bearer token (repeatable; comma-separated values are split).
     #[arg(long = "client-token", value_name = "TOKEN")]
     pub client_tokens: Vec<String>,
@@ -198,6 +238,8 @@ impl std::fmt::Debug for ServeOverrides {
             .field("memory_limit_mb", &self.memory_limit_mb)
             .field("console_listen", &self.console_listen)
             .field("public_endpoint", &self.public_endpoint)
+            .field("p2p_relay", &self.p2p_relay)
+            .field("p2p_relay_url", &self.p2p_relay_url)
             .field("client_token_args", &self.client_tokens.len())
             .field("worker_token_args", &self.worker_tokens.len())
             .field("auto_token", &self.auto_token)
@@ -234,6 +276,7 @@ pub struct ResolvedServeConfig {
     pub auth: AuthPolicy,
     pub auth_revocation: Option<AuthRevocationConfig>,
     pub auto_tokens: Option<AutoTokens>,
+    pub p2p: P2pConfig,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -382,6 +425,12 @@ impl ResolvedServeConfig {
                 None
             };
 
+        let p2p = file_config.p2p.unwrap_or_default().resolve_with_env(
+            overrides.p2p_relay,
+            overrides.p2p_relay_url,
+            &mut env,
+        )?;
+
         Ok(Self {
             config_path: file_path,
             grpc,
@@ -391,6 +440,7 @@ impl ResolvedServeConfig {
             auth,
             auth_revocation,
             auto_tokens,
+            p2p,
         })
     }
 

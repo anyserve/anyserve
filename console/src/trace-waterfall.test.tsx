@@ -9,7 +9,7 @@ import {
   parseW3cTrace,
 } from "./trace-waterfall";
 import { redactDirectUri } from "./format";
-import { JobInspector } from "./pane-inspector";
+import { JobInspector, KeyValueGrid } from "./pane-inspector";
 import type { JobDetailResponse } from "./types";
 
 afterEach(() => {
@@ -317,7 +317,7 @@ describe("ExecutionWaterfall component", () => {
         },
       },
     ];
-    expect(parseDirectTransfer(directDetail)).toEqual({ path: "direct", bytes: 262144 });
+    expect(parseDirectTransfer(directDetail)).toEqual({ path: "direct", bytes: 262144, stream: false });
 
     render(<JobInspector detail={directDetail} />);
     expect(screen.getByText("iroh direct")).toBeTruthy();
@@ -346,9 +346,45 @@ describe("ExecutionWaterfall component", () => {
         },
       },
     ];
-    expect(parseDirectTransfer(relayDetail)).toEqual({ path: "relay", bytes: 1048576 });
+    expect(parseDirectTransfer(relayDetail)).toEqual({ path: "relay", bytes: 1048576, stream: false });
     render(<ExecutionWaterfall detail={relayDetail} />);
     expect(screen.getByText("iroh relay")).toBeTruthy();
     expect(screen.getByText(/1\.00 MB \(SDK-reported\)/)).toBeTruthy();
+
+    cleanup();
+    const streamDetail = makeDetail();
+    streamDetail.job.metadata = {
+      "anyserve.direct_stream": "1",
+      "anyserve.direct_stream_uri": "anyserve+iroh://epStreamNode/secretStreamTok?addr=10.1.2.3:7777",
+    };
+    streamDetail.job.outputs = [
+      {
+        kind: "inline",
+        size_bytes: 0,
+        uri: null,
+        content_type: null,
+        preview: null,
+        truncated: false,
+        metadata: {
+          "anyserve.direct_path": "direct",
+          "anyserve.direct_bytes": "65536",
+          "anyserve.direct_stream": "1",
+          "anyserve.direct_stream_receipt": "1",
+        },
+      },
+    ];
+    expect(parseDirectTransfer(streamDetail)).toEqual({ path: "direct", bytes: 65536, stream: true });
+    render(
+      <>
+        <JobInspector detail={streamDetail} />
+        <KeyValueGrid entries={streamDetail.job.metadata} emptyMessage="None" />
+      </>,
+    );
+    expect(screen.getByText("iroh direct · stream")).toBeTruthy();
+    expect(screen.getByText(/64\.0 KB \(SDK-reported\)/)).toBeTruthy();
+    const streamHtml = document.body.textContent ?? "";
+    expect(streamHtml).toContain("anyserve+iroh://epStreamNode/[redacted]?addr=[redacted]");
+    expect(streamHtml).not.toContain("secretStreamTok");
+    expect(streamHtml).not.toContain("10.1.2.3");
   });
 });

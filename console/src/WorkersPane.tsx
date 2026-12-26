@@ -187,11 +187,21 @@ export function WorkersPane(props: WorkersPaneProps) {
                       <td><WorkerStateBadge worker={worker} /></td>
                       <td>
                         <div className="table__primary mono ellipsis" title={worker.worker_id}>{worker.worker_id}</div>
-                        {worker.session_id ? (
-                          <div className="table__secondary mono ellipsis" title={worker.session_id}>
-                            {offline ? `last: ${worker.session_id}` : worker.session_id}
-                          </div>
-                        ) : null}
+                        <div className="table__secondary mono ellipsis" title={worker.session_id ?? worker.worker_id}>
+                          {worker.session_id ? (offline ? `last: ${worker.session_id}` : worker.session_id) : null}
+                          {worker.attributes["anyserve.direct"] === "1" ? (
+                            <span
+                              className="tag"
+                              title={
+                                worker.attributes["anyserve.direct_stream"] === "1"
+                                  ? "Supports iroh P2P direct objects and full-duplex streaming"
+                                  : "Supports iroh P2P direct object transfer"
+                              }
+                            >
+                              {worker.attributes["anyserve.direct_stream"] === "1" ? "iroh P2P · stream" : "iroh P2P"}
+                            </span>
+                          ) : null}
+                        </div>
                       </td>
                       <td>
                         <button
@@ -374,6 +384,14 @@ export function WorkersPane(props: WorkersPaneProps) {
                     : [
                         { label: "Session ID", value: activeWorker.session_id ?? "N/A", mono: true },
                         { label: "Transport state", value: `${activeWorker.connected ? "connected" : "disconnected"}${activeWorker.draining ? " · draining" : ""}` },
+                        ...(activeWorker.attributes["anyserve.direct"] === "1"
+                          ? [{
+                              label: "Direct data plane",
+                              value: activeWorker.attributes["anyserve.direct_stream"] === "1"
+                                ? "iroh P2P (objects + duplex stream)"
+                                : "iroh P2P (objects)",
+                            }]
+                          : []),
                         { label: "Connected at", value: formatTimestamp(activeWorker.connected_at_ms), mono: true },
                         { label: "Last seen", value: formatTimestamp(activeWorker.last_seen_at_ms), mono: true },
                         ...(activeWorker.first_seen_ms ? [{ label: "First seen", value: formatTimestamp(activeWorker.first_seen_ms), mono: true }] : []),

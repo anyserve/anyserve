@@ -170,7 +170,9 @@ Both builds accept `--build-arg DEBIAN_MIRROR=https://<mirror-host>` when a
 different Debian package mirror is needed. Stop the demo with
 `docker stop anyserve-worker anyserve`; the named volume retains its journal.
 
-For custom runtime limits, scoped tenant tokens, or gRPC TLS, mount a
+For custom runtime limits, scoped tenant tokens, embedded authenticated
+`iroh-relay` (`/p2p/*`, enabled via `--p2p-relay` or `ANYSERVE_P2P_RELAY_ENABLED=true`
+on the existing HTTP/Caddy port with zero extra ports), or gRPC TLS, mount a
 [server file](configuration.md) (or use the single-domain Caddy setup in
 [deploy/vps/README.md](../deploy/vps/README.md)). Persist the journal directory,
 including SQLite sidecar files. Use matching server, SDK and protocol releases.

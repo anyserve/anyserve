@@ -1,12 +1,20 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
+#[cfg(feature = "direct")]
+use anyserve_client::direct::DirectCancel;
+#[cfg(feature = "direct")]
+use anyserve_client::execution::{
+    DirectExecutionEvents, DirectStreamSender, DirectStreamingInvocation,
+};
 use anyserve_client::execution::{ExecutionClient as Client, ExecutionEvents as ClientEvents, v2};
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList, PyString};
 
+#[cfg(feature = "direct")]
+use crate::direct::{DirectOption, direct_error_to_py, direct_status_to_py, parse_direct_option};
 use crate::{
     PyObjectRef, SharedRuntime, connection_error, extract_bytes, lock_shared, metadata_to_py,
     shared_runtime, status_error,
@@ -23,35 +31,199 @@ macro_rules! field {
 }
 pub(crate) use field;
 
+#[derive(Default, Clone)]
+struct DirectEventTelemetry {
+    direct_path: Option<&'static str>,
+    fell_back_inline: bool,
+    fallback_from_job_id: Option<String>,
+    p2p_bytes_in: u64,
+    p2p_bytes_out: u64,
+}
+
+enum EventStreamInner {
+    Plain(Box<ClientEvents>),
+    #[cfg(feature = "direct")]
+    Direct(Box<DirectExecutionEvents>),
+    #[cfg(feature = "direct")]
+    DirectStream(DirectStreamingInvocation),
+}
+
+impl EventStreamInner {
+    #[allow(clippy::result_large_err)]
+    async fn message(&mut self) -> Result<Option<v2::ExecutionEvent>, tonic::Status> {
+        match self {
+            Self::Plain(stream) => stream.message().await,
+            #[cfg(feature = "direct")]
+            Self::Direct(stream) => stream.message().await,
+            #[cfg(feature = "direct")]
+            Self::DirectStream(stream) => stream.message().await,
+        }
+    }
+
+    #[allow(unused_variables)]
+    fn snapshot_telemetry(&self, out: &mut DirectEventTelemetry) {
+        match self {
+            Self::Plain(_) => {}
+            #[cfg(feature = "direct")]
+            Self::Direct(stream) => {
+                out.fell_back_inline = stream.fell_back_inline();
+                out.fallback_from_job_id = stream.fallback_from_job_id().map(str::to_owned);
+                if let Some(first) = stream.output_reports().first() {
+                    out.direct_path = Some(first.path.as_str());
+                }
+                let out_bytes: u64 = stream
+                    .output_reports()
+                    .iter()
+                    .map(|r| r.bytes)
+                    .fold(0u64, u64::saturating_add);
+                if out_bytes > 0 {
+                    out.p2p_bytes_in = out_bytes;
+                }
+            }
+            #[cfg(feature = "direct")]
+            Self::DirectStream(stream) => {
+                out.direct_path = stream.direct_path().map(|p| p.as_str());
+                out.fell_back_inline = stream.fell_back_inline();
+                out.fallback_from_job_id = stream.fallback_from_job_id();
+                out.p2p_bytes_in = stream.p2p_bytes_in();
+                out.p2p_bytes_out = stream.p2p_bytes_out();
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+enum InputSenderInner {
+    Plain(tokio::sync::mpsc::Sender<v2::InvokeRequest>),
+    #[cfg(feature = "direct")]
+    Direct(DirectStreamSender),
+}
+
 #[pyclass(module = "anyserve._native")]
 pub struct ExecutionTransport {
     runtime: SharedRuntime,
     client: Client,
+    #[pyo3(get)]
+    direct_enabled: bool,
 }
 
 #[pymethods]
 impl ExecutionTransport {
     #[new]
-    #[pyo3(signature = (endpoint, token=None, namespace=None))]
+    #[pyo3(signature = (endpoint, token=None, namespace=None, direct=None))]
     fn new(
         py: Python<'_>,
         endpoint: String,
         token: Option<String>,
         namespace: Option<String>,
+        direct: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
         let token = token.or_else(|| std::env::var(anyserve_client::TOKEN_ENV).ok());
         let namespace = namespace.or_else(|| std::env::var(anyserve_client::NAMESPACE_ENV).ok());
+        #[cfg(feature = "direct")]
+        let direct_opt = parse_direct_option(direct)?;
+        #[cfg(not(feature = "direct"))]
+        {
+            crate::direct::ensure_direct_not_requested(direct)?;
+        }
+        #[cfg(feature = "direct")]
+        let direct_enabled = direct_opt.is_some();
+        #[cfg(not(feature = "direct"))]
+        let direct_enabled = false;
+
         py.detach(move || {
             let runtime = shared_runtime().map_err(error)?;
-            let client = runtime
+            #[allow(unused_mut)]
+            let mut client = runtime
                 .block_on(Client::connect_with_options(
                     &endpoint,
                     token.as_deref(),
                     namespace.as_deref(),
                 ))
                 .map_err(connection_error)?;
-            Ok(Self { runtime, client })
+            #[cfg(feature = "direct")]
+            match direct_opt {
+                Some(DirectOption::Config(cfg)) => {
+                    client = client.with_direct(*cfg);
+                }
+                Some(DirectOption::Endpoint(ep)) => {
+                    client = client.with_direct_endpoint(ep);
+                }
+                None => {}
+            }
+            Ok(Self {
+                runtime,
+                client,
+                direct_enabled,
+            })
         })
+    }
+
+    fn direct_endpoint_id(&self, py: Python<'_>) -> PyResult<Option<String>> {
+        #[cfg(feature = "direct")]
+        {
+            if !self.direct_enabled {
+                return Ok(None);
+            }
+            let client = self.client.clone();
+            let id = py.detach(|| {
+                self.runtime
+                    .block_on(client.direct_endpoint())
+                    .map_err(direct_error_to_py)
+                    .map(|opt| opt.map(|ep| ep.id().to_string()))
+            })?;
+            Ok(id)
+        }
+        #[cfg(not(feature = "direct"))]
+        {
+            let _ = py;
+            Ok(None)
+        }
+    }
+
+    fn direct_status(&self, py: Python<'_>) -> PyResult<Option<Py<PyDict>>> {
+        #[cfg(feature = "direct")]
+        {
+            if !self.direct_enabled {
+                return Ok(None);
+            }
+            let client = self.client.clone();
+            let info = py.detach(|| {
+                self.runtime
+                    .block_on(client.direct_endpoint())
+                    .map_err(direct_error_to_py)
+                    .map(|opt| opt.map(|ep| ep.status()))
+            })?;
+            info.map(|st| direct_status_to_py(py, st)).transpose()
+        }
+        #[cfg(not(feature = "direct"))]
+        {
+            let _ = py;
+            Ok(None)
+        }
+    }
+
+    fn close_direct(&self, py: Python<'_>) -> PyResult<()> {
+        #[cfg(feature = "direct")]
+        {
+            if !self.direct_enabled {
+                return Ok(());
+            }
+            let client = self.client.clone();
+            py.detach(|| {
+                self.runtime.block_on(async {
+                    if let Ok(Some(ep)) = client.direct_endpoint().await {
+                        ep.close().await;
+                    }
+                });
+            });
+            Ok(())
+        }
+        #[cfg(not(feature = "direct"))]
+        {
+            let _ = py;
+            Ok(())
+        }
     }
 
     #[pyo3(signature = (spec, job_id=None, conflict_policy=None))]
@@ -98,6 +270,33 @@ impl ExecutionTransport {
                 .map_err(status_error)
         })?;
         event_to_py(py, ev)
+    }
+
+    fn execute_direct(&self, py: Python<'_>, spec: &Bound<'_, PyDict>) -> PyResult<Py<PyDict>> {
+        #[cfg(feature = "direct")]
+        {
+            let spec = parse_spec(spec)?;
+            let mut client = self.client.clone();
+            let ev = py.detach(|| {
+                self.runtime.block_on(async {
+                    let mut events = client.invoke_direct(spec).await.map_err(status_error)?;
+                    while let Some(event) = events.message().await.map_err(status_error)? {
+                        if matches!(event.event, Some(v2::execution_event::Event::Finished(_))) {
+                            return Ok(event);
+                        }
+                    }
+                    Err(error("execution ended without a terminal event"))
+                })
+            })?;
+            event_to_py(py, ev)
+        }
+        #[cfg(not(feature = "direct"))]
+        {
+            let _ = (py, spec);
+            Err(PyRuntimeError::new_err(
+                "anyserve._native was built without the 'direct' feature",
+            ))
+        }
     }
 
     #[pyo3(signature = (states=None, limit=100, page_token="".to_owned()))]
@@ -152,7 +351,38 @@ impl ExecutionTransport {
                 .block_on(client.invoke(spec))
                 .map_err(status_error)
         })?;
-        Ok(ExecutionEvents::new(Arc::clone(&self.runtime), events))
+        Ok(ExecutionEvents::new(
+            Arc::clone(&self.runtime),
+            EventStreamInner::Plain(Box::new(events)),
+            #[cfg(feature = "direct")]
+            None,
+        ))
+    }
+
+    fn invoke_direct(&self, py: Python<'_>, spec: &Bound<'_, PyDict>) -> PyResult<ExecutionEvents> {
+        #[cfg(feature = "direct")]
+        {
+            let spec = parse_spec(spec)?;
+            let mut client = self.client.clone();
+            let events = py.detach(|| {
+                self.runtime
+                    .block_on(client.invoke_direct(spec))
+                    .map_err(status_error)
+            })?;
+            let cancel = events.cancel_handle();
+            Ok(ExecutionEvents::new(
+                Arc::clone(&self.runtime),
+                EventStreamInner::Direct(Box::new(events)),
+                Some(cancel),
+            ))
+        }
+        #[cfg(not(feature = "direct"))]
+        {
+            let _ = (py, spec);
+            Err(PyRuntimeError::new_err(
+                "anyserve._native was built without the 'direct' feature",
+            ))
+        }
     }
 
     fn invoke_stream(&self, py: Python<'_>, spec: &Bound<'_, PyDict>) -> PyResult<InputInvocation> {
@@ -163,13 +393,51 @@ impl ExecutionTransport {
                 .block_on(client.invoke_stream(spec))
                 .map_err(status_error)
         })?;
-        let (events, closed) = shared_events(invocation.events);
+        let (events, closed) = shared_events(EventStreamInner::Plain(Box::new(invocation.events)));
         Ok(InputInvocation {
-            input: Arc::new(Mutex::new(Some(invocation.input))),
+            input: Arc::new(Mutex::new(Some(InputSenderInner::Plain(invocation.input)))),
             runtime: Arc::clone(&self.runtime),
             events,
             closed,
+            telemetry: Arc::new(Mutex::new(DirectEventTelemetry::default())),
+            #[cfg(feature = "direct")]
+            direct_cancel: None,
         })
+    }
+
+    fn invoke_stream_direct(
+        &self,
+        py: Python<'_>,
+        spec: &Bound<'_, PyDict>,
+    ) -> PyResult<InputInvocation> {
+        #[cfg(feature = "direct")]
+        {
+            let spec = parse_spec(spec)?;
+            let mut client = self.client.clone();
+            let invocation = py.detach(|| {
+                self.runtime
+                    .block_on(client.invoke_stream_direct(spec))
+                    .map_err(status_error)
+            })?;
+            let sender = invocation.sender();
+            let cancel = invocation.cancel_handle();
+            let (events, closed) = shared_events(EventStreamInner::DirectStream(invocation));
+            Ok(InputInvocation {
+                input: Arc::new(Mutex::new(Some(InputSenderInner::Direct(sender)))),
+                runtime: Arc::clone(&self.runtime),
+                events,
+                closed,
+                telemetry: Arc::new(Mutex::new(DirectEventTelemetry::default())),
+                direct_cancel: Some(cancel),
+            })
+        }
+        #[cfg(not(feature = "direct"))]
+        {
+            let _ = (py, spec);
+            Err(PyRuntimeError::new_err(
+                "anyserve._native was built without the 'direct' feature",
+            ))
+        }
     }
 
     #[pyo3(signature = (job_id, after_sequence=0))]
@@ -185,7 +453,12 @@ impl ExecutionTransport {
                 .block_on(client.watch(job_id, after_sequence))
                 .map_err(status_error)
         })?;
-        Ok(ExecutionEvents::new(Arc::clone(&self.runtime), events))
+        Ok(ExecutionEvents::new(
+            Arc::clone(&self.runtime),
+            EventStreamInner::Plain(Box::new(events)),
+            #[cfg(feature = "direct")]
+            None,
+        ))
     }
 
     #[pyo3(signature = (job_id, include_outputs=true))]
@@ -211,14 +484,17 @@ impl ExecutionTransport {
     }
 }
 
-type SharedEventStream = Arc<Mutex<Option<(ClientEvents, tokio::sync::watch::Receiver<bool>)>>>;
+type SharedEventStream = Arc<Mutex<Option<(EventStreamInner, tokio::sync::watch::Receiver<bool>)>>>;
 
 #[pyclass(module = "anyserve._native")]
 pub struct InputInvocation {
     runtime: SharedRuntime,
-    input: Arc<Mutex<Option<tokio::sync::mpsc::Sender<v2::InvokeRequest>>>>,
+    input: Arc<Mutex<Option<InputSenderInner>>>,
     events: SharedEventStream,
     closed: tokio::sync::watch::Sender<bool>,
+    telemetry: Arc<Mutex<DirectEventTelemetry>>,
+    #[cfg(feature = "direct")]
+    direct_cancel: Option<DirectCancel>,
 }
 #[pymethods]
 impl InputInvocation {
@@ -228,6 +504,9 @@ impl InputInvocation {
             runtime: Arc::clone(&self.runtime),
             events: Arc::clone(&self.events),
             closed: self.closed.clone(),
+            telemetry: Arc::clone(&self.telemetry),
+            #[cfg(feature = "direct")]
+            direct_cancel: self.direct_cancel.clone(),
         }
     }
     #[pyo3(signature = (data, metadata=None))]
@@ -237,30 +516,11 @@ impl InputInvocation {
         data: &Bound<'_, PyAny>,
         metadata: Option<HashMap<String, String>>,
     ) -> PyResult<()> {
-        let data = extract_bytes(data.as_borrowed())?;
-        self.send_message(
-            py,
-            v2::invoke_request::Msg::Input(v2::InputChunk {
-                data: data.into(),
-                metadata: metadata.unwrap_or_default(),
-            }),
-        )
-    }
-    fn finish_input(&self, py: Python<'_>) -> PyResult<()> {
-        self.send_message(py, v2::invoke_request::Msg::InputEnd(v2::InputEnd {}))
-    }
-    fn close(&self, py: Python<'_>) -> PyResult<()> {
-        self.closed.send_replace(true);
-        *lock_shared(&self.input, "invocation input").map_err(error)? = None;
-        close_events(py, &self.events, &self.closed)
-    }
-}
-impl InputInvocation {
-    fn send_message(&self, py: Python<'_>, msg: v2::invoke_request::Msg) -> PyResult<()> {
         if *self.closed.borrow() {
             return Err(error("invocation is closed"));
         }
-        let input = lock_shared(&self.input, "invocation input")
+        let data = extract_bytes(data.as_borrowed())?;
+        let sender = lock_shared(&self.input, "invocation input")
             .map_err(error)?
             .clone()
             .ok_or_else(|| error("invocation is closed"))?;
@@ -270,13 +530,74 @@ impl InputInvocation {
                 if *closed.borrow_and_update() {
                     return Err(error("invocation is closed"));
                 }
-                tokio::select! {
-                    biased;
-                    result = input.send(v2::InvokeRequest { msg: Some(msg) }) => result.map_err(error),
-                    _ = closed.changed() => Err(error("invocation is closed")),
+                match sender {
+                    InputSenderInner::Plain(input) => {
+                        let msg = v2::invoke_request::Msg::Input(v2::InputChunk {
+                            data: data.into(),
+                            metadata: metadata.unwrap_or_default(),
+                        });
+                        tokio::select! {
+                            biased;
+                            result = input.send(v2::InvokeRequest { msg: Some(msg) }) => result.map_err(error),
+                            _ = closed.changed() => Err(error("invocation is closed")),
+                        }
+                    }
+                    #[cfg(feature = "direct")]
+                    InputSenderInner::Direct(input) => {
+                        let meta = metadata.unwrap_or_default();
+                        tokio::select! {
+                            biased;
+                            result = input.send_with_metadata(data, meta) => result.map_err(status_error),
+                            _ = closed.changed() => Err(error("invocation is closed")),
+                        }
+                    }
                 }
             })
         })
+    }
+    fn finish_input(&self, py: Python<'_>) -> PyResult<()> {
+        if *self.closed.borrow() {
+            return Err(error("invocation is closed"));
+        }
+        let sender = lock_shared(&self.input, "invocation input")
+            .map_err(error)?
+            .clone()
+            .ok_or_else(|| error("invocation is closed"))?;
+        let mut closed = self.closed.subscribe();
+        py.detach(move || {
+            self.runtime.block_on(async {
+                if *closed.borrow_and_update() {
+                    return Err(error("invocation is closed"));
+                }
+                match sender {
+                    InputSenderInner::Plain(input) => {
+                        let msg = v2::invoke_request::Msg::InputEnd(v2::InputEnd {});
+                        tokio::select! {
+                            biased;
+                            result = input.send(v2::InvokeRequest { msg: Some(msg) }) => result.map_err(error),
+                            _ = closed.changed() => Err(error("invocation is closed")),
+                        }
+                    }
+                    #[cfg(feature = "direct")]
+                    InputSenderInner::Direct(input) => {
+                        tokio::select! {
+                            biased;
+                            result = input.finish_input() => result.map_err(status_error),
+                            _ = closed.changed() => Err(error("invocation is closed")),
+                        }
+                    }
+                }
+            })
+        })
+    }
+    fn close(&self, py: Python<'_>) -> PyResult<()> {
+        self.closed.send_replace(true);
+        #[cfg(feature = "direct")]
+        if let Some(cancel) = &self.direct_cancel {
+            cancel.cancel();
+        }
+        *lock_shared(&self.input, "invocation input").map_err(error)? = None;
+        close_events(py, &self.events, &self.closed, &self.telemetry)
     }
 }
 
@@ -285,9 +606,14 @@ pub struct ExecutionEvents {
     runtime: SharedRuntime,
     events: SharedEventStream,
     closed: tokio::sync::watch::Sender<bool>,
+    telemetry: Arc<Mutex<DirectEventTelemetry>>,
+    #[cfg(feature = "direct")]
+    direct_cancel: Option<DirectCancel>,
 }
 
-fn shared_events(events: ClientEvents) -> (SharedEventStream, tokio::sync::watch::Sender<bool>) {
+fn shared_events(
+    events: EventStreamInner,
+) -> (SharedEventStream, tokio::sync::watch::Sender<bool>) {
     let closed = tokio::sync::watch::channel(false).0;
     let closed_rx = closed.subscribe();
     (Arc::new(Mutex::new(Some((events, closed_rx)))), closed)
@@ -297,21 +623,35 @@ fn close_events(
     py: Python<'_>,
     events: &SharedEventStream,
     closed: &tokio::sync::watch::Sender<bool>,
+    telemetry: &Arc<Mutex<DirectEventTelemetry>>,
 ) -> PyResult<()> {
     closed.send_replace(true);
     py.detach(|| {
-        *lock_shared(events, "execution events").map_err(error)? = None;
+        let mut guard = lock_shared(events, "execution events").map_err(error)?;
+        if let Some((stream, _)) = guard.as_ref()
+            && let Ok(mut stats) = telemetry.lock()
+        {
+            stream.snapshot_telemetry(&mut stats);
+        }
+        *guard = None;
         Ok(())
     })
 }
 
 impl ExecutionEvents {
-    fn new(runtime: SharedRuntime, events: ClientEvents) -> Self {
+    fn new(
+        runtime: SharedRuntime,
+        events: EventStreamInner,
+        #[cfg(feature = "direct")] direct_cancel: Option<DirectCancel>,
+    ) -> Self {
         let (events, closed) = shared_events(events);
         Self {
             runtime,
             events,
             closed,
+            telemetry: Arc::new(Mutex::new(DirectEventTelemetry::default())),
+            #[cfg(feature = "direct")]
+            direct_cancel,
         }
     }
 }
@@ -328,6 +668,11 @@ impl ExecutionEvents {
         let next = py.detach(|| {
             let mut events = lock_shared(&self.events, "execution events").map_err(error)?;
             if *self.closed.borrow() {
+                if let Some((stream, _)) = events.as_ref()
+                    && let Ok(mut stats) = self.telemetry.lock()
+                {
+                    stream.snapshot_telemetry(&mut stats);
+                }
                 *events = None;
                 return Ok(None);
             }
@@ -347,6 +692,9 @@ impl ExecutionEvents {
                     }
                 })
                 .map_err(status_error);
+            if let Ok(mut stats) = self.telemetry.lock() {
+                stream.snapshot_telemetry(&mut stats);
+            }
             if matches!(result, Ok(None) | Err(_)) || *self.closed.borrow() {
                 *events = None;
             }
@@ -354,9 +702,39 @@ impl ExecutionEvents {
         })?;
         next.map(|event| event_to_py(py, event)).transpose()
     }
+    #[getter]
+    fn direct_path(&self) -> Option<&'static str> {
+        self.telemetry.lock().ok().and_then(|s| s.direct_path)
+    }
+    #[getter]
+    fn fell_back_inline(&self) -> bool {
+        self.telemetry
+            .lock()
+            .ok()
+            .is_some_and(|s| s.fell_back_inline)
+    }
+    #[getter]
+    fn fallback_from_job_id(&self) -> Option<String> {
+        self.telemetry
+            .lock()
+            .ok()
+            .and_then(|s| s.fallback_from_job_id.clone())
+    }
+    #[getter]
+    fn p2p_bytes_in(&self) -> u64 {
+        self.telemetry.lock().ok().map_or(0, |s| s.p2p_bytes_in)
+    }
+    #[getter]
+    fn p2p_bytes_out(&self) -> u64 {
+        self.telemetry.lock().ok().map_or(0, |s| s.p2p_bytes_out)
+    }
     /// Release the HTTP/2 response immediately; Invoke then cancels its job.
     fn close(&self, py: Python<'_>) -> PyResult<()> {
-        close_events(py, &self.events, &self.closed)
+        #[cfg(feature = "direct")]
+        if let Some(cancel) = &self.direct_cancel {
+            cancel.cancel();
+        }
+        close_events(py, &self.events, &self.closed, &self.telemetry)
     }
 }
 

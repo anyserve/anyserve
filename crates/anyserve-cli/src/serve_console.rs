@@ -28,7 +28,7 @@ use crate::serve_config::{RuntimeMode, ServeConsoleConfig};
 use api::{AppState, ControlPlaneStatic, runtime_mode_summary};
 use handlers::router as console_router;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct ControlPlaneMetadata {
     pub grpc_enabled: bool,
     pub grpc_listen: String,
@@ -36,6 +36,10 @@ pub struct ControlPlaneMetadata {
     pub public_endpoint: Option<String>,
     pub auth_portal_url: Option<String>,
     pub public_demo_namespace: Option<String>,
+    pub p2p_relay_enabled: bool,
+    pub p2p_relay_url: Option<String>,
+    #[cfg(feature = "direct")]
+    pub p2p_relay: Option<crate::p2p_relay::EmbeddedP2pRelay>,
     pub revocation_sync_ok: Option<Arc<AtomicBool>>,
     pub settings_path: Option<PathBuf>,
 }
@@ -109,7 +113,11 @@ pub async fn run_server_with_router(
             public_endpoint: control_plane.public_endpoint,
             auth_portal_url: control_plane.auth_portal_url,
             public_demo_namespace: control_plane.public_demo_namespace,
+            p2p_relay_enabled: control_plane.p2p_relay_enabled,
+            p2p_relay_url: control_plane.p2p_relay_url,
         }),
+        #[cfg(feature = "direct")]
+        p2p_relay: control_plane.p2p_relay,
         settings: settings::SettingsStore::new(control_plane.settings_path),
     };
 

@@ -14,6 +14,9 @@ mod db_commands;
 mod extra_commands;
 mod gateway_runtime;
 mod job_commands;
+mod p2p_commands;
+#[cfg(feature = "direct")]
+mod p2p_relay;
 mod serve_auth;
 mod serve_config;
 mod serve_console;
@@ -28,6 +31,7 @@ use extra_commands::{
 };
 use gateway_runtime::{GatewayArgs, run as run_gateway};
 use job_commands::{JobArgs, run_job_command};
+use p2p_commands::{P2pCommands, run_p2p_command};
 use serve_runtime::{ServeArgs, run as run_serve};
 
 const DEFAULT_ENDPOINT: &str = "http://127.0.0.1:50052";
@@ -69,6 +73,10 @@ enum Commands {
     },
     Invoke(InvokeArgs),
     Doctor(DoctorArgs),
+    P2p {
+        #[command(subcommand)]
+        command: P2pCommands,
+    },
     Db {
         #[command(subcommand)]
         command: DbCommands,
@@ -116,6 +124,7 @@ async fn main() -> Result<()> {
         Commands::Token { command } => run_token_command(command),
         Commands::Invoke(args) => run_invoke_command(&endpoint, args).await,
         Commands::Doctor(args) => run_doctor_command(&endpoint, args).await,
+        Commands::P2p { command } => run_p2p_command(command).await,
         Commands::Db { command } => run_db_command(command).await,
         Commands::Gateway(args) => run_gateway(args).await,
     }

@@ -6,7 +6,7 @@ license.workspace = true
 repository.workspace = true
 
 [features]
-default = []
+default = ["direct"]
 direct = ["dep:iroh", "dep:sha2", "dep:subtle", "dep:tracing", "dep:url", "dep:uuid"]
 
 [dependencies]

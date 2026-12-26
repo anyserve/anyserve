@@ -122,7 +122,8 @@ def classify_paths(paths: list[str] | None, *, full: bool) -> dict[str, object]:
         for p in normalized
     )
     rust_direct = any(
-        "direct" in p and p.startswith("crates/")
+        (("direct" in p or "p2p" in p) and p.startswith("crates/"))
+        or p == "clients/python/src/direct.rs"
         for p in normalized
     )
 

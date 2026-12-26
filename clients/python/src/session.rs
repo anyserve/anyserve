@@ -2,12 +2,18 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+#[cfg(feature = "direct")]
+use anyserve_client::direct::{DirectCancel, DirectEndpoint};
 use anyserve_client::execution::{Attempt, AttemptClient, RpcStream, WorkerSession, v2};
+#[cfg(feature = "direct")]
+use anyserve_client::execution::{DirectAttempt, DirectAttemptError, DirectStreamAttempt};
 use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict};
 use tokio::sync::{mpsc, watch};
 
+#[cfg(feature = "direct")]
+use crate::direct::{DirectOption, direct_error_to_py, direct_status_to_py, parse_direct_option};
 use crate::execution::{error, field, objects_from_py, objects_to_py};
 use crate::{
     SharedRuntime, connection_error, extract_bytes, metadata_to_py, shared_runtime, status_error,
@@ -23,6 +29,10 @@ pub struct WorkerConnection {
     heartbeat_timeout: Duration,
     heartbeat: tokio::task::JoinHandle<()>,
     load: Arc<Mutex<Option<v2::Load>>>,
+    #[cfg(feature = "direct")]
+    direct: Mutex<Option<Arc<DirectEndpoint>>>,
+    #[cfg(feature = "direct")]
+    owns_direct: bool,
     #[pyo3(get)]
     session_id: String,
     #[pyo3(get)]
@@ -34,15 +44,17 @@ pub struct WorkerConnection {
 #[pymethods]
 impl WorkerConnection {
     #[new]
-    #[pyo3(signature = (endpoint, hello, token=None, namespace=None))]
+    #[pyo3(signature = (endpoint, hello, token=None, namespace=None, direct=None))]
     fn new(
         py: Python<'_>,
         endpoint: String,
         hello: &Bound<'_, PyDict>,
         token: Option<String>,
         namespace: Option<String>,
+        direct: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
-        let hello = v2::Hello {
+        #[allow(unused_mut)]
+        let mut hello = v2::Hello {
             worker_id: field!(hello, "worker_id", String, String::new()),
             interfaces: field!(hello, "interfaces", Vec<String>, Vec::new()),
             attributes: field!(hello, "attributes", HashMap<String, String>, HashMap::new()),
@@ -56,9 +68,32 @@ impl WorkerConnection {
         };
         let token = token.or_else(|| std::env::var(anyserve_client::TOKEN_ENV).ok());
         let namespace = namespace.or_else(|| std::env::var(anyserve_client::NAMESPACE_ENV).ok());
+        #[cfg(feature = "direct")]
+        let direct_opt = parse_direct_option(direct)?;
+        #[cfg(not(feature = "direct"))]
+        {
+            crate::direct::ensure_direct_not_requested(direct)?;
+        }
+
         py.detach(move || {
             let runtime = shared_runtime().map_err(error)?;
-            let (session, welcome) = runtime.block_on(async {
+            #[cfg(feature = "direct")]
+            let (direct_ep, owns_direct) = match direct_opt {
+                Some(DirectOption::Config(cfg)) => {
+                    let ep = runtime
+                        .block_on(DirectEndpoint::bind(*cfg))
+                        .map_err(direct_error_to_py)?;
+                    (Some(ep), true)
+                }
+                Some(DirectOption::Endpoint(ep)) => (Some(ep), false),
+                None => (None, false),
+            };
+            #[cfg(feature = "direct")]
+            if direct_ep.is_some() {
+                DirectEndpoint::apply_worker_attributes(&mut hello);
+            }
+
+            let session_result = runtime.block_on(async {
                 let mut session = WorkerSession::connect_with_namespace(
                     &endpoint,
                     token.as_deref(),
@@ -74,7 +109,17 @@ impl WorkerConnection {
                     _ => return Err(error("worker session did not start with Welcome")),
                 };
                 Ok::<_, PyErr>((session, welcome))
-            })?;
+            });
+            let (session, welcome) = match session_result {
+                Ok(pair) => pair,
+                Err(err) => {
+                    #[cfg(feature = "direct")]
+                    if owns_direct && let Some(ep) = direct_ep {
+                        runtime.block_on(ep.close());
+                    }
+                    return Err(err);
+                }
+            };
             let limits = welcome
                 .limits
                 .ok_or_else(|| error("Welcome has no data limits"))?;
@@ -112,11 +157,51 @@ impl WorkerConnection {
                 heartbeat_timeout: Duration::from_millis(u64::from(welcome.heartbeat_timeout_ms)),
                 heartbeat,
                 load,
+                #[cfg(feature = "direct")]
+                direct: Mutex::new(direct_ep),
+                #[cfg(feature = "direct")]
+                owns_direct,
                 session_id: welcome.session_id,
                 generation: welcome.generation,
                 resumed_lease_ids: welcome.resumed_lease_ids,
             })
         })
+    }
+
+    #[getter]
+    fn direct_endpoint_id(&self) -> Option<String> {
+        #[cfg(feature = "direct")]
+        {
+            self.direct
+                .lock()
+                .ok()
+                .and_then(|g| g.as_ref().map(|ep| ep.id().to_string()))
+        }
+        #[cfg(not(feature = "direct"))]
+        {
+            None
+        }
+    }
+
+    fn direct_status(&self, py: Python<'_>) -> PyResult<Option<Py<PyDict>>> {
+        #[cfg(feature = "direct")]
+        {
+            let ep = self
+                .direct
+                .lock()
+                .map_err(|_| error("worker direct lock poisoned"))?
+                .clone();
+            let Some(ep) = ep else {
+                return Ok(None);
+            };
+            let info = py.detach(|| ep.status());
+            direct_status_to_py(py, info).map(Some)
+        }
+        #[cfg(not(feature = "direct"))]
+        {
+            let _ = py;
+            Ok(None)
+        }
     }
 
     #[pyo3(signature = (timeout_secs=1.0))]
@@ -157,6 +242,12 @@ impl WorkerConnection {
                 dict.set_item(intern!(py, "lease_id"), &inner.lease_id)?;
                 dict.set_item(intern!(py, "job_id"), &inner.job_id)?;
                 let (cancelled, _) = watch::channel(false);
+                #[cfg(feature = "direct")]
+                let direct = self
+                    .direct
+                    .lock()
+                    .map_err(|_| error("worker direct lock poisoned"))?
+                    .clone();
                 dict.set_item(
                     intern!(py, "assignment"),
                     Assignment {
@@ -166,6 +257,10 @@ impl WorkerConnection {
                         limits: self.limits,
                         heartbeat_timeout: self.heartbeat_timeout,
                         cancelled,
+                        #[cfg(feature = "direct")]
+                        direct,
+                        #[cfg(feature = "direct")]
+                        direct_cancel: DirectCancel::new(),
                     },
                 )?;
             }
@@ -263,6 +358,16 @@ impl WorkerConnection {
                 .messages
                 .lock()
                 .map_err(|_| error("worker messages lock poisoned"))? = None;
+            #[cfg(feature = "direct")]
+            if self.owns_direct
+                && let Some(ep) = self
+                    .direct
+                    .lock()
+                    .map_err(|_| error("worker direct lock poisoned"))?
+                    .take()
+            {
+                self.runtime.block_on(ep.close());
+            }
             Ok(())
         })
     }
@@ -291,6 +396,10 @@ pub struct Assignment {
     limits: v2::Limits,
     heartbeat_timeout: Duration,
     cancelled: watch::Sender<bool>,
+    #[cfg(feature = "direct")]
+    direct: Option<Arc<DirectEndpoint>>,
+    #[cfg(feature = "direct")]
+    direct_cancel: DirectCancel,
 }
 
 #[pymethods]
@@ -321,6 +430,8 @@ impl Assignment {
     }
     fn cancel(&self) {
         self.cancelled.send_replace(true);
+        #[cfg(feature = "direct")]
+        self.direct_cancel.cancel();
     }
     fn open(&self, py: Python<'_>) -> PyResult<WorkerAttempt> {
         self.open_mode(py, true)
@@ -333,22 +444,71 @@ impl Assignment {
     fn open_mode(&self, py: Python<'_>, buffered: bool) -> PyResult<WorkerAttempt> {
         let mut data = self.data.clone();
         let mut cancelled = self.cancelled.subscribe();
-        let attempt = py.detach(|| {
+        #[cfg(feature = "direct")]
+        let direct = self.direct.clone();
+        #[cfg(feature = "direct")]
+        let direct_cancel = self.direct_cancel.clone();
+
+        let (attempt_inner, terminal_replay) = py.detach(|| {
             self.runtime.block_on(async {
+                #[cfg(feature = "direct")]
+                if let Some(ep) = direct {
+                    return tokio::select! {
+                        biased;
+                        res = async {
+                            if buffered {
+                                Attempt::open_with_direct(
+                                    &mut data,
+                                    &self.inner,
+                                    &self.limits,
+                                    self.heartbeat_timeout,
+                                    ep,
+                                    &direct_cancel,
+                                )
+                                .await
+                                .map(|a| {
+                                    let replay = a.terminal_replay();
+                                    (AttemptInner::Direct(a), replay)
+                                })
+                            } else {
+                                Attempt::open_stream_with_direct(
+                                    &mut data,
+                                    &self.inner,
+                                    &self.limits,
+                                    self.heartbeat_timeout,
+                                    ep,
+                                    &direct_cancel,
+                                )
+                                .await
+                                .map(|a| {
+                                    let replay = a.terminal_replay();
+                                    (AttemptInner::DirectStream(a), replay)
+                                })
+                            }
+                        } => match res {
+                            Ok(pair) => Ok(pair),
+                            Err(DirectAttemptError::Rpc(status)) => Err(status_error(status)),
+                            Err(DirectAttemptError::Direct(err)) => Err(direct_error_to_py(err)),
+                        },
+                        _ = wait_for_cancel(&mut cancelled) => Err(error("attempt cancelled")),
+                    };
+                }
                 tokio::select! {
                     attempt = async {
                         if buffered { Attempt::open(&mut data, &self.inner, &self.limits, self.heartbeat_timeout).await }
                         else { Attempt::open_stream(&mut data, &self.inner, &self.limits, self.heartbeat_timeout).await }
-                    } => attempt.map_err(status_error),
+                    } => attempt.map_err(status_error).map(|a| {
+                        let replay = a.terminal_replay;
+                        (AttemptInner::Plain(a), replay)
+                    }),
                     _ = wait_for_cancel(&mut cancelled) => Err(error("attempt cancelled")),
                 }
             })
         })?;
-        let terminal_replay = attempt.terminal_replay;
         Ok(WorkerAttempt {
             terminal_replay,
             runtime: Arc::clone(&self.runtime),
-            inner: Mutex::new((attempt, cancelled)),
+            inner: Mutex::new((attempt_inner, cancelled)),
             assignment: self.inner.clone(),
             data: self.data.clone(),
             limits: self.limits,
@@ -357,12 +517,123 @@ impl Assignment {
     }
 }
 
+enum AttemptInner {
+    Plain(Attempt),
+    #[cfg(feature = "direct")]
+    Direct(DirectAttempt),
+    #[cfg(feature = "direct")]
+    DirectStream(DirectStreamAttempt),
+}
+
+impl AttemptInner {
+    fn inputs(&self) -> &[v2::Object] {
+        match self {
+            Self::Plain(a) => &a.inputs,
+            #[cfg(feature = "direct")]
+            Self::Direct(a) => a.inputs(),
+            #[cfg(feature = "direct")]
+            Self::DirectStream(a) => a.inputs(),
+        }
+    }
+
+    fn params(&self) -> &bytes::Bytes {
+        match self {
+            Self::Plain(a) => &a.params,
+            #[cfg(feature = "direct")]
+            Self::Direct(a) => a.params(),
+            #[cfg(feature = "direct")]
+            Self::DirectStream(a) => a.params(),
+        }
+    }
+
+    fn is_p2p(&self) -> bool {
+        match self {
+            Self::Plain(_) => false,
+            #[cfg(feature = "direct")]
+            Self::Direct(a) => a.direct_path().is_some() || a.client_supports_direct(),
+            #[cfg(feature = "direct")]
+            Self::DirectStream(a) => a.is_p2p(),
+        }
+    }
+
+    fn direct_path(&self) -> Option<&'static str> {
+        match self {
+            Self::Plain(_) => None,
+            #[cfg(feature = "direct")]
+            Self::Direct(a) => a.direct_path().map(|p| p.as_str()),
+            #[cfg(feature = "direct")]
+            Self::DirectStream(a) => a.direct_path().map(|p| p.as_str()),
+        }
+    }
+
+    fn p2p_bytes_in(&self) -> u64 {
+        match self {
+            Self::Plain(_) => 0,
+            #[cfg(feature = "direct")]
+            Self::Direct(a) => a
+                .input_reports()
+                .iter()
+                .map(|r| r.bytes)
+                .fold(0u64, u64::saturating_add),
+            #[cfg(feature = "direct")]
+            Self::DirectStream(a) => a.p2p_bytes_in(),
+        }
+    }
+
+    fn p2p_bytes_out(&self) -> u64 {
+        match self {
+            Self::Plain(_) => 0,
+            #[cfg(feature = "direct")]
+            Self::Direct(_) => 0,
+            #[cfg(feature = "direct")]
+            Self::DirectStream(a) => a.p2p_bytes_out(),
+        }
+    }
+
+    fn set_handler_duration_ms(&mut self, ms: u64) {
+        match self {
+            Self::Plain(a) => a.set_handler_duration_ms(ms),
+            #[cfg(feature = "direct")]
+            Self::Direct(a) => a.set_handler_duration_ms(ms),
+            #[cfg(feature = "direct")]
+            Self::DirectStream(a) => a.set_handler_duration_ms(ms),
+        }
+    }
+
+    #[allow(clippy::result_large_err)]
+    async fn input_chunk(&mut self) -> Result<Option<v2::InputData>, tonic::Status> {
+        match self {
+            Self::Plain(a) => a.input_chunk().await,
+            #[cfg(feature = "direct")]
+            Self::Direct(_) => Ok(None),
+            #[cfg(feature = "direct")]
+            Self::DirectStream(a) => a.input_chunk().await,
+        }
+    }
+
+    #[allow(clippy::result_large_err)]
+    async fn frame(
+        &mut self,
+        data: bytes::Bytes,
+        metadata: HashMap<String, String>,
+        progress: bool,
+    ) -> Result<(), tonic::Status> {
+        match self {
+            Self::Plain(a) => a.frame(data, metadata, progress).await,
+            #[cfg(feature = "direct")]
+            Self::Direct(a) => a.frame(data, metadata, progress).await,
+            #[cfg(feature = "direct")]
+            Self::DirectStream(a) => a.frame(data, metadata, progress).await,
+        }
+    }
+}
+
 #[pyclass(module = "anyserve._native")]
 pub struct WorkerAttempt {
     #[pyo3(get)]
     terminal_replay: bool,
     runtime: SharedRuntime,
-    inner: Mutex<(Attempt, watch::Receiver<bool>)>,
+    inner: Mutex<(AttemptInner, watch::Receiver<bool>)>,
     assignment: v2::Assign,
     data: AttemptClient,
     limits: v2::Limits,
@@ -388,6 +659,42 @@ impl WorkerAttempt {
         self.assignment.metadata.clone()
     }
     #[getter]
+    fn is_p2p(&self) -> PyResult<bool> {
+        Ok(self
+            .inner
+            .lock()
+            .map_err(|_| error("worker attempt lock poisoned"))?
+            .0
+            .is_p2p())
+    }
+    #[getter]
+    fn direct_path(&self) -> PyResult<Option<&'static str>> {
+        Ok(self
+            .inner
+            .lock()
+            .map_err(|_| error("worker attempt lock poisoned"))?
+            .0
+            .direct_path())
+    }
+    #[getter]
+    fn p2p_bytes_in(&self) -> PyResult<u64> {
+        Ok(self
+            .inner
+            .lock()
+            .map_err(|_| error("worker attempt lock poisoned"))?
+            .0
+            .p2p_bytes_in())
+    }
+    #[getter]
+    fn p2p_bytes_out(&self) -> PyResult<u64> {
+        Ok(self
+            .inner
+            .lock()
+            .map_err(|_| error("worker attempt lock poisoned"))?
+            .0
+            .p2p_bytes_out())
+    }
+    #[getter]
     fn inputs(&self, py: Python<'_>) -> PyResult<Py<pyo3::types::PyList>> {
         let inputs = py.detach(|| {
             Ok::<_, PyErr>(
@@ -395,8 +702,8 @@ impl WorkerAttempt {
                     .lock()
                     .map_err(|_| error("worker attempt lock poisoned"))?
                     .0
-                    .inputs
-                    .clone(),
+                    .inputs()
+                    .to_vec(),
             )
         })?;
         objects_to_py(py, &inputs)
@@ -409,7 +716,7 @@ impl WorkerAttempt {
                     .lock()
                     .map_err(|_| error("worker attempt lock poisoned"))?
                     .0
-                    .params
+                    .params()
                     .clone(),
             )
         })?;
@@ -491,12 +798,7 @@ impl WorkerAttempt {
             Some(items) => objects_from_py(items)?,
             None => Vec::new(),
         };
-        self.finish(
-            py,
-            outputs,
-            v2::finish::Outcome::Succeeded(v2::Succeeded {}),
-            handler_duration_ms,
-        )
+        self.finish_succeeded(py, outputs, handler_duration_ms)
     }
     #[pyo3(signature = (message, retryable=false, code=None, handler_duration_ms=None))]
     fn fail(
@@ -510,24 +812,22 @@ impl WorkerAttempt {
         let code = code
             .filter(|c| !c.trim().is_empty())
             .unwrap_or_else(|| "worker_failed".to_owned());
-        self.finish(
+        self.finish_failed(
             py,
-            Vec::new(),
-            v2::finish::Outcome::Failed(v2::ErrorInfo {
+            v2::ErrorInfo {
                 code,
                 message,
                 retryable,
-            }),
+            },
             handler_duration_ms,
         )
     }
 }
 impl WorkerAttempt {
-    fn finish(
+    fn finish_succeeded(
         &self,
         py: Python<'_>,
         outputs: Vec<v2::Object>,
-        outcome: v2::finish::Outcome,
         handler_duration_ms: Option<u64>,
     ) -> PyResult<()> {
         if *self.cancelled.borrow() {
@@ -546,7 +846,98 @@ impl WorkerAttempt {
             self.runtime.block_on(async {
                 tokio::select! {
                     biased;
-                    result = attempt.commit(&mut data, &self.assignment, &self.limits, &outputs, outcome) => result.map_err(status_error),
+                    result = async {
+                        match attempt {
+                            AttemptInner::Plain(a) => a
+                                .commit(
+                                    &mut data,
+                                    &self.assignment,
+                                    &self.limits,
+                                    &outputs,
+                                    v2::finish::Outcome::Succeeded(v2::Succeeded {}),
+                                )
+                                .await
+                                .map_err(status_error),
+                            #[cfg(feature = "direct")]
+                            AttemptInner::Direct(a) => a
+                                .commit_succeeded_objects(
+                                    &mut data,
+                                    &self.assignment,
+                                    &self.limits,
+                                    outputs,
+                                )
+                                .await
+                                .map_err(|e| match e {
+                                    DirectAttemptError::Rpc(s) => status_error(s),
+                                    DirectAttemptError::Direct(d) => direct_error_to_py(d),
+                                }),
+                            #[cfg(feature = "direct")]
+                            AttemptInner::DirectStream(a) => a
+                                .commit_succeeded_objects(
+                                    &mut data,
+                                    &self.assignment,
+                                    &self.limits,
+                                    outputs,
+                                )
+                                .await
+                                .map_err(|e| match e {
+                                    DirectAttemptError::Rpc(s) => status_error(s),
+                                    DirectAttemptError::Direct(d) => direct_error_to_py(d),
+                                }),
+                        }
+                    } => result,
+                    _ = wait_for_cancel(cancelled) => Err(error("attempt cancelled")),
+                }
+            })
+        })
+    }
+
+    fn finish_failed(
+        &self,
+        py: Python<'_>,
+        info: v2::ErrorInfo,
+        handler_duration_ms: Option<u64>,
+    ) -> PyResult<()> {
+        if *self.cancelled.borrow() {
+            return Err(error("attempt cancelled"));
+        }
+        let mut data = self.data.clone();
+        py.detach(|| {
+            let mut inner = self
+                .inner
+                .lock()
+                .map_err(|_| error("worker attempt lock poisoned"))?;
+            let (attempt, cancelled) = &mut *inner;
+            if let Some(ms) = handler_duration_ms {
+                attempt.set_handler_duration_ms(ms);
+            }
+            self.runtime.block_on(async {
+                tokio::select! {
+                    biased;
+                    result = async {
+                        match attempt {
+                            AttemptInner::Plain(a) => a
+                                .commit(
+                                    &mut data,
+                                    &self.assignment,
+                                    &self.limits,
+                                    &[],
+                                    v2::finish::Outcome::Failed(info),
+                                )
+                                .await
+                                .map_err(status_error),
+                            #[cfg(feature = "direct")]
+                            AttemptInner::Direct(a) => a
+                                .commit_failed(&mut data, &self.assignment, &self.limits, info)
+                                .await
+                                .map_err(status_error),
+                            #[cfg(feature = "direct")]
+                            AttemptInner::DirectStream(a) => a
+                                .commit_failed(&mut data, &self.assignment, &self.limits, info)
+                                .await
+                                .map_err(status_error),
+                        }
+                    } => result,
                     _ = wait_for_cancel(cancelled) => Err(error("attempt cancelled")),
                 }
             })

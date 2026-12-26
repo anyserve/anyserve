@@ -16,7 +16,8 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any, Callable, Optional, Sequence
 
-from ._native import WorkerConnection
+from ._native import DirectTransferError, WorkerConnection
+from .direct import DirectEndpoint, DirectOptionArg, normalize_direct_arg
 from .execution import resolve_endpoint
 
 _LOG = logging.getLogger(__name__)
@@ -327,11 +328,14 @@ def serve(
     graceful_shutdown_timeout: float = 30.0,
     load_provider: Optional[Callable[[], dict[str, Any]]] = None,
     connection: Any = None,
+    direct: DirectOptionArg = None,
 ) -> None:
     """Run one or more ``@worker`` handlers over the outbound worker session.
 
     Supports sync functions, sync generators, ``async def`` coroutines, and
     ``async`` generators. Multiple handlers are multiplexed on one session.
+    Pass ``direct=True`` or ``direct=DirectConfig(...)`` to enable the ``iroh``
+    P2P direct data plane (static large objects and full-duplex live streaming).
     """
     handler_pairs, resolved_endpoint = _normalize_serve_args(
         handler, endpoint_or_handler, more_handlers, endpoint
@@ -344,6 +348,19 @@ def serve(
         raise ValueError("graceful_shutdown_timeout must be non-negative")
     resolved_endpoint = resolve_endpoint(resolved_endpoint)
     worker_id = worker_id or f"{socket.gethostname()}-{os.getpid()}"
+    resolved_token = token if token is not None else os.environ.get("ANYSERVE_TOKEN")
+    normalized_direct = normalize_direct_arg(direct, fallback_token=resolved_token)
+    direct_endpoint: Optional[DirectEndpoint] = None
+    owns_direct_endpoint = False
+    if connection is None and normalized_direct is not None:
+        if isinstance(normalized_direct, DirectEndpoint):
+            direct_endpoint = normalized_direct
+        else:
+            direct_endpoint = DirectEndpoint(
+                None if normalized_direct is True else normalized_direct
+            )
+            owns_direct_endpoint = True
+        _LOG.info("iroh P2P direct endpoint bound: %s", direct_endpoint.endpoint_id)
     by_interface = {spec.interface: (fn, spec) for fn, spec in handler_pairs}
     specs = [spec for _, spec in handler_pairs]
     total_concurrency = (
@@ -455,11 +472,20 @@ def serve(
                     }
                     if session_pool:
                         hello["pool"] = session_pool
-                    if namespace is None:
-                        conn = WorkerConnection(resolved_endpoint, hello, token)
+                    if direct_endpoint is None:
+                        if namespace is None:
+                            conn = WorkerConnection(resolved_endpoint, hello, token)
+                        else:
+                            conn = WorkerConnection(
+                                resolved_endpoint, hello, token, namespace=namespace
+                            )
                     else:
                         conn = WorkerConnection(
-                            resolved_endpoint, hello, token, namespace=namespace
+                            resolved_endpoint,
+                            hello,
+                            token,
+                            namespace=namespace,
+                            direct=direct_endpoint,
                         )
                     with active_lock:
                         session_draining = False
@@ -600,10 +626,17 @@ def serve(
             try:
                 async_runner.close()
             finally:
-                if conn is not None:
-                    if preempting_shutdown:
-                        time.sleep(0.05)
-                    conn.close()
+                try:
+                    if conn is not None:
+                        if preempting_shutdown:
+                            time.sleep(0.05)
+                        conn.close()
+                finally:
+                    if owns_direct_endpoint and direct_endpoint is not None:
+                        try:
+                            direct_endpoint.close()
+                        except Exception as exc:
+                            _LOG.warning("closing iroh direct endpoint failed: %s", exc)
 
 
 def _active_ids(active: dict, lock: threading.Lock) -> list[str]:
@@ -638,7 +671,20 @@ def _process_assignment(
     finishing: Callable[[], None] = lambda: None,
     async_runner: Optional[_AsyncLoopRunner] = None,
 ) -> None:
-    attempt = assignment.open_stream() if spec.streaming_input else assignment.open()
+    try:
+        attempt = assignment.open_stream() if spec.streaming_input else assignment.open()
+    except DirectTransferError as exc:
+        # open_with_direct / open_stream_with_direct already committed the
+        # structured non-retryable attempt failure on the control plane before
+        # raising, so skip handler execution without double-failing or closing
+        # the worker session.
+        _LOG.warning(
+            "direct pre-handler transfer failed for %s (%s): %s",
+            spec.interface,
+            getattr(exc, "code", "direct_transfer_failed"),
+            exc,
+        )
+        return
     if attempt.cancelled or attempt.terminal_replay:
         return
     try:
@@ -717,7 +763,15 @@ def _process_assignment(
         if not isinstance(exc, WorkerError):
             _LOG.exception("worker handler failed for interface %s", spec.interface)
         retryable = getattr(exc, "retryable", code == 8)
-        err_code = exc.code if isinstance(exc, WorkerError) else _DEFAULT_ERROR_CODE
+        err_code = (
+            exc.code
+            if isinstance(exc, WorkerError)
+            else (
+                getattr(exc, "code", _DEFAULT_ERROR_CODE)
+                if isinstance(exc, DirectTransferError)
+                else _DEFAULT_ERROR_CODE
+            )
+        )
         handler_ms = max(0, int(round((time.monotonic() - handler_started) * 1000))) if "handler_started" in locals() else None
         finishing()
         _attempt_fail(attempt, _failure_reason(exc), retryable=bool(retryable), code=err_code, handler_duration_ms=handler_ms)

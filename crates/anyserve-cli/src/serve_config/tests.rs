@@ -1256,3 +1256,81 @@ mod postgres_tests {
         assert!(format!("{rev:?}").contains("[redacted]"));
     }
 }
+
+#[test]
+fn p2p_config_parses_toml_env_cli_and_validates() {
+    let from_toml = config_with_env(
+        r#"
+[console]
+listen = "127.0.0.1:3001"
+
+[p2p]
+relay_enabled = true
+relay_url = "https://relay.example.com/p2p"
+relay_auth_token = "p2p-secret-tok"
+max_relay_clients = 256
+"#,
+        ServeOverrides::default(),
+        |_| None,
+    )
+    .unwrap();
+    assert!(from_toml.p2p.relay_enabled);
+    assert_eq!(
+        from_toml.p2p.relay_url.as_deref(),
+        Some("https://relay.example.com/p2p")
+    );
+    assert_eq!(
+        from_toml.p2p.relay_auth_token.as_deref(),
+        Some("p2p-secret-tok")
+    );
+    assert_eq!(from_toml.p2p.max_relay_clients, 256);
+    // Debug output must redact relay_auth_token.
+    let dbg = format!("{:?}", from_toml.p2p);
+    assert!(!dbg.contains("p2p-secret-tok"), "{dbg}");
+    assert!(dbg.contains("[redacted]"), "{dbg}");
+
+    // CLI & env overrides win over TOML.
+    let from_env_cli = config_with_env(
+        "",
+        ServeOverrides {
+            p2p_relay: true,
+            p2p_relay_url: Some("https://cli.example.com/p2p".into()),
+            ..Default::default()
+        },
+        |k| match k {
+            "ANYSERVE_P2P_RELAY_AUTH_TOKEN" => Some("env-relay-tok".into()),
+            _ => None,
+        },
+    )
+    .unwrap();
+    assert!(from_env_cli.p2p.relay_enabled);
+    assert_eq!(
+        from_env_cli.p2p.relay_url.as_deref(),
+        Some("https://cli.example.com/p2p")
+    );
+    assert_eq!(
+        from_env_cli.p2p.relay_auth_token.as_deref(),
+        Some("env-relay-tok")
+    );
+
+    // Invalid scheme rejected.
+    let bad_scheme = config_with_env(
+        "[p2p]\nrelay_url = \"ws://bad.example.com/p2p\"\n",
+        ServeOverrides::default(),
+        |_| None,
+    )
+    .unwrap_err();
+    assert!(bad_scheme.to_string().contains("http://"), "{bad_scheme}");
+
+    // Zero max_relay_clients rejected.
+    let bad_cap = config_with_env(
+        "[p2p]\nmax_relay_clients = 0\n",
+        ServeOverrides::default(),
+        |_| None,
+    )
+    .unwrap_err();
+    assert!(
+        bad_cap.to_string().contains("max_relay_clients"),
+        "{bad_cap}"
+    );
+}

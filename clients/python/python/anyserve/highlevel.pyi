@@ -1,5 +1,6 @@
 from dataclasses import dataclass
 from typing import Any, Callable, Literal, Sequence
+from .direct import DirectOptionArg
 
 HandlerCodec = Literal["bytes", "json"]
 
@@ -44,4 +45,5 @@ def serve(
     graceful_shutdown_timeout: float = ...,
     load_provider: Callable[[], dict[str, Any]] | None = ...,
     connection: Any = ...,
+    direct: DirectOptionArg = ...,
 ) -> None: ...

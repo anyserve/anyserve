@@ -1,4 +1,12 @@
 from typing import Any, TypedDict
+from .direct import (
+    DirectConfig as DirectConfig,
+    DirectEndpoint as DirectEndpoint,
+    DirectEndpointStatus as DirectEndpointStatus,
+    DirectOptionArg as DirectOptionArg,
+    DirectPingResult as DirectPingResult,
+    DirectTransferError as DirectTransferError,
+)
 from .execution import (
     AsyncExecutionClient as AsyncAnyserveClient,
     AsyncExecutionClient as AsyncExecutionClient,
@@ -36,6 +44,10 @@ class AttemptContext:
     params: bytes
     cancelled: bool
     terminal_replay: bool
+    is_p2p: bool
+    direct_path: str | None
+    p2p_bytes_in: int
+    p2p_bytes_out: int
     def input_chunk(self) -> dict[str, Any] | None: ...
     def frame(self, data: bytes, metadata: dict[str, str] | None = ..., progress: bool = ...) -> None: ...
     def complete(self, outputs: list[ObjectRef] | None = ..., handler_duration_ms: int | None = ...) -> None: ...
@@ -45,7 +57,16 @@ class WorkerConnection:
     session_id: str
     generation: int
     resumed_lease_ids: list[str]
-    def __init__(self, endpoint: str, hello: dict[str, Any], token: str | None = ..., namespace: str | None = ...) -> None: ...
+    direct_endpoint_id: str | None
+    def __init__(
+        self,
+        endpoint: str,
+        hello: dict[str, Any],
+        token: str | None = ...,
+        namespace: str | None = ...,
+        direct: DirectOptionArg = ...,
+    ) -> None: ...
+    def direct_status(self) -> DirectEndpointStatus | None: ...
     def receive(self, timeout_secs: float = ...) -> dict[str, Any] | None: ...
     def credit(self, free_slots: int) -> None: ...
     def accept(self, lease_id: str, accepted: bool = ..., reason: str = ...) -> None: ...

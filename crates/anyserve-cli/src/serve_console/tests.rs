@@ -58,7 +58,11 @@ impl ConsoleClient {
                 public_endpoint: meta.public_endpoint,
                 auth_portal_url: meta.auth_portal_url,
                 public_demo_namespace: meta.public_demo_namespace,
+                p2p_relay_enabled: meta.p2p_relay_enabled,
+                p2p_relay_url: meta.p2p_relay_url,
             }),
+            #[cfg(feature = "direct")]
+            p2p_relay: meta.p2p_relay,
             settings: super::settings::SettingsStore::new(meta.settings_path),
         };
         let app = router(state);
@@ -107,12 +111,7 @@ async fn spawn_console_auth(runtime: Runtime, auth: AuthPolicy) -> ConsoleClient
     let meta = ControlPlaneMetadata {
         grpc_enabled: true,
         grpc_listen: "127.0.0.1:50052".into(),
-        grpc_tls_enabled: false,
-        public_endpoint: None,
-        auth_portal_url: None,
-        public_demo_namespace: None,
-        revocation_sync_ok: None,
-        settings_path: None,
+        ..ControlPlaneMetadata::default()
     };
     ConsoleClient::spawn(runtime, auth, meta).await
 }
@@ -1138,10 +1137,7 @@ async fn overview_exposes_health_control_plane_budgets_journal_policies_and_pool
             grpc_listen: "0.0.0.0:50062".into(),
             grpc_tls_enabled: true,
             public_endpoint: Some("wss://anyserve.example.com".into()),
-            auth_portal_url: None,
-            public_demo_namespace: None,
-            revocation_sync_ok: None,
-            settings_path: None,
+            ..ControlPlaneMetadata::default()
         },
     )
     .await;
@@ -1267,11 +1263,7 @@ async fn run_server_serves_control_plane_metadata_and_shuts_down_cleanly() {
         grpc_enabled: true,
         grpc_listen: "127.0.0.1:50099".into(),
         grpc_tls_enabled: true,
-        public_endpoint: None,
-        auth_portal_url: None,
-        public_demo_namespace: None,
-        revocation_sync_ok: None,
-        settings_path: None,
+        ..ControlPlaneMetadata::default()
     };
     let task = tokio::spawn(run_server(
         addr,
@@ -1627,7 +1619,11 @@ async fn cors_middleware_allows_only_configured_origins() {
             public_endpoint: None,
             auth_portal_url: None,
             public_demo_namespace: None,
+            p2p_relay_enabled: false,
+            p2p_relay_url: None,
         }),
+        #[cfg(feature = "direct")]
+        p2p_relay: None,
         settings: super::settings::SettingsStore::default(),
     };
     let handle = tokio::spawn(async move { axum::serve(listener, router(state)).await.unwrap() });
@@ -1829,6 +1825,8 @@ async fn overview_omits_recommended_poll_ms_when_none_and_serializes_when_some()
         console_listen: "127.0.0.1:3001".into(),
         public_endpoint: None,
         auth_portal_url: None,
+        p2p_relay_enabled: false,
+        p2p_relay_url: None,
         auth_enabled: false,
         generation: 1,
         retained_jobs: 0,
@@ -1974,9 +1972,7 @@ async fn console_info_worker_drain_tenant_overview_redaction_and_metrics_work() 
             grpc_tls_enabled: false,
             public_endpoint: Some("https://relay.example.com".into()),
             auth_portal_url: Some("https://relay.example.com/tokens".into()),
-            public_demo_namespace: None,
-            revocation_sync_ok: None,
-            settings_path: None,
+            ..ControlPlaneMetadata::default()
         },
     )
     .await;
@@ -2194,12 +2190,8 @@ async fn metrics_output_is_strictly_contiguous_avoids_other_collision_and_expose
         ControlPlaneMetadata {
             grpc_enabled: false,
             grpc_listen: "127.0.0.1:50052".into(),
-            grpc_tls_enabled: false,
-            public_endpoint: None,
-            auth_portal_url: None,
-            public_demo_namespace: None,
             revocation_sync_ok: Some(Arc::clone(&sync_ok)),
-            settings_path: None,
+            ..ControlPlaneMetadata::default()
         },
     )
     .await;
@@ -2585,12 +2577,8 @@ async fn settings_api_enforces_operator_auth_updates_live_persists_and_resets() 
         ControlPlaneMetadata {
             grpc_enabled: true,
             grpc_listen: "127.0.0.1:50052".into(),
-            grpc_tls_enabled: false,
-            public_endpoint: None,
-            auth_portal_url: None,
-            public_demo_namespace: None,
-            revocation_sync_ok: None,
             settings_path: Some(settings_path.clone()),
+            ..ControlPlaneMetadata::default()
         },
     )
     .await;
@@ -2941,7 +2929,11 @@ async fn console_routes_multi_shard_state_and_tracks_replaced_shard_zero() {
             public_endpoint: None,
             auth_portal_url: None,
             public_demo_namespace: None,
+            p2p_relay_enabled: false,
+            p2p_relay_url: None,
         }),
+        #[cfg(feature = "direct")]
+        p2p_relay: None,
         settings: super::settings::SettingsStore::default(),
     };
     let handle = tokio::spawn(async move { axum::serve(listener, router(state)).await.unwrap() });
@@ -3054,12 +3046,10 @@ async fn public_demo_namespace_is_strictly_read_only_and_isolated() {
         ControlPlaneMetadata {
             grpc_enabled: true,
             grpc_listen: "127.0.0.1:50052".into(),
-            grpc_tls_enabled: false,
             public_endpoint: Some("https://demo.example.com".into()),
             auth_portal_url: Some("https://demo.example.com/tokens".into()),
             public_demo_namespace: Some("demo-live".into()),
-            revocation_sync_ok: None,
-            settings_path: None,
+            ..ControlPlaneMetadata::default()
         },
     )
     .await;
@@ -3182,12 +3172,10 @@ async fn public_demo_caches_read_only_responses_and_sets_poll_cadence() {
         ControlPlaneMetadata {
             grpc_enabled: true,
             grpc_listen: "127.0.0.1:50052".into(),
-            grpc_tls_enabled: false,
             public_endpoint: Some("https://demo.example.com".into()),
             auth_portal_url: Some("https://demo.example.com/tokens".into()),
             public_demo_namespace: Some("demo-live".into()),
-            revocation_sync_ok: None,
-            settings_path: None,
+            ..ControlPlaneMetadata::default()
         },
     )
     .await;
@@ -3278,7 +3266,11 @@ async fn public_demo_caches_read_only_responses_and_sets_poll_cadence() {
             public_endpoint: None,
             auth_portal_url: None,
             public_demo_namespace: Some("demo-live".into()),
+            p2p_relay_enabled: false,
+            p2p_relay_url: None,
         }),
+        #[cfg(feature = "direct")]
+        p2p_relay: None,
         settings: super::settings::SettingsStore::new(None),
     });
     let empty_cors_task = tokio::spawn(async move {
@@ -3299,6 +3291,297 @@ async fn public_demo_caches_read_only_responses_and_sets_poll_cadence() {
     assert_eq!(empty_cors_resp.headers()["vary"], "Authorization");
     empty_cors_task.abort();
 
+    drop(c);
+    runtime.shutdown().await;
+}
+
+#[cfg(feature = "direct")]
+#[tokio::test]
+async fn embedded_p2p_relay_authenticates_forwards_and_reports_metrics() {
+    use anyserve_client::direct::{DirectCancel, DirectConfig, DirectEndpoint, DirectPath};
+    use anyserve_client::execution::DirectWorkerSession;
+    use bytes::Bytes;
+    use std::collections::HashMap;
+
+    let runtime = test_runtime().await;
+    let auth = Arc::new(AuthPolicy::new(
+        vec!["cli-p2p-tok".into()],
+        vec!["wrk-p2p-tok".into()],
+    ));
+    let relay = crate::p2p_relay::EmbeddedP2pRelay::new(Arc::clone(&auth), None, 64);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let relay_url = format!("http://{addr}/p2p");
+    let ws_url = format!("ws://{addr}");
+    let state = AppState {
+        router: anyserve_core::router::RuntimeRouter::single(runtime.clone()),
+        auth: Arc::clone(&auth),
+        revocation_sync_ok: None,
+        allowed_origins: Arc::new(BTreeSet::new()),
+        mode: runtime_mode_summary(RuntimeMode::Memory),
+        control_plane: Arc::new(ControlPlaneStatic {
+            grpc_enabled: false,
+            grpc_listen: "127.0.0.1:50052".into(),
+            grpc_tls_enabled: false,
+            console_listen: addr.to_string(),
+            public_endpoint: None,
+            auth_portal_url: None,
+            public_demo_namespace: None,
+            p2p_relay_enabled: true,
+            p2p_relay_url: Some(relay_url.clone()),
+        }),
+        p2p_relay: Some(relay),
+        settings: super::settings::SettingsStore::default(),
+    };
+    let handle = tokio::spawn(async move { axum::serve(listener, router(state)).await.unwrap() });
+    let c = ConsoleClient {
+        http: Client::new(),
+        base: format!("http://{addr}"),
+        handle,
+    };
+
+    // 1. Discovery & relay health/probe endpoints.
+    let info = c.json(Method::GET, "/api/info", None).await;
+    assert_eq!(info["p2p_relay_enabled"], true);
+    assert_eq!(info["p2p_relay_url"], relay_url);
+
+    let ping_resp = c.send(Method::GET, "/p2p/ping", None).await;
+    assert_eq!(ping_resp.status().as_u16(), 200);
+    assert_eq!(ping_resp.headers()["access-control-allow-origin"], "*");
+
+    let gen204 = c
+        .http
+        .get(format!("{}/p2p/generate_204", c.base))
+        .header("X-Iroh-Challenge", "probe_42")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(gen204.status().as_u16(), 204);
+    assert_eq!(gen204.headers()["x-iroh-response"], "response probe_42");
+
+    // 2. Unauthorized peer cannot register on the embedded relay (increments auth rejections).
+    let rejections_before = auth.auth_rejections_total();
+    let bad_ep = DirectEndpoint::bind(DirectConfig {
+        relay_url: Some(relay_url.clone()),
+        relay_auth_token: Some("wrong-token".into()),
+        bind_addr: Some(std::net::SocketAddr::from(([127, 0, 0, 1], 0))),
+        advertise_direct_addrs: false,
+        ..DirectConfig::default()
+    })
+    .await
+    .unwrap();
+    wait_until(|| auth.auth_rejections_total() > rejections_before).await;
+    bad_ep.close().await;
+
+    // 3. Authorized direct worker + direct client connect via ws:// AND relay all P2P
+    //    signaling/data through the embedded /p2p/ relay (`advertise_direct_addrs = false`).
+    let worker_ep = DirectEndpoint::bind(DirectConfig {
+        relay_url: Some(relay_url.clone()),
+        relay_auth_token: Some("wrk-p2p-tok".into()),
+        bind_addr: Some(std::net::SocketAddr::from(([127, 0, 0, 1], 0))),
+        advertise_direct_addrs: false,
+        threshold_bytes: 1024,
+        ..DirectConfig::default()
+    })
+    .await
+    .unwrap();
+    let mut ws = DirectWorkerSession::connect(
+        &ws_url,
+        Some("wrk-p2p-tok"),
+        v2::Hello {
+            worker_id: "w-embedded-relay".into(),
+            interfaces: vec!["p2p.relay.obj".into(), "p2p.relay.stream".into()],
+            max_concurrency: 2,
+            ..Default::default()
+        },
+        Arc::clone(&worker_ep),
+    )
+    .await
+    .unwrap();
+    let limits = match ws.session.messages.message().await.unwrap().unwrap().msg {
+        Some(v2::server_message::Msg::Welcome(w)) => w.limits.unwrap(),
+        other => panic!("expected welcome, got {other:?}"),
+    };
+    ws.session
+        .control
+        .send(v2::WorkerMessage {
+            msg: Some(v2::worker_message::Msg::Credit(v2::Credit {
+                free_slots: 2,
+            })),
+        })
+        .await
+        .unwrap();
+
+    let w_task = tokio::spawn(async move {
+        for _ in 0..2 {
+            let Some(Ok(v2::ServerMessage {
+                msg: Some(v2::server_message::Msg::Assign(assign)),
+            })) = ws.session.messages.message().await.transpose()
+            else {
+                break;
+            };
+            ws.session
+                .control
+                .send(v2::WorkerMessage {
+                    msg: Some(v2::worker_message::Msg::AssignReply(v2::AssignReply {
+                        lease_id: assign.lease_id.clone(),
+                        accepted: true,
+                        reject_reason: String::new(),
+                    })),
+                })
+                .await
+                .unwrap();
+            if assign.interface == "p2p.relay.obj" {
+                let mut att = ws
+                    .open_attempt(
+                        &assign,
+                        &limits,
+                        Duration::from_secs(5),
+                        &DirectCancel::new(),
+                    )
+                    .await
+                    .unwrap();
+                let data = match &att.inputs()[0].body {
+                    Some(v2::object::Body::Inline(b)) => b.clone(),
+                    other => panic!("expected resolved inline bytes, got {other:?}"),
+                };
+                att.finish_succeeded(vec![(data, HashMap::new())])
+                    .await
+                    .unwrap();
+            } else {
+                let mut att = ws
+                    .open_stream_attempt(
+                        &assign,
+                        &limits,
+                        Duration::from_secs(5),
+                        &DirectCancel::new(),
+                    )
+                    .await
+                    .unwrap();
+                assert!(att.is_p2p());
+                while let Some(chunk) = att.input_chunk().await.unwrap() {
+                    att.frame(chunk.data, HashMap::new(), false).await.unwrap();
+                }
+                att.finish_succeeded(Vec::new()).await.unwrap();
+            }
+            ws.session
+                .control
+                .send(v2::WorkerMessage {
+                    msg: Some(v2::worker_message::Msg::Credit(v2::Credit {
+                        free_slots: 2,
+                    })),
+                })
+                .await
+                .unwrap();
+        }
+    });
+
+    let mut client = ExecutionClient::connect_with_token(&ws_url, Some("cli-p2p-tok"))
+        .await
+        .unwrap()
+        .with_direct(DirectConfig {
+            relay_url: Some(relay_url.clone()),
+            relay_auth_token: Some("cli-p2p-tok".into()),
+            bind_addr: Some(std::net::SocketAddr::from(([127, 0, 0, 1], 0))),
+            advertise_direct_addrs: false,
+            threshold_bytes: 1024,
+            ..DirectConfig::default()
+        });
+
+    // 3a. Large static object over embedded relay.
+    let payload = Bytes::from(vec![0x5Au8; 64 * 1024]);
+    let mut evs = client
+        .invoke_direct(v2::JobSpec {
+            demand: Some(v2::Demand {
+                interface: "p2p.relay.obj".into(),
+                ..Default::default()
+            }),
+            inputs: vec![v2::Object {
+                body: Some(v2::object::Body::Inline(payload.clone())),
+                ..Default::default()
+            }],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let mut got_obj = None;
+    while let Some(ev) = evs.message().await.unwrap() {
+        if let Some(v2::execution_event::Event::Finished(fin)) = ev.event {
+            assert_eq!(fin.state, v2::JobState::Succeeded as i32);
+            got_obj = Some(fin.outputs);
+            break;
+        }
+    }
+    let outputs = got_obj.expect("expected Finished");
+    assert!(matches!(&outputs[0].body, Some(v2::object::Body::Inline(b)) if b == &payload));
+
+    // 3b. Full-duplex P2P stream over embedded relay.
+    let mut stream_inv = client
+        .invoke_stream_direct(v2::JobSpec {
+            demand: Some(v2::Demand {
+                interface: "p2p.relay.stream".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    stream_inv
+        .send(Bytes::from_static(b"via-embedded-relay"))
+        .await
+        .unwrap();
+    stream_inv.finish_input().await.unwrap();
+    let mut stream_chunks = Vec::new();
+    while let Some(ev) = stream_inv.message().await.unwrap() {
+        match ev.event {
+            Some(v2::execution_event::Event::Output(out)) => {
+                stream_chunks.push(out.data);
+            }
+            Some(v2::execution_event::Event::Finished(fin)) => {
+                assert_eq!(fin.state, v2::JobState::Succeeded as i32);
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(
+        stream_chunks,
+        vec![Bytes::from_static(b"via-embedded-relay")]
+    );
+    assert!(matches!(
+        stream_inv.direct_path(),
+        Some(DirectPath::Direct | DirectPath::Relay)
+    ));
+
+    // 4. Verify Prometheus /metrics includes valid P2P relay families and live accepts >= 2.
+    let prom = c.text("/metrics", Some("cli-p2p-tok")).await;
+    assert_valid_prometheus_grouping(&prom);
+    assert!(prom.contains("anyserve_p2p_relay_clients "), "{prom}");
+    assert!(prom.contains("anyserve_p2p_relay_accepts_total "), "{prom}");
+    assert!(
+        prom.contains("anyserve_p2p_relay_bytes_sent_total "),
+        "{prom}"
+    );
+    let accepts: u64 = prom
+        .lines()
+        .find_map(|l| l.strip_prefix("anyserve_p2p_relay_accepts_total "))
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(0);
+    assert!(
+        accepts >= 2,
+        "expected >= 2 relay accepts (client + worker), got {accepts}"
+    );
+
+    w_task.await.unwrap();
+    worker_ep.close().await;
+    client
+        .direct_endpoint()
+        .await
+        .unwrap()
+        .unwrap()
+        .close()
+        .await;
     drop(c);
     runtime.shutdown().await;
 }

@@ -101,9 +101,12 @@ export function KeyValueGrid({ entries, emptyMessage }: { entries: Record<string
   if (items.length === 0) return <EmptyState message={emptyMessage} inline />;
   return (
     <div className="kv-list">
-      {items.map(([k, v]) => (
-        <div key={k} className="kv-item"><span className="kv-item__key">{k}</span><code className="kv-item__val">{String(v)}</code></div>
-      ))}
+      {items.map(([k, v]) => {
+        const display = typeof v === "string" && v.startsWith("anyserve+iroh://") ? redactDirectUri(v) : String(v);
+        return (
+          <div key={k} className="kv-item"><span className="kv-item__key">{k}</span><code className="kv-item__val">{display}</code></div>
+        );
+      })}
     </div>
   );
 }

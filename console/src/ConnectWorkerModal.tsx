@@ -78,8 +78,17 @@ export function ConnectWorkerModal({ open, controlPlane, onClose }: ConnectWorke
   const grpcDisabled = controlPlane?.grpc_enabled === false;
   const isWebSocket = grpcDisabled || endpoint.startsWith("wss://") || endpoint.startsWith("ws://");
   const authEnabled = Boolean(controlPlane?.auth_enabled);
+  const p2pRelayEnabled = Boolean(controlPlane?.p2p_relay_enabled);
+  const p2pRelayUrl = controlPlane?.p2p_relay_url?.trim() || (p2pRelayEnabled ? "/p2p" : null);
   const tokenLine = authEnabled ? 'export ANYSERVE_TOKEN="<worker-token>"\n' : "";
   const clientTokenLine = authEnabled ? 'export ANYSERVE_TOKEN="<client-token>"\n' : "";
+  const pyDirectSnippet = p2pRelayUrl
+    ? `    serve(echo, endpoint="${endpoint}", direct=DirectConfig(relay_url="${p2pRelayUrl}"))`
+    : `    serve(echo, endpoint="${endpoint}")  # pass direct=True for iroh P2P`;
+  const pyImports = p2pRelayUrl ? "from anyserve import DirectConfig, serve, worker" : "from anyserve import serve, worker";
+  const rustDirectFlags = p2pRelayUrl
+    ? ` \\\n  --direct \\\n  --direct-relay-url "${p2pRelayUrl}"`
+    : " \\\n  --direct";
 
   return (
     <div
@@ -105,6 +114,7 @@ export function ConnectWorkerModal({ open, controlPlane, onClose }: ConnectWorke
         <div className="modal__meta">
           <span className="tag mono">Endpoint: {endpoint}</span>
           {grpcDisabled ? <span className="tag">HTTP/WS transport (gRPC disabled)</span> : null}
+          {p2pRelayUrl ? <span className="tag mono">P2P relay: {p2pRelayUrl}</span> : null}
           <span className={`tag ${authEnabled ? "tag--warn" : ""}`}>
             {authEnabled ? "Worker token required (ANYSERVE_TOKEN)" : "Auth disabled (local mode)"}
           </span>
@@ -134,7 +144,7 @@ export function ConnectWorkerModal({ open, controlPlane, onClose }: ConnectWorke
               />
               <CopyableBlock
                 title="2. Run worker.py"
-                code={`cat <<'PY' > worker.py\nfrom anyserve import serve, worker\n\n@worker(interface="demo.echo.v1", pool="default", max_active_leases=4)\ndef echo(payload: bytes) -> bytes:\n    return payload\n\nif __name__ == "__main__":\n    serve(echo, endpoint="${endpoint}")\nPY\n${tokenLine}ANYSERVE_ENDPOINT="${endpoint}" python worker.py`}
+                code={`cat <<'PY' > worker.py\n${pyImports}\n\n@worker(interface="demo.echo.v1", pool="default", max_active_leases=4)\ndef echo(payload: bytes) -> bytes:\n    return payload\n\nif __name__ == "__main__":\n${pyDirectSnippet}\nPY\n${tokenLine}ANYSERVE_ENDPOINT="${endpoint}" python worker.py`}
               />
             </>
           ) : null}
@@ -155,12 +165,12 @@ export function ConnectWorkerModal({ open, controlPlane, onClose }: ConnectWorke
           {tab === "rust" ? (
             <>
               <CopyableBlock
-                title="1. Run the repository Rust worker example"
-                code={`${tokenLine}cargo run --locked -p anyserve-demo -- \\\n  --mode worker \\\n  --endpoint "${endpoint}" \\\n  --worker-id rust-worker-01`}
+                title="1. Run the repository Rust worker example (with iroh P2P)"
+                code={`${tokenLine}cargo run --locked -p anyserve-demo -- \\\n  --mode worker \\\n  --endpoint "${endpoint}" \\\n  --worker-id rust-worker-01${rustDirectFlags}`}
               />
               <CopyableBlock
                 title="2. Embed anyserve-client in Rust"
-                code={`use anyserve_client::execution::WorkerSession;\n// Connect outbound session to "${endpoint}" and register\n// interfaces, attributes, pool, and capacity via WorkerSession::connect.`}
+                code={`use anyserve_client::execution::DirectWorkerSession;\n// Connect outbound session to "${endpoint}" with an iroh DirectEndpoint\n// to serve static large objects and full-duplex P2P streams directly.`}
               />
             </>
           ) : null}

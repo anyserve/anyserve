@@ -47,6 +47,9 @@ export function OverviewPane({
         ...(consoleListen
           ? [{ label: "Console listen", value: consoleListen, mono: true, tag: `Auth: ${cp.auth_enabled ? "On" : "Off"}` }]
           : []),
+        ...(cp.p2p_relay_enabled
+          ? [{ label: "P2P relay", value: cp.p2p_relay_url?.trim() || "/p2p", mono: true, tag: "iroh-relay" }]
+          : []),
         { label: "Leader generation", value: `#${formatNumber(cp.generation)}` },
         { label: "Priority / Max attempts", value: `${cp.priority_levels} / ${cp.default_max_attempts}` },
         { label: "Heartbeat / Timeout", value: `${formatDuration(cp.heartbeat_interval_ms)} / ${formatDuration(cp.heartbeat_timeout_ms)}` },

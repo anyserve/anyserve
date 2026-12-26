@@ -220,6 +220,34 @@ impl DirectAttempt {
         Ok(())
     }
 
+    /// Reconnect-safe variant accepting full [`v2::Object`] outputs: inline
+    /// payloads above threshold are staged over `iroh` while existing URI
+    /// references are preserved verbatim.
+    pub async fn commit_succeeded_objects(
+        &mut self,
+        data: &mut AttemptClient,
+        assignment: &v2::Assign,
+        limits: &v2::Limits,
+        outputs: Vec<v2::Object>,
+    ) -> Result<(), DirectAttemptError> {
+        let objects = self.stage_objects(outputs)?;
+        self.attempt
+            .commit(
+                data,
+                assignment,
+                limits,
+                &objects,
+                v2::finish::Outcome::Succeeded(v2::Succeeded {}),
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Observed transport path from any direct input fetched for this attempt.
+    pub fn direct_path(&self) -> Option<crate::direct::DirectPath> {
+        self.input_reports.first().map(|r| r.path)
+    }
+
     /// Finishes the attempt with a structured failure outcome.
     pub async fn finish_failed(&mut self, info: v2::ErrorInfo) -> Result<(), Status> {
         self.attempt
@@ -262,20 +290,358 @@ impl DirectAttempt {
             })
             .collect()
     }
+
+    fn stage_objects(
+        &self,
+        outputs: Vec<v2::Object>,
+    ) -> Result<Vec<v2::Object>, crate::direct::DirectError> {
+        outputs
+            .into_iter()
+            .map(|obj| match obj.body {
+                Some(v2::object::Body::Inline(data)) => self.attempt.stage_direct_output_inner(
+                    data,
+                    obj.metadata,
+                    &self.direct,
+                    &self.input_reports,
+                ),
+                _ => Ok(obj),
+            })
+            .collect()
+    }
+}
+
+/// An attempt opened via [`Attempt::open_stream_with_direct`] or
+/// [`crate::execution::DirectWorkerSession::open_stream_attempt`].
+///
+/// When the invoking client provided `metadata["anyserve.direct_stream_uri"]`
+/// (`anyserve+iroh://`), all streaming input chunks and output/progress frames
+/// flow directly peer-to-peer over `iroh` QUIC (`anyserve/p2p-stream/1`) with
+/// zero payload bytes relayed through the control plane. When a legacy
+/// non-direct client invokes the same streaming worker, this transparently
+/// operates over the standard control-plane stream.
+#[cfg(feature = "direct")]
+pub struct DirectStreamAttempt {
+    attempt: Attempt,
+    direct: std::sync::Arc<crate::direct::DirectEndpoint>,
+    p2p: Option<crate::direct::P2pWorkerStream>,
+    cancel: crate::direct::DirectCancel,
+    p2p_seq: u64,
+    has_exposed_output: bool,
+}
+
+#[cfg(feature = "direct")]
+impl DirectStreamAttempt {
+    /// Returns `true` when this attempt is streaming directly peer-to-peer over `iroh` QUIC.
+    pub fn is_p2p(&self) -> bool {
+        self.p2p.is_some()
+    }
+
+    /// Observed P2P transport path (`direct` or `relay`), if running in P2P streaming mode.
+    pub fn direct_path(&self) -> Option<crate::direct::DirectPath> {
+        self.p2p.as_ref().map(crate::direct::P2pWorkerStream::path)
+    }
+
+    /// Cumulative input bytes received directly over the QUIC P2P stream.
+    pub fn p2p_bytes_in(&self) -> u64 {
+        self.p2p
+            .as_ref()
+            .map_or(0, crate::direct::P2pWorkerStream::bytes_in)
+    }
+
+    /// Cumulative output bytes sent directly over the QUIC P2P stream.
+    pub fn p2p_bytes_out(&self) -> u64 {
+        self.p2p
+            .as_ref()
+            .map_or(0, crate::direct::P2pWorkerStream::bytes_out)
+    }
+
+    /// Resolved initial inline/URI inputs from `Assign.inline_inputs`.
+    pub fn inputs(&self) -> &[v2::Object] {
+        &self.attempt.inputs
+    }
+
+    /// Job parameters.
+    pub fn params(&self) -> &Bytes {
+        &self.attempt.params
+    }
+
+    /// Assignment metadata copied from `Assign.metadata`.
+    pub fn metadata(&self) -> &HashMap<String, String> {
+        &self.attempt.metadata
+    }
+
+    /// Whether this lease was reopened solely to validate a repeated terminal receipt.
+    pub fn terminal_replay(&self) -> bool {
+        self.attempt.terminal_replay
+    }
+
+    /// Returns `true` when the caller advertised `anyserve.direct = "1"`.
+    pub fn client_supports_direct(&self) -> bool {
+        self.attempt.client_supports_direct()
+    }
+
+    /// Records monotonic handler execution time in milliseconds.
+    pub fn set_handler_duration_ms(&mut self, duration_ms: u64) {
+        self.attempt.set_handler_duration_ms(duration_ms);
+    }
+
+    /// Reads the next input chunk either directly from the `iroh` QUIC stream
+    /// or from the control-plane attempt stream (for legacy callers).
+    pub async fn input_chunk(&mut self) -> Result<Option<v2::InputData>, Status> {
+        if let Some(p2p) = self.p2p.as_mut() {
+            return match p2p.recv_input(&self.cancel).await {
+                Ok(Some(crate::direct::DirectStreamInput::Chunk { data, metadata })) => {
+                    self.p2p_seq = self.p2p_seq.saturating_add(1);
+                    Ok(Some(v2::InputData {
+                        sequence: self.p2p_seq,
+                        data,
+                        last: false,
+                        metadata,
+                        object_index: Some(0),
+                        uri: String::new(),
+                        parameter_chunk: false,
+                        object_end: true,
+                    }))
+                }
+                Ok(Some(crate::direct::DirectStreamInput::End)) | Ok(None) => Ok(None),
+                Ok(Some(crate::direct::DirectStreamInput::Cancel { reason })) => {
+                    self.cancel.cancel();
+                    Err(Status::cancelled(if reason.is_empty() {
+                        "cancelled by peer".to_owned()
+                    } else {
+                        reason
+                    }))
+                }
+                Err(err) => Err(err.into_status()),
+            };
+        }
+        self.attempt.input_chunk().await
+    }
+
+    /// Emits one output or progress frame directly over the `iroh` QUIC stream
+    /// when in P2P mode, or over the control-plane stream for legacy callers.
+    pub async fn frame(
+        &mut self,
+        data: Bytes,
+        metadata: HashMap<String, String>,
+        progress: bool,
+    ) -> Result<(), Status> {
+        if let Some(p2p) = self.p2p.as_mut() {
+            if !progress {
+                self.has_exposed_output = true;
+            }
+            return p2p
+                .send_output(data, &metadata, progress, &self.cancel)
+                .await
+                .map_err(crate::direct::DirectError::into_status);
+        }
+        if !progress {
+            self.has_exposed_output = true;
+        }
+        self.attempt.frame(data, metadata, progress).await
+    }
+
+    /// Completes the P2P stream (sending `StreamDone` and waiting for client `AckDone`)
+    /// and commits `Succeeded` on the control plane with SDK-reported P2P telemetry.
+    pub async fn finish_succeeded(
+        &mut self,
+        outputs: Vec<(Bytes, HashMap<String, String>)>,
+    ) -> Result<(), DirectAttemptError> {
+        let objects = self.finalize_p2p_outputs(outputs).await?;
+        self.attempt
+            .finish(&objects, v2::finish::Outcome::Succeeded(v2::Succeeded {}))
+            .await?;
+        Ok(())
+    }
+
+    /// Reconnect-safe variant of [`DirectStreamAttempt::finish_succeeded`].
+    pub async fn commit_succeeded(
+        &mut self,
+        data: &mut AttemptClient,
+        assignment: &v2::Assign,
+        limits: &v2::Limits,
+        outputs: Vec<(Bytes, HashMap<String, String>)>,
+    ) -> Result<(), DirectAttemptError> {
+        let objects = self.finalize_p2p_outputs(outputs).await?;
+        self.attempt
+            .commit(
+                data,
+                assignment,
+                limits,
+                &objects,
+                v2::finish::Outcome::Succeeded(v2::Succeeded {}),
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Reconnect-safe variant accepting full [`v2::Object`] outputs.
+    pub async fn commit_succeeded_objects(
+        &mut self,
+        data: &mut AttemptClient,
+        assignment: &v2::Assign,
+        limits: &v2::Limits,
+        outputs: Vec<v2::Object>,
+    ) -> Result<(), DirectAttemptError> {
+        let objects = self.finalize_p2p_object_outputs(outputs).await?;
+        self.attempt
+            .commit(
+                data,
+                assignment,
+                limits,
+                &objects,
+                v2::finish::Outcome::Succeeded(v2::Succeeded {}),
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Finishes the attempt with a structured failure outcome, notifying the
+    /// P2P peer first and preventing retries if output was already exposed.
+    pub async fn finish_failed(&mut self, mut info: v2::ErrorInfo) -> Result<(), Status> {
+        if self.has_exposed_output {
+            info.retryable = false;
+        }
+        if let Some(p2p) = self.p2p.as_mut() {
+            p2p.send_error(&info.code, &info.message, info.retryable)
+                .await;
+        }
+        self.attempt
+            .finish(&[], v2::finish::Outcome::Failed(info))
+            .await
+    }
+
+    /// Reconnect-safe variant of [`DirectStreamAttempt::finish_failed`].
+    pub async fn commit_failed(
+        &mut self,
+        data: &mut AttemptClient,
+        assignment: &v2::Assign,
+        limits: &v2::Limits,
+        mut info: v2::ErrorInfo,
+    ) -> Result<(), Status> {
+        if self.has_exposed_output {
+            info.retryable = false;
+        }
+        if let Some(p2p) = self.p2p.as_mut() {
+            p2p.send_error(&info.code, &info.message, info.retryable)
+                .await;
+        }
+        self.attempt
+            .commit(
+                data,
+                assignment,
+                limits,
+                &[],
+                v2::finish::Outcome::Failed(info),
+            )
+            .await
+    }
+
+    async fn finalize_p2p_outputs(
+        &mut self,
+        outputs: Vec<(Bytes, HashMap<String, String>)>,
+    ) -> Result<Vec<v2::Object>, crate::direct::DirectError> {
+        let objects = outputs
+            .into_iter()
+            .map(|(data, metadata)| v2::Object {
+                body: Some(v2::object::Body::Inline(data)),
+                metadata,
+            })
+            .collect();
+        self.finalize_p2p_object_outputs(objects).await
+    }
+
+    async fn finalize_p2p_object_outputs(
+        &mut self,
+        outputs: Vec<v2::Object>,
+    ) -> Result<Vec<v2::Object>, crate::direct::DirectError> {
+        if let Some(p2p) = self.p2p.as_mut() {
+            p2p.finish_and_wait_ack(&self.cancel).await?;
+            let path = p2p.path();
+            let total_p2p_bytes = p2p.bytes_in().saturating_add(p2p.bytes_out());
+            if outputs.is_empty() {
+                let mut meta = HashMap::new();
+                meta.insert(
+                    crate::DIRECT_PATH_METADATA_KEY.to_owned(),
+                    path.as_str().to_owned(),
+                );
+                meta.insert(
+                    crate::DIRECT_BYTES_METADATA_KEY.to_owned(),
+                    total_p2p_bytes.to_string(),
+                );
+                meta.insert(
+                    crate::DIRECT_STREAM_CAPABILITY_KEY.to_owned(),
+                    crate::DIRECT_CAPABILITY_VALUE.to_owned(),
+                );
+                meta.insert(
+                    crate::DIRECT_STREAM_RECEIPT_METADATA_KEY.to_owned(),
+                    crate::DIRECT_CAPABILITY_VALUE.to_owned(),
+                );
+                return Ok(vec![v2::Object {
+                    body: Some(v2::object::Body::Inline(Bytes::new())),
+                    metadata: meta,
+                }]);
+            }
+            let mut objects = Vec::with_capacity(outputs.len());
+            for (idx, mut obj) in outputs.into_iter().enumerate() {
+                let inline_len = match &obj.body {
+                    Some(v2::object::Body::Inline(data)) => data.len() as u64,
+                    _ => 0,
+                };
+                if idx == 0 {
+                    obj.metadata.insert(
+                        crate::DIRECT_PATH_METADATA_KEY.to_owned(),
+                        path.as_str().to_owned(),
+                    );
+                    obj.metadata.insert(
+                        crate::DIRECT_BYTES_METADATA_KEY.to_owned(),
+                        total_p2p_bytes.saturating_add(inline_len).to_string(),
+                    );
+                    obj.metadata.insert(
+                        crate::DIRECT_STREAM_CAPABILITY_KEY.to_owned(),
+                        crate::DIRECT_CAPABILITY_VALUE.to_owned(),
+                    );
+                }
+                match obj.body {
+                    Some(v2::object::Body::Inline(data)) => {
+                        objects.push(self.attempt.stage_direct_output_inner(
+                            data,
+                            obj.metadata,
+                            &self.direct,
+                            &[],
+                        )?);
+                    }
+                    _ => objects.push(obj),
+                }
+            }
+            return Ok(objects);
+        }
+        outputs
+            .into_iter()
+            .map(|obj| match obj.body {
+                Some(v2::object::Body::Inline(data)) => {
+                    self.attempt
+                        .stage_direct_output_inner(data, obj.metadata, &self.direct, &[])
+                }
+                _ => Ok(obj),
+            })
+            .collect()
+    }
 }
 
 impl Attempt {
     /// Opens an attempt for a standard (non-direct) worker.
     ///
-    /// Defense-in-depth: if any input carries an `anyserve+iroh://` URI (and this
-    /// is not a `terminal_replay`), this method immediately finishes the attempt
-    /// on the control plane with non-retryable `direct_unsupported` (`retryable: false`)
+    /// Defense-in-depth: if any input carries an `anyserve+iroh://` URI or
+    /// `metadata["anyserve.direct_stream_uri"]` is present (and this is not a
+    /// `terminal_replay`), this method immediately finishes the attempt on the
+    /// control plane with non-retryable `direct_unsupported` (`retryable: false`)
     /// and returns `Err(Status::failed_precondition(...))`, so a non-direct worker
     /// (or a direct worker that mistakenly calls `Attempt::open`) can never silently
     /// hand an unresolved direct URI to its user handler.
     ///
-    /// Direct-capable workers MUST open assignments through [`Attempt::open_with_direct`]
-    /// or [`crate::execution::DirectWorkerSession::open_attempt`].
+    /// Direct-capable workers MUST open assignments through [`Attempt::open_with_direct`],
+    /// [`Attempt::open_stream_with_direct`], or [`crate::execution::DirectWorkerSession`].
     pub async fn open(
         client: &mut AttemptClient,
         assignment: &v2::Assign,
@@ -303,7 +669,9 @@ impl Attempt {
     ) -> Result<Self, Status> {
         let mut attempt =
             Self::open_mode(client, assignment, limits, heartbeat_timeout, buffered).await?;
-        if !attempt.terminal_replay && attempt.has_direct_inputs() {
+        if !attempt.terminal_replay
+            && (attempt.has_direct_inputs() || attempt.has_direct_stream_uri())
+        {
             let _ = attempt
                 .commit(
                     client,
@@ -368,14 +736,101 @@ impl Attempt {
         }
     }
 
+    /// Safe entry point for direct-capable **streaming** workers: opens the
+    /// streaming attempt, dials `metadata["anyserve.direct_stream_uri"]` over
+    /// `iroh` QUIC (`anyserve/p2p-stream/1`) when present, and commits
+    /// [`crate::direct::DirectError::to_attempt_failure_outcome`] pre-handler on
+    /// any dial/path/handshake error so the handler never runs.
+    ///
+    /// When a legacy non-direct caller invokes the same worker (no
+    /// `anyserve.direct_stream_uri`), transparently returns a [`DirectStreamAttempt`]
+    /// backed by the control-plane stream.
+    #[cfg(feature = "direct")]
+    pub async fn open_stream_with_direct(
+        client: &mut AttemptClient,
+        assignment: &v2::Assign,
+        limits: &v2::Limits,
+        heartbeat_timeout: Duration,
+        direct: std::sync::Arc<crate::direct::DirectEndpoint>,
+        cancel: &crate::direct::DirectCancel,
+    ) -> Result<DirectStreamAttempt, DirectAttemptError> {
+        let mut attempt =
+            Self::open_mode(client, assignment, limits, heartbeat_timeout, false).await?;
+        if attempt.terminal_replay {
+            return Ok(DirectStreamAttempt {
+                attempt,
+                direct,
+                p2p: None,
+                cancel: cancel.clone(),
+                p2p_seq: 0,
+                has_exposed_output: false,
+            });
+        }
+        if let Some(uri) = attempt
+            .metadata
+            .get(crate::DIRECT_STREAM_URI_METADATA_KEY)
+            .filter(|u| crate::is_direct_uri(u))
+            .cloned()
+        {
+            match direct
+                .dial_stream(&uri, &assignment.attempt_id, cancel)
+                .await
+            {
+                Ok(p2p) => {
+                    return Ok(DirectStreamAttempt {
+                        attempt,
+                        direct,
+                        p2p: Some(p2p),
+                        cancel: cancel.clone(),
+                        p2p_seq: 0,
+                        has_exposed_output: false,
+                    });
+                }
+                Err(err) => {
+                    let _ = attempt
+                        .commit(
+                            client,
+                            assignment,
+                            limits,
+                            &[],
+                            err.to_attempt_failure_outcome(),
+                        )
+                        .await;
+                    return Err(DirectAttemptError::Direct(err));
+                }
+            }
+        }
+        if attempt.has_direct_inputs()
+            && let Err(err) = attempt.resolve_direct_inputs_inner(&direct, cancel).await
+        {
+            let _ = attempt
+                .commit(
+                    client,
+                    assignment,
+                    limits,
+                    &[],
+                    err.to_attempt_failure_outcome(),
+                )
+                .await;
+            return Err(DirectAttemptError::Direct(err));
+        }
+        Ok(DirectStreamAttempt {
+            attempt,
+            direct,
+            p2p: None,
+            cancel: cancel.clone(),
+            p2p_seq: 0,
+            has_exposed_output: false,
+        })
+    }
+
     /// Open without waiting for InputEnd, for duplex handlers such as video.
     ///
-    /// Note: v1 `anyserve+iroh://` direct data-plane transfers do not support
-    /// streaming-input handlers. If `assignment.inline_inputs` contains an
-    /// `anyserve+iroh://` URI (and this is not a `terminal_replay`), this method
-    /// immediately commits non-retryable `direct_unsupported` and returns `Err`;
-    /// streamed `InputData.uri` carrying `anyserve+iroh://` is likewise rejected
-    /// in [`Attempt::input_chunk`].
+    /// Non-direct workers do not resolve `anyserve+iroh://` inputs or stream
+    /// rendezvous URIs: if present (and this is not a `terminal_replay`), this
+    /// method immediately commits non-retryable `direct_unsupported` and returns
+    /// `Err`. Direct-capable streaming workers should call
+    /// [`Attempt::open_stream_with_direct`] instead.
     pub async fn open_stream(
         client: &mut AttemptClient,
         assignment: &v2::Assign,
@@ -388,7 +843,7 @@ impl Attempt {
             limits,
             heartbeat_timeout,
             false,
-            "streaming-input handlers do not support anyserve+iroh:// inputs in v1 (direct_unsupported)",
+            "streaming-input worker cannot handle anyserve+iroh:// without direct data-plane support (direct_unsupported)",
         )
         .await
     }
@@ -651,6 +1106,14 @@ impl Attempt {
                 Some(v2::object::Body::Uri(uri)) if crate::is_direct_uri(uri)
             )
         })
+    }
+
+    /// Returns `true` when `metadata["anyserve.direct_stream_uri"]` carries an
+    /// `anyserve+iroh://` full-duplex streaming rendezvous URI.
+    pub fn has_direct_stream_uri(&self) -> bool {
+        self.metadata
+            .get(crate::DIRECT_STREAM_URI_METADATA_KEY)
+            .is_some_and(|uri| crate::is_direct_uri(uri))
     }
 
     /// Non-retryable pre-handler failure outcome for workers built without

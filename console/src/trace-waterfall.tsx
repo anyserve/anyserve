@@ -403,6 +403,7 @@ export function parseJobTransport(detail: JobDetailResponse): ParsedTransportInf
 export interface ParsedDirectTransfer {
   path: "direct" | "relay";
   bytes: number | null;
+  stream: boolean;
 }
 
 export function parseDirectTransfer(detail: JobDetailResponse): ParsedDirectTransfer | null {
@@ -412,6 +413,9 @@ export function parseDirectTransfer(detail: JobDetailResponse): ParsedDirectTran
       return {
         path: pathRaw,
         bytes: parseNonNegativeInt(out.metadata["anyserve.direct_bytes"]),
+        stream:
+          out.metadata["anyserve.direct_stream"] === "1" ||
+          detail.job.metadata["anyserve.direct_stream"] === "1",
       };
     }
   }
@@ -545,9 +549,13 @@ export const ExecutionWaterfall = memo(function ExecutionWaterfall({
             {directTransfer ? (
               <span
                 className={`waterfall__metric ${directTransfer.path === "direct" ? "waterfall__metric--p2p" : "waterfall__metric--warn"}`}
-                title={`SDK-reported iroh direct data-plane transfer (${directTransfer.path}${directTransfer.bytes != null ? `, ${formatByteCount(directTransfer.bytes)}` : ""}; SDK-reported metadata, not server-audited)`}
+                title={`SDK-reported iroh ${directTransfer.stream ? "full-duplex P2P stream" : "direct data-plane transfer"} (${directTransfer.path}${directTransfer.bytes != null ? `, ${formatByteCount(directTransfer.bytes)}` : ""}; SDK-reported metadata, not server-audited)`}
               >
-                Data plane <strong>{directTransfer.path === "direct" ? "iroh direct" : "iroh relay"}</strong>
+                Data plane{" "}
+                <strong>
+                  {directTransfer.path === "direct" ? "iroh direct" : "iroh relay"}
+                  {directTransfer.stream ? " · stream" : ""}
+                </strong>
                 {directTransfer.bytes != null ? ` · ${formatByteCount(directTransfer.bytes)} (SDK-reported)` : " (SDK-reported)"}
               </span>
             ) : null}

@@ -20,6 +20,8 @@ pub(crate) struct AppState {
     pub(crate) allowed_origins: Arc<BTreeSet<String>>,
     pub(crate) mode: RuntimeModeSummary,
     pub(crate) control_plane: Arc<ControlPlaneStatic>,
+    #[cfg(feature = "direct")]
+    pub(crate) p2p_relay: Option<crate::p2p_relay::EmbeddedP2pRelay>,
     pub(crate) settings: super::settings::SettingsStore,
 }
 
@@ -32,6 +34,8 @@ pub(crate) struct ControlPlaneStatic {
     pub(crate) public_endpoint: Option<String>,
     pub(crate) auth_portal_url: Option<String>,
     pub(crate) public_demo_namespace: Option<String>,
+    pub(crate) p2p_relay_enabled: bool,
+    pub(crate) p2p_relay_url: Option<String>,
 }
 
 #[derive(Debug)]
@@ -90,6 +94,9 @@ pub(crate) struct InfoResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) public_demo_namespace: Option<String>,
     pub(crate) grpc_enabled: bool,
+    pub(crate) p2p_relay_enabled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) p2p_relay_url: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -137,6 +144,9 @@ pub(crate) struct ControlPlaneSummary {
     pub(crate) public_endpoint: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) auth_portal_url: Option<String>,
+    pub(crate) p2p_relay_enabled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) p2p_relay_url: Option<String>,
     pub(crate) auth_enabled: bool,
     pub(crate) generation: u64,
     pub(crate) retained_jobs: usize,

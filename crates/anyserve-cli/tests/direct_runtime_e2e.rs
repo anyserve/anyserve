@@ -1039,3 +1039,154 @@ async fn real_runtime_open_stream_and_input_chunk_reject_direct_uris_as_direct_u
     );
     w_chunk_task.await.unwrap();
 }
+
+#[tokio::test]
+async fn real_runtime_full_duplex_p2p_streaming_and_receipt_telemetry() {
+    let server = start_real_runtime(RuntimeConfig::default()).await;
+
+    // 1. Direct streaming worker connects to REAL Runtime (gRPC) with DirectWorkerSession.
+    let w_ep = DirectEndpoint::bind(hermetic_direct_config())
+        .await
+        .unwrap();
+    let mut ws = DirectWorkerSession::connect(
+        &server.url,
+        None,
+        v2::Hello {
+            worker_id: "real-w-p2p-stream".into(),
+            interfaces: vec!["real.p2p.stream".into()],
+            max_concurrency: 2,
+            ..Default::default()
+        },
+        Arc::clone(&w_ep),
+    )
+    .await
+    .unwrap();
+    let limits = match ws.session.messages.message().await.unwrap().unwrap().msg {
+        Some(v2::server_message::Msg::Welcome(w)) => w.limits.unwrap(),
+        other => panic!("expected welcome, got {other:?}"),
+    };
+    send_credit(&ws.session.control, 2).await;
+
+    let w_task = tokio::spawn(async move {
+        if let Ok(Some(v2::ServerMessage {
+            msg: Some(v2::server_message::Msg::Assign(assign)),
+        })) = ws.session.messages.message().await
+        {
+            accept_assign(&ws.session.control, &assign.lease_id).await;
+            let mut att = ws
+                .open_stream_attempt(
+                    &assign,
+                    &limits,
+                    Duration::from_secs(5),
+                    &DirectCancel::new(),
+                )
+                .await
+                .unwrap();
+            assert!(att.is_p2p(), "expected direct QUIC P2P stream attachment");
+            assert_eq!(att.direct_path(), Some(DirectPath::Direct));
+
+            // Emit a progress frame first, then transform every input chunk concurrently.
+            att.frame(Bytes::from_static(b"ready"), HashMap::new(), true)
+                .await
+                .unwrap();
+            while let Some(chunk) = att.input_chunk().await.unwrap() {
+                let mut rev = chunk.data.to_vec();
+                rev.reverse();
+                att.frame(Bytes::from(rev), chunk.metadata, false)
+                    .await
+                    .unwrap();
+            }
+            att.finish_succeeded(Vec::new()).await.unwrap();
+        }
+    });
+
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    let mut client = ExecutionClient::connect(&server.url)
+        .await
+        .unwrap()
+        .with_direct(hermetic_direct_config());
+    let mut inv = client
+        .invoke_stream_direct(v2::JobSpec {
+            demand: Some(v2::Demand {
+                interface: "real.p2p.stream".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    // Send live chunks from a concurrent task while consuming streamed outputs!
+    let sender = inv.sender();
+    let send_task = tokio::spawn(async move {
+        for part in [b"alpha".as_slice(), b"beta".as_slice(), b"gamma".as_slice()] {
+            sender.send(Bytes::copy_from_slice(part)).await.unwrap();
+        }
+        sender.finish_input().await.unwrap();
+    });
+
+    let mut job_id = String::new();
+    let mut progress_frames = Vec::new();
+    let mut data_frames = Vec::new();
+    let mut terminal = None;
+    while let Some(ev) = inv.message().await.unwrap() {
+        if !ev.job_id.is_empty() {
+            job_id = ev.job_id;
+        }
+        match ev.event {
+            Some(v2::execution_event::Event::Output(out)) => {
+                if out.progress {
+                    progress_frames.push(String::from_utf8(out.data.to_vec()).unwrap());
+                } else {
+                    data_frames.push(String::from_utf8(out.data.to_vec()).unwrap());
+                }
+            }
+            Some(v2::execution_event::Event::Finished(fin)) => {
+                terminal = Some(fin);
+                break;
+            }
+            _ => {}
+        }
+    }
+    send_task.await.unwrap();
+    let fin = terminal.expect("expected Finished");
+    assert_eq!(fin.state, v2::JobState::Succeeded as i32);
+    assert!(
+        fin.outputs.is_empty(),
+        "synthetic receipt stripped for caller"
+    );
+    assert_eq!(progress_frames, vec!["ready"]);
+    assert_eq!(data_frames, vec!["ahpla", "ateb", "ammag"]);
+    assert_eq!(inv.direct_path(), Some(DirectPath::Direct));
+
+    // Verify the REAL Runtime stored the 0-byte P2P stream telemetry receipt so
+    // Console Trace Waterfall can render the `iroh direct · stream` badge!
+    let job = client.get(&job_id, true).await.unwrap();
+    assert_eq!(job.state, v2::JobState::Succeeded as i32);
+    assert_eq!(job.outputs.len(), 1);
+    assert_eq!(
+        job.outputs[0]
+            .metadata
+            .get(DIRECT_PATH_METADATA_KEY)
+            .map(String::as_str),
+        Some("direct")
+    );
+    assert_eq!(
+        job.outputs[0]
+            .metadata
+            .get(anyserve_client::DIRECT_STREAM_CAPABILITY_KEY)
+            .map(String::as_str),
+        Some("1")
+    );
+
+    w_task.await.unwrap();
+    w_ep.close().await;
+    client
+        .direct_endpoint()
+        .await
+        .unwrap()
+        .unwrap()
+        .close()
+        .await;
+}

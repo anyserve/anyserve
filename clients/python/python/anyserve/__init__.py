@@ -1,6 +1,13 @@
 from __future__ import annotations
 
-from ._native import RpcError, WorkerConnection, WorkerAttempt as AttemptContext
+from ._native import (
+    DirectEndpointHandle as DirectEndpoint,
+    DirectTransferError,
+    RpcError,
+    WorkerAttempt as AttemptContext,
+    WorkerConnection,
+)
+from .direct import DirectConfig
 from .execution import (
     AsyncExecutionClient,
     AsyncExecutionClient as AsyncAnyserveClient,
@@ -45,6 +52,9 @@ __all__ = [
     "AsyncExecutionClient",
     "AsyncExecutionEvents",
     "AsyncStreamingInvocation",
+    "DirectConfig",
+    "DirectEndpoint",
+    "DirectTransferError",
     "ExecutionClient",
     "ExecutionEvents",
     "ExecutionOptions",

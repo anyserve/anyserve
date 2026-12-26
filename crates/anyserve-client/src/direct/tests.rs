@@ -16,9 +16,10 @@ use crate::execution::{
     WorkerSession, v2,
 };
 use crate::{
-    DIRECT_BYTES_METADATA_KEY, DIRECT_PATH_METADATA_KEY, ERROR_CODE_DIRECT_PUBLIC_RELAY_THROTTLED,
-    ERROR_CODE_DIRECT_UNSUPPORTED, OBJECT_SHA256_METADATA_KEY, OBJECT_SIZE_METADATA_KEY,
-    is_direct_uri, redact_direct_uri,
+    DIRECT_BYTES_METADATA_KEY, DIRECT_PATH_METADATA_KEY, DIRECT_STREAM_CAPABILITY_KEY,
+    DIRECT_STREAM_URI_METADATA_KEY, ERROR_CODE_DIRECT_PUBLIC_RELAY_THROTTLED,
+    ERROR_CODE_DIRECT_UNSUPPORTED, ERROR_CODE_OUTPUT_INTERRUPTED, OBJECT_SHA256_METADATA_KEY,
+    OBJECT_SIZE_METADATA_KEY, is_direct_uri, redact_direct_uri,
 };
 
 #[derive(Debug)]
@@ -68,6 +69,8 @@ struct RelayState {
     observed_inline_payload_bytes: usize,
     observed_uri_inputs: Vec<String>,
     observed_uri_outputs: Vec<String>,
+    observed_stream_input_bytes: usize,
+    observed_stream_frame_bytes: usize,
 }
 
 struct MiniWorker {
@@ -80,15 +83,19 @@ struct MiniWorker {
 struct MiniJob {
     job_id: String,
     spec: v2::JobSpec,
+    streaming_input: bool,
     max_attempts: u32,
     attempt_number: u32,
     client_tx: mpsc::Sender<Result<v2::ExecutionEvent, Status>>,
+    buffered_inputs: Vec<v2::InputChunk>,
+    input_ended: bool,
 }
 
 struct ActiveAttempt {
     job: MiniJob,
     worker_idx: usize,
     outputs: Vec<v2::Object>,
+    attempt_tx: Option<mpsc::Sender<Result<v2::AttemptDown, Status>>>,
 }
 
 impl MiniRelay {
@@ -103,6 +110,8 @@ impl MiniRelay {
                 observed_inline_payload_bytes: 0,
                 observed_uri_inputs: Vec::new(),
                 observed_uri_outputs: Vec::new(),
+                observed_stream_input_bytes: 0,
+                observed_stream_frame_bytes: 0,
             })),
             notify: Arc::new(Notify::new()),
         };
@@ -166,7 +175,7 @@ impl MiniRelay {
                     metadata: job.spec.metadata.clone(),
                     inline_inputs: job.spec.inputs.clone(),
                     inputs_via_attempt: false,
-                    streaming_input: false,
+                    streaming_input: job.streaming_input,
                     ..Default::default()
                 };
                 st.workers[idx].busy = true;
@@ -181,6 +190,7 @@ impl MiniRelay {
                         job,
                         worker_idx: idx,
                         outputs: Vec::new(),
+                        attempt_tx: None,
                     },
                 );
                 let _ = worker_tx.try_send(Ok(v2::ServerMessage {
@@ -229,6 +239,7 @@ impl v2::client_server::Client for MiniRelay {
         else {
             return Err(Status::invalid_argument("missing InvokeStart"));
         };
+        let streaming_input = start.streaming_input;
         let spec = start
             .spec
             .ok_or_else(|| Status::invalid_argument("missing JobSpec"))?;
@@ -255,14 +266,14 @@ impl v2::client_server::Client for MiniRelay {
             }
         }
 
-        let (tx, rx) = mpsc::channel(16);
+        let (tx, rx) = mpsc::channel(64);
         let max_attempts = spec
             .policy
             .as_ref()
             .map(|p| p.max_attempts)
             .filter(|&n| n > 0)
             .unwrap_or(3);
-        {
+        let job_id = {
             let mut st = self.state.lock().unwrap();
             let job_id = format!("job-{}", st.next_id);
             st.next_id += 1;
@@ -273,14 +284,107 @@ impl v2::client_server::Client for MiniRelay {
                 ..Default::default()
             }));
             st.pending_jobs.push_back(MiniJob {
-                job_id,
+                job_id: job_id.clone(),
                 spec,
+                streaming_input,
                 max_attempts,
                 attempt_number: 0,
                 client_tx: tx,
+                buffered_inputs: Vec::new(),
+                input_ended: !streaming_input,
+            });
+            job_id
+        };
+        self.dispatch();
+        if streaming_input {
+            let relay = self.clone();
+            tokio::spawn(async move {
+                let mut seq = 0u64;
+                while let Ok(Some(req)) = inbound.message().await {
+                    match req.msg {
+                        Some(v2::invoke_request::Msg::Input(chunk)) => {
+                            seq += 1;
+                            let input_data = v2::InputData {
+                                sequence: seq,
+                                data: chunk.data.clone(),
+                                last: false,
+                                metadata: chunk.metadata.clone(),
+                                object_index: Some(0),
+                                uri: String::new(),
+                                parameter_chunk: false,
+                                object_end: true,
+                            };
+                            let target_tx = {
+                                let mut st = relay.state.lock().unwrap();
+                                st.observed_stream_input_bytes += chunk.data.len();
+                                if let Some(j) =
+                                    st.pending_jobs.iter_mut().find(|j| j.job_id == job_id)
+                                {
+                                    j.buffered_inputs.push(chunk);
+                                    None
+                                } else if let Some(att) = st
+                                    .active_attempts
+                                    .values_mut()
+                                    .find(|a| a.job.job_id == job_id)
+                                {
+                                    att.job.buffered_inputs.push(chunk);
+                                    att.attempt_tx.clone()
+                                } else {
+                                    None
+                                }
+                            };
+                            if let Some(atx) = target_tx {
+                                let _ = atx
+                                    .send(Ok(v2::AttemptDown {
+                                        msg: Some(v2::attempt_down::Msg::Input(input_data)),
+                                    }))
+                                    .await;
+                            }
+                        }
+                        Some(v2::invoke_request::Msg::InputEnd(_)) => {
+                            seq += 1;
+                            let end_data = v2::InputData {
+                                sequence: seq,
+                                data: Bytes::new(),
+                                last: true,
+                                metadata: HashMap::new(),
+                                object_index: None,
+                                uri: String::new(),
+                                parameter_chunk: false,
+                                object_end: false,
+                            };
+                            let target_tx = {
+                                let mut st = relay.state.lock().unwrap();
+                                if let Some(j) =
+                                    st.pending_jobs.iter_mut().find(|j| j.job_id == job_id)
+                                {
+                                    j.input_ended = true;
+                                    None
+                                } else if let Some(att) = st
+                                    .active_attempts
+                                    .values_mut()
+                                    .find(|a| a.job.job_id == job_id)
+                                {
+                                    att.job.input_ended = true;
+                                    att.attempt_tx.clone()
+                                } else {
+                                    None
+                                }
+                            };
+                            if let Some(atx) = target_tx {
+                                let _ = atx
+                                    .send(Ok(v2::AttemptDown {
+                                        msg: Some(v2::attempt_down::Msg::Input(end_data)),
+                                    }))
+                                    .await;
+                            }
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
             });
         }
-        self.dispatch();
         Ok(Response::new(Box::pin(ReceiverStream::new(rx))))
     }
 
@@ -379,6 +483,18 @@ impl v2::worker_server::Worker for MiniRelay {
                 return;
             };
             let lease_id = open.lease_id;
+            let (buffered_inputs, input_ended) = {
+                let mut st = relay.state.lock().unwrap();
+                if let Some(active) = st.active_attempts.get_mut(&lease_id) {
+                    active.attempt_tx = Some(tx.clone());
+                    (
+                        active.job.buffered_inputs.clone(),
+                        active.job.input_ended && active.job.streaming_input,
+                    )
+                } else {
+                    (Vec::new(), false)
+                }
+            };
             let _ = tx
                 .send(Ok(v2::AttemptDown {
                     msg: Some(v2::attempt_down::Msg::Opened(v2::AttemptOpened {
@@ -387,11 +503,66 @@ impl v2::worker_server::Worker for MiniRelay {
                     })),
                 }))
                 .await;
+            for (idx, chunk) in buffered_inputs.into_iter().enumerate() {
+                let _ = tx
+                    .send(Ok(v2::AttemptDown {
+                        msg: Some(v2::attempt_down::Msg::Input(v2::InputData {
+                            sequence: (idx + 1) as u64,
+                            data: chunk.data,
+                            last: false,
+                            metadata: chunk.metadata,
+                            object_index: Some(0),
+                            uri: String::new(),
+                            parameter_chunk: false,
+                            object_end: true,
+                        })),
+                    }))
+                    .await;
+            }
+            if input_ended {
+                let _ = tx
+                    .send(Ok(v2::AttemptDown {
+                        msg: Some(v2::attempt_down::Msg::Input(v2::InputData {
+                            sequence: 9999,
+                            data: Bytes::new(),
+                            last: true,
+                            metadata: HashMap::new(),
+                            object_index: None,
+                            uri: String::new(),
+                            parameter_chunk: false,
+                            object_end: false,
+                        })),
+                    }))
+                    .await;
+            }
 
             let mut acc_outputs: HashMap<u32, (Vec<u8>, String, HashMap<String, String>)> =
                 HashMap::new();
             while let Ok(Some(msg)) = inbound.message().await {
                 match msg.msg {
+                    Some(v2::attempt_up::Msg::Frame(frame)) => {
+                        let client_tx = {
+                            let mut st = relay.state.lock().unwrap();
+                            st.observed_stream_frame_bytes += frame.data.len();
+                            st.active_attempts
+                                .get(&lease_id)
+                                .map(|a| (a.job.job_id.clone(), a.job.client_tx.clone()))
+                        };
+                        if let Some((job_id, ctx)) = client_tx {
+                            let _ = ctx
+                                .send(Ok(v2::ExecutionEvent {
+                                    job_id,
+                                    sequence: 2 + frame.sequence,
+                                    event: Some(v2::execution_event::Event::Output(v2::Output {
+                                        data: frame.data,
+                                        metadata: frame.metadata,
+                                        progress: frame.progress,
+                                    })),
+                                    ..Default::default()
+                                }))
+                                .await;
+                        }
+                    }
                     Some(v2::attempt_up::Msg::Result(chunk)) => {
                         let entry = acc_outputs
                             .entry(chunk.index)
@@ -1412,6 +1583,648 @@ async fn public_relay_only_fallback_fail_fast_server_limit_and_direct_unsupporte
     out_provider.close().await;
     out_consumer.close().await;
     w_ep.close().await;
+    client
+        .direct_endpoint()
+        .await
+        .unwrap()
+        .unwrap()
+        .close()
+        .await;
+    srv_handle.abort();
+}
+
+#[tokio::test]
+async fn connection_pool_reuse_file_streaming_ping_and_keygen_helpers() {
+    // 1. Keygen / load helpers produce stable EndpointId matching DirectEndpoint::bind.
+    let tmp_dir = std::env::temp_dir().join(format!("anyserve-p2p-test-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let key_path = tmp_dir.join("peer.key");
+    let generated_id = generate_or_load_endpoint_id(&key_path).unwrap();
+    let loaded_id = load_endpoint_id(&key_path).unwrap();
+    assert_eq!(generated_id, loaded_id);
+
+    let provider = DirectEndpoint::bind(DirectConfig {
+        secret_key_path: Some(key_path.clone()),
+        ..local_direct_config()
+    })
+    .await
+    .unwrap();
+    assert_eq!(provider.id(), generated_id);
+    let consumer = DirectEndpoint::bind(local_direct_config()).await.unwrap();
+
+    // 2. Ping peer over anyserve/ping/1 verifies RTT + path + populates pool.
+    let ping = consumer
+        .ping_peer(provider.addr(), &DirectCancel::new())
+        .await
+        .unwrap();
+    assert_eq!(ping.peer_id, provider.id());
+    assert_eq!(ping.path, DirectPath::Direct);
+    assert!(ping.rtt < Duration::from_secs(5));
+    let consumer_status = consumer.status();
+    assert_eq!(consumer_status.endpoint_id, consumer.id());
+    assert!(
+        consumer_status.pooled_connections >= 1,
+        "ping must populate the QUIC connection pool"
+    );
+
+    // 3. File-backed input/output streaming transfers with zero full-payload RAM buffering
+    //    and SHA-256 verification + early ACK output cache eviction.
+    let in_file = tmp_dir.join("input.bin");
+    let payload: Vec<u8> = (0..(192 * 1024)).map(|i| ((i * 7) % 251) as u8).collect();
+    std::fs::write(&in_file, &payload).unwrap();
+
+    let (in_uri, in_sha, in_sz, _guard_in) = provider.stage_input_file(&in_file, 2).await.unwrap();
+    assert_eq!(in_sz, payload.len() as u64);
+    assert_eq!(provider.status().staged_inputs, 1);
+
+    let mut in_meta = HashMap::new();
+    in_meta.insert(OBJECT_SHA256_METADATA_KEY.to_owned(), in_sha.clone());
+    in_meta.insert(OBJECT_SIZE_METADATA_KEY.to_owned(), in_sz.to_string());
+    let out_dest_path = tmp_dir.join("downloaded_in.bin");
+    let mut out_dest = tokio::fs::File::create(&out_dest_path).await.unwrap();
+    let rep1 = consumer
+        .fetch_object_to_writer(&in_uri, &in_meta, &DirectCancel::new(), &mut out_dest)
+        .await
+        .unwrap();
+    drop(out_dest);
+    assert_eq!(rep1.path, DirectPath::Direct);
+    assert_eq!(rep1.bytes, payload.len() as u64);
+    assert_eq!(rep1.sha256, in_sha);
+    assert_eq!(std::fs::read(&out_dest_path).unwrap(), payload);
+
+    // Stage output file and fetch twice to verify connection reuse and ACK eviction.
+    let (out_uri, out_sha, out_sz) = provider.stage_output_file(&in_file).await.unwrap();
+    assert_eq!(out_sz, payload.len() as u64);
+    assert_eq!(provider.status().cached_outputs, 1);
+    let mut out_meta = HashMap::new();
+    out_meta.insert(OBJECT_SHA256_METADATA_KEY.to_owned(), out_sha.clone());
+    out_meta.insert(OBJECT_SIZE_METADATA_KEY.to_owned(), out_sz.to_string());
+    let (fetched_bytes, rep2) = consumer
+        .fetch_object(&out_uri, &out_meta, &DirectCancel::new())
+        .await
+        .unwrap();
+    assert_eq!(fetched_bytes.as_ref(), payload.as_slice());
+    assert_eq!(rep2.sha256, out_sha);
+
+    // Wait briefly for ACK eviction on provider.
+    for _ in 0..20 {
+        if provider.status().cached_outputs == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        provider.status().cached_outputs,
+        0,
+        "verified ACK must evict file-backed output cache entry"
+    );
+
+    // Fetch a second staged object over the SAME pooled DIRECT_ALPN connection.
+    let (out_uri2, out_sha2, out_sz2) = provider
+        .stage_output(Bytes::from(vec![0x77u8; 8192]))
+        .unwrap();
+    let mut out_meta2 = HashMap::new();
+    out_meta2.insert(OBJECT_SHA256_METADATA_KEY.to_owned(), out_sha2);
+    out_meta2.insert(OBJECT_SIZE_METADATA_KEY.to_owned(), out_sz2.to_string());
+    let (bytes2, _) = consumer
+        .fetch_object(&out_uri2, &out_meta2, &DirectCancel::new())
+        .await
+        .unwrap();
+    assert_eq!(bytes2.len(), 8192);
+    // Pool holds at most 2 keys: (provider, DIRECT_PING_ALPN) and (provider, DIRECT_ALPN).
+    assert_eq!(consumer.status().pooled_connections, 2);
+
+    provider.close().await;
+    consumer.close().await;
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[tokio::test]
+async fn endpoint_hooks_enforce_inbound_and_outbound_allowed_peers() {
+    let allowed_client = DirectEndpoint::bind(local_direct_config()).await.unwrap();
+    let intruder_client = DirectEndpoint::bind(local_direct_config()).await.unwrap();
+
+    // Server only permits `allowed_client` via EndpointHooks (both inbound and outbound).
+    let restricted_server = DirectEndpoint::bind(DirectConfig {
+        allowed_peers: Some(vec![allowed_client.id()]),
+        ..local_direct_config()
+    })
+    .await
+    .unwrap();
+
+    // Allowed client succeeds.
+    let ok_ping = allowed_client
+        .ping_peer(restricted_server.addr(), &DirectCancel::new())
+        .await
+        .unwrap();
+    assert_eq!(ok_ping.peer_id, restricted_server.id());
+
+    // Intruder client is rejected at QUIC handshake by server's EndpointHooks::after_handshake.
+    let intruder_res = intruder_client
+        .ping_peer(restricted_server.addr(), &DirectCancel::new())
+        .await;
+    assert!(
+        intruder_res.is_err(),
+        "unlisted peer must be rejected by server EndpointHooks"
+    );
+
+    // Server's own outbound attempt to intruder is rejected immediately by before_connect / ensure_peer_allowed.
+    let outbound_err = restricted_server
+        .ping_peer(intruder_client.addr(), &DirectCancel::new())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(outbound_err, DirectError::PeerRejected(_)),
+        "expected PeerRejected, got {outbound_err:?}"
+    );
+
+    allowed_client.close().await;
+    intruder_client.close().await;
+    restricted_server.close().await;
+}
+
+#[tokio::test]
+async fn full_duplex_p2p_streaming_end_to_end_zero_relay_bytes_retry_and_fallback() {
+    let (endpoint_url, relay, srv_handle) = MiniRelay::start(64 * 1024).await;
+
+    // 1. Direct streaming worker #1: fails retryably BEFORE exposing output on its first
+    //    attempt so we verify pre-output failover + input replay onto worker #2!
+    let w1_ep = DirectEndpoint::bind(local_direct_config()).await.unwrap();
+    let mut s1 = DirectWorkerSession::connect(
+        &endpoint_url,
+        None,
+        v2::Hello {
+            worker_id: "w-stream-1".into(),
+            interfaces: vec!["p2p.stream".into()],
+            max_concurrency: 1,
+            ..Default::default()
+        },
+        Arc::clone(&w1_ep),
+    )
+    .await
+    .unwrap();
+    let limits1 = match s1.session.messages.message().await.unwrap().unwrap().msg {
+        Some(v2::server_message::Msg::Welcome(w)) => w.limits.unwrap(),
+        other => panic!("expected welcome, got {other:?}"),
+    };
+
+    let w2_ep = DirectEndpoint::bind(local_direct_config()).await.unwrap();
+    let mut s2 = DirectWorkerSession::connect(
+        &endpoint_url,
+        None,
+        v2::Hello {
+            worker_id: "w-stream-2".into(),
+            interfaces: vec!["p2p.stream".into()],
+            max_concurrency: 2,
+            ..Default::default()
+        },
+        Arc::clone(&w2_ep),
+    )
+    .await
+    .unwrap();
+    let limits2 = match s2.session.messages.message().await.unwrap().unwrap().msg {
+        Some(v2::server_message::Msg::Welcome(w)) => w.limits.unwrap(),
+        other => panic!("expected welcome, got {other:?}"),
+    };
+
+    let w1_task = tokio::spawn(async move {
+        if let Ok(Some(v2::ServerMessage {
+            msg: Some(v2::server_message::Msg::Assign(assign)),
+        })) = s1.session.messages.message().await
+        {
+            assert_eq!(
+                assign
+                    .metadata
+                    .get(DIRECT_STREAM_CAPABILITY_KEY)
+                    .map(String::as_str),
+                Some("1")
+            );
+            assert!(assign.metadata.contains_key(DIRECT_STREAM_URI_METADATA_KEY));
+            let mut att = s1
+                .open_stream_attempt(
+                    &assign,
+                    &limits1,
+                    Duration::from_secs(5),
+                    &DirectCancel::new(),
+                )
+                .await
+                .unwrap();
+            assert!(att.is_p2p());
+            // Fail retryably BEFORE emitting any output!
+            att.finish_failed(v2::ErrorInfo {
+                code: "worker_restarting".into(),
+                message: "pre-output retry test".into(),
+                retryable: true,
+            })
+            .await
+            .unwrap();
+        }
+    });
+
+    let w2_task = tokio::spawn(async move {
+        // Handle 2 invocations:
+        // (1) Retry attempt #2 of direct P2P streaming job (receives replayed + live chunks over P2P).
+        // (2) Legacy non-direct `invoke_stream` client calling the same direct worker (falls back to control plane).
+        for job_idx in 0..2 {
+            let Some(Ok(v2::ServerMessage {
+                msg: Some(v2::server_message::Msg::Assign(assign)),
+            })) = s2.session.messages.message().await.transpose()
+            else {
+                break;
+            };
+            let mut att = s2
+                .open_stream_attempt(
+                    &assign,
+                    &limits2,
+                    Duration::from_secs(5),
+                    &DirectCancel::new(),
+                )
+                .await
+                .unwrap();
+            if job_idx == 0 {
+                assert!(att.is_p2p(), "attempt #2 must attach over QUIC P2P");
+            } else {
+                assert!(
+                    !att.is_p2p(),
+                    "legacy invoke_stream must use control plane without error"
+                );
+            }
+            let mut idx = 0u32;
+            while let Some(chunk) = att.input_chunk().await.unwrap() {
+                idx += 1;
+                let mut upper = chunk.data.to_vec();
+                upper.make_ascii_uppercase();
+                let mut meta = chunk.metadata;
+                meta.insert("echo_idx".into(), idx.to_string());
+                att.frame(Bytes::from(upper), meta, false).await.unwrap();
+            }
+            att.finish_succeeded(Vec::new()).await.unwrap();
+        }
+    });
+
+    // Client invokes full-duplex P2P stream.
+    let mut client = ExecutionClient::connect(&endpoint_url)
+        .await
+        .unwrap()
+        .with_direct(local_direct_config());
+    let mut inv = client
+        .invoke_stream_direct(v2::JobSpec {
+            demand: Some(v2::Demand {
+                interface: "p2p.stream".into(),
+                ..Default::default()
+            }),
+            policy: Some(v2::ExecutionPolicy {
+                max_attempts: 3,
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    // Send 3 chunks (chunk 1 sent before/during failover; chunks 2 & 3 live).
+    inv.send(Bytes::from_static(b"hello-one")).await.unwrap();
+    inv.send(Bytes::from_static(b"world-two")).await.unwrap();
+    inv.send(Bytes::from_static(b"stream-three")).await.unwrap();
+    inv.finish_input().await.unwrap();
+
+    let mut received_outputs = Vec::new();
+    let mut terminal = None;
+    while let Some(ev) = inv.message().await.unwrap() {
+        match ev.event {
+            Some(v2::execution_event::Event::Output(out)) => {
+                received_outputs.push(String::from_utf8(out.data.to_vec()).unwrap());
+            }
+            Some(v2::execution_event::Event::Finished(fin)) => {
+                terminal = Some(fin);
+                break;
+            }
+            _ => {}
+        }
+    }
+    let fin = terminal.expect("expected Finished event");
+    assert_eq!(fin.state, v2::JobState::Succeeded as i32);
+    assert!(
+        fin.outputs.is_empty(),
+        "synthetic empty P2P stream receipt must be stripped from Finished.outputs"
+    );
+    assert_eq!(
+        received_outputs,
+        vec!["HELLO-ONE", "WORLD-TWO", "STREAM-THREE"]
+    );
+    assert_eq!(inv.direct_path(), Some(DirectPath::Direct));
+    assert!(!inv.fell_back_inline());
+    assert!(inv.p2p_bytes_in() > 0 && inv.p2p_bytes_out() > 0);
+
+    // Prove ZERO stream input/frame bytes traversed MiniRelay for the P2P streaming job!
+    {
+        let st = relay.state.lock().unwrap();
+        assert_eq!(st.observed_stream_input_bytes, 0);
+        assert_eq!(st.observed_stream_frame_bytes, 0);
+        assert_eq!(st.observed_inline_payload_bytes, 0);
+    }
+
+    // Now test legacy non-direct `invoke_stream` client against the same direct worker #2.
+    let mut legacy_client = ExecutionClient::connect(&endpoint_url).await.unwrap();
+    let mut legacy_inv = legacy_client
+        .invoke_stream(v2::JobSpec {
+            demand: Some(v2::Demand {
+                interface: "p2p.stream".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    legacy_inv
+        .send(Bytes::from_static(b"legacy"))
+        .await
+        .unwrap();
+    legacy_inv.finish_input().await.unwrap();
+    let mut legacy_out = Vec::new();
+    while let Some(ev) = legacy_inv.events.message().await.unwrap() {
+        match ev.event {
+            Some(v2::execution_event::Event::Output(out)) => {
+                legacy_out.push(String::from_utf8(out.data.to_vec()).unwrap());
+            }
+            Some(v2::execution_event::Event::Finished(fin)) => {
+                assert_eq!(fin.state, v2::JobState::Succeeded as i32);
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(legacy_out, vec!["LEGACY"]);
+
+    w1_task.await.unwrap();
+    w2_task.await.unwrap();
+
+    // 2. PublicRelayOnly automatic fallback for invoke_stream_direct -> transparent control-plane stream!
+    let w3_ep = DirectEndpoint::bind(DirectConfig {
+        path_classifier: Arc::new(AlwaysPublicRelayClassifier),
+        ..local_direct_config()
+    })
+    .await
+    .unwrap();
+    let mut s3 = DirectWorkerSession::connect(
+        &endpoint_url,
+        None,
+        v2::Hello {
+            worker_id: "w-stream-throttled".into(),
+            interfaces: vec!["p2p.throttled".into()],
+            max_concurrency: 1,
+            ..Default::default()
+        },
+        Arc::clone(&w3_ep),
+    )
+    .await
+    .unwrap();
+    let limits3 = match s3.session.messages.message().await.unwrap().unwrap().msg {
+        Some(v2::server_message::Msg::Welcome(w)) => w.limits.unwrap(),
+        other => panic!("expected welcome, got {other:?}"),
+    };
+    let w3_task = tokio::spawn(async move {
+        // Attempt 1: throttled pre-handler inside open_stream_attempt.
+        // Attempt 2: client fallback via control-plane invoke_stream succeeds!
+        for _ in 0..2 {
+            let Some(Ok(v2::ServerMessage {
+                msg: Some(v2::server_message::Msg::Assign(assign)),
+            })) = s3.session.messages.message().await.transpose()
+            else {
+                break;
+            };
+            let mut att = match s3
+                .open_stream_attempt(
+                    &assign,
+                    &limits3,
+                    Duration::from_secs(5),
+                    &DirectCancel::new(),
+                )
+                .await
+            {
+                Ok(att) => att,
+                Err(DirectAttemptError::Direct(DirectError::PublicRelayThrottled { .. })) => {
+                    continue;
+                }
+                Err(other) => panic!("unexpected error: {other:?}"),
+            };
+            assert!(!att.is_p2p(), "fallback must use control plane");
+            while let Some(chunk) = att.input_chunk().await.unwrap() {
+                att.frame(chunk.data, HashMap::new(), false).await.unwrap();
+            }
+            att.finish_succeeded(Vec::new()).await.unwrap();
+        }
+    });
+
+    let mut fb_inv = client
+        .invoke_stream_direct(v2::JobSpec {
+            demand: Some(v2::Demand {
+                interface: "p2p.throttled".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    fb_inv
+        .send(Bytes::from_static(b"fallback-chunk"))
+        .await
+        .unwrap();
+    fb_inv.finish_input().await.unwrap();
+    let mut fb_out = Vec::new();
+    while let Some(ev) = fb_inv.message().await.unwrap() {
+        match ev.event {
+            Some(v2::execution_event::Event::Output(out)) => {
+                fb_out.push(String::from_utf8(out.data.to_vec()).unwrap());
+            }
+            Some(v2::execution_event::Event::Finished(fin)) => {
+                assert_eq!(fin.state, v2::JobState::Succeeded as i32);
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(fb_out, vec!["fallback-chunk"]);
+    assert!(fb_inv.fell_back_inline());
+    assert!(fb_inv.fallback_from_job_id().is_some());
+
+    w3_task.await.unwrap();
+    w1_ep.close().await;
+    w2_ep.close().await;
+    w3_ep.close().await;
+    client
+        .direct_endpoint()
+        .await
+        .unwrap()
+        .unwrap()
+        .close()
+        .await;
+    srv_handle.abort();
+}
+
+#[tokio::test]
+async fn full_duplex_p2p_streaming_post_output_disconnect_emits_output_interrupted_and_non_direct_rejects()
+ {
+    let (endpoint_url, _relay, srv_handle) = MiniRelay::start(64 * 1024).await;
+
+    // 1. Worker emits one frame over P2P then abruptly drops its P2P endpoint -> client MUST
+    //    fail fast with `output_interrupted` (non-retryable) and never silently retry.
+    let w_ep = DirectEndpoint::bind(local_direct_config()).await.unwrap();
+    let w_ep_clone = Arc::clone(&w_ep);
+    let saw_first_frame = Arc::new(Notify::new());
+    let saw_first_frame_w = Arc::clone(&saw_first_frame);
+    let mut ws = DirectWorkerSession::connect(
+        &endpoint_url,
+        None,
+        v2::Hello {
+            worker_id: "w-stream-drop".into(),
+            interfaces: vec!["p2p.drop".into()],
+            max_concurrency: 1,
+            ..Default::default()
+        },
+        Arc::clone(&w_ep),
+    )
+    .await
+    .unwrap();
+    let limits = match ws.session.messages.message().await.unwrap().unwrap().msg {
+        Some(v2::server_message::Msg::Welcome(w)) => w.limits.unwrap(),
+        other => panic!("expected welcome, got {other:?}"),
+    };
+    let w_task = tokio::spawn(async move {
+        if let Ok(Some(v2::ServerMessage {
+            msg: Some(v2::server_message::Msg::Assign(assign)),
+        })) = ws.session.messages.message().await
+        {
+            let mut att = ws
+                .open_stream_attempt(
+                    &assign,
+                    &limits,
+                    Duration::from_secs(5),
+                    &DirectCancel::new(),
+                )
+                .await
+                .unwrap();
+            att.frame(Bytes::from_static(b"partial-1"), HashMap::new(), false)
+                .await
+                .unwrap();
+            // Wait until client has observed partial-1 before simulating hard peer crash.
+            saw_first_frame_w.notified().await;
+            drop(att);
+            w_ep_clone.close().await;
+        }
+    });
+
+    let mut client = ExecutionClient::connect(&endpoint_url)
+        .await
+        .unwrap()
+        .with_direct(local_direct_config());
+    let mut inv = client
+        .invoke_stream_direct(v2::JobSpec {
+            demand: Some(v2::Demand {
+                interface: "p2p.drop".into(),
+                ..Default::default()
+            }),
+            policy: Some(v2::ExecutionPolicy {
+                max_attempts: 3,
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    inv.send(Bytes::from_static(b"go")).await.unwrap();
+
+    let mut saw_partial = false;
+    let mut terminal_err = None;
+    while let Some(ev) = inv.message().await.unwrap() {
+        match ev.event {
+            Some(v2::execution_event::Event::Output(out)) => {
+                assert_eq!(out.data.as_ref(), b"partial-1");
+                saw_partial = true;
+                saw_first_frame.notify_one();
+            }
+            Some(v2::execution_event::Event::Finished(fin)) => {
+                assert_eq!(fin.state, v2::JobState::Failed as i32);
+                terminal_err = fin.error;
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_partial);
+    let err = terminal_err.expect("expected Finished error after P2P drop");
+    assert_eq!(err.code, ERROR_CODE_OUTPUT_INTERRUPTED);
+    assert!(!err.retryable);
+    w_task.await.unwrap();
+
+    // 2. Non-direct `Attempt::open_stream` rejects `anyserve.direct_stream_uri` pre-handler with
+    //    non-retryable `direct_unsupported`.
+    let mut nd_session = WorkerSession::connect(
+        &endpoint_url,
+        None,
+        v2::Hello {
+            worker_id: "w-non-direct-stream".into(),
+            interfaces: vec!["p2p.nd".into()],
+            max_concurrency: 1,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let nd_limits = match nd_session.messages.message().await.unwrap().unwrap().msg {
+        Some(v2::server_message::Msg::Welcome(w)) => w.limits.unwrap(),
+        other => panic!("expected welcome, got {other:?}"),
+    };
+    let nd_task = tokio::spawn(async move {
+        if let Ok(Some(v2::ServerMessage {
+            msg: Some(v2::server_message::Msg::Assign(assign)),
+        })) = nd_session.messages.message().await
+        {
+            let err = Attempt::open_stream(
+                &mut nd_session.data,
+                &assign,
+                &nd_limits,
+                Duration::from_secs(5),
+            )
+            .await
+            .err()
+            .expect("non-direct worker must reject direct_stream_uri");
+            assert_eq!(err.code(), Code::FailedPrecondition);
+        }
+    });
+
+    // Manually craft a job with direct_stream_uri (without required_attributes) to verify defense-in-depth.
+    let mut raw_client = ExecutionClient::connect(&endpoint_url).await.unwrap();
+    let mut meta = HashMap::new();
+    meta.insert(
+        DIRECT_STREAM_URI_METADATA_KEY.to_owned(),
+        "anyserve+iroh://fake/tok".to_owned(),
+    );
+    let mut raw_inv = raw_client
+        .invoke_stream(v2::JobSpec {
+            demand: Some(v2::Demand {
+                interface: "p2p.nd".into(),
+                ..Default::default()
+            }),
+            metadata: meta,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let mut nd_fin = None;
+    while let Some(ev) = raw_inv.events.message().await.unwrap() {
+        if let Some(v2::execution_event::Event::Finished(fin)) = ev.event {
+            nd_fin = Some(fin);
+            break;
+        }
+    }
+    let nd_fin = nd_fin.expect("expected Finished");
+    assert_eq!(nd_fin.state, v2::JobState::Failed as i32);
+    let nd_err = nd_fin.error.unwrap();
+    assert_eq!(nd_err.code, ERROR_CODE_DIRECT_UNSUPPORTED);
+    assert!(!nd_err.retryable);
+
+    nd_task.await.unwrap();
     client
         .direct_endpoint()
         .await

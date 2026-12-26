@@ -5,6 +5,8 @@ external database, Redis, or additional Python dependency is required.
 """
 from __future__ import annotations
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import asyncio
+import hashlib
 import json
 import multiprocessing
 import os
@@ -16,9 +18,22 @@ import tempfile
 import threading
 import time
 import unittest
+import urllib.request
 import uuid
 
-from anyserve import AnyserveClient, ExecutionOptions, RpcError, WorkerConnection, inline_object, uri_object, serve, worker
+from anyserve import (
+    AnyserveClient,
+    AsyncAnyserveClient,
+    DirectConfig,
+    DirectEndpoint,
+    ExecutionOptions,
+    RpcError,
+    WorkerConnection,
+    inline_object,
+    serve,
+    uri_object,
+    worker,
+)
 
 
 def run_worker(endpoint: str, interface: str, kind: str, marker: str | None = None) -> None:
@@ -650,6 +665,356 @@ serve([async_unary, async_stream], sys.argv[1], token="worker", worker_id="py-as
             server.shutdown()
             server.server_close()
             server_thread.join(timeout=3)
+
+
+def _run_direct_worker(
+    endpoint: str,
+    echo_iface: str,
+    duplex_iface: str,
+    direct_cfg: dict,
+    marker_path: str | None = None,
+    token: str = "worker",
+) -> None:
+    @worker(interface=echo_iface, max_active_leases=4, pass_context=True)
+    def echo_handler(payload: bytes, context):
+        if marker_path:
+            Path(marker_path).write_text(
+                json.dumps(
+                    {
+                        "is_p2p": context.is_p2p,
+                        "direct_path": context.direct_path,
+                        "p2p_bytes_in": context.p2p_bytes_in,
+                    }
+                )
+            )
+        return payload
+
+    @worker(interface=duplex_iface, max_active_leases=4, pass_context=True, streaming_input=True)
+    def duplex_handler(parts, context):
+        for part in parts:
+            if part["parameter_chunk"]:
+                continue
+            if part["data"]:
+                yield b"p2p:" + part["data"]
+
+    serve(
+        [echo_handler, duplex_handler],
+        endpoint,
+        worker_id=f"py-direct-{os.getpid()}",
+        token=token,
+        reconnect_interval_secs=0.1,
+        direct=direct_cfg,
+    )
+
+
+class DirectP2PEndToEnd(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory(prefix="anyserve-sdk-p2p-")
+        self.path = Path(self.directory.name)
+        self.grpc_port = free_port()
+        self.console_port = free_port()
+        self.grpc_endpoint = f"http://127.0.0.1:{self.grpc_port}"
+        self.ws_endpoint = f"ws://127.0.0.1:{self.console_port}"
+        self.http_base = f"http://127.0.0.1:{self.console_port}"
+        self.relay_url = f"{self.http_base}/p2p"
+        self.binary = Path(os.environ.get("ANYSERVE_BIN", "target/debug/anyserve")).resolve()
+        self.config = self.path / "server.toml"
+        self.config.write_text(
+            f'''[server]
+grpc_host="127.0.0.1"
+grpc_port={self.grpc_port}
+[console]
+enabled=true
+listen="127.0.0.1:{self.console_port}"
+[p2p]
+relay_enabled=true
+relay_url="{self.relay_url}"
+[runtime]
+heartbeat_interval_ms=500
+heartbeat_timeout_ms=3000
+[journal]
+path="{self.path / 'journal.sqlite'}"
+[auth]
+client_tokens=["client"]
+worker_tokens=["worker"]
+'''
+        )
+        self.workers: list[multiprocessing.Process] = []
+        self.log = (self.path / "server.log").open("ab")
+        self.process = subprocess.Popen(
+            [str(self.binary), "serve", "--config", str(self.config)],
+            stdout=self.log,
+            stderr=subprocess.STDOUT,
+        )
+        self._wait_ready()
+
+    def tearDown(self):
+        for proc in self.workers:
+            proc.terminate()
+            proc.join(timeout=3)
+            if proc.is_alive():
+                proc.kill()
+                proc.join(timeout=3)
+        if self.process is not None:
+            self.process.terminate()
+            try:
+                self.process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                self.process.kill()
+                self.process.wait(timeout=5)
+        self.log.close()
+        self.directory.cleanup()
+
+    def _wait_ready(self):
+        def check():
+            if self.process.poll() is not None:
+                raise AssertionError(
+                    f"anyserve serve exited early: {(self.path / 'server.log').read_text()}"
+                )
+            req = urllib.request.Request(f"{self.http_base}/api/info")
+            with urllib.request.urlopen(req, timeout=2) as resp:
+                if resp.status != 200:
+                    return False
+                info = json.loads(resp.read().decode("utf-8"))
+                return bool(info.get("p2p_relay_enabled"))
+
+        eventually(check, timeout=15)
+
+    def _spawn_direct_worker(
+        self,
+        endpoint: str,
+        echo_iface: str,
+        duplex_iface: str,
+        direct_cfg: dict,
+        marker_path: Path | None = None,
+    ):
+        ctx = multiprocessing.get_context("spawn")
+        proc = ctx.Process(
+            target=_run_direct_worker,
+            args=(
+                endpoint,
+                echo_iface,
+                duplex_iface,
+                direct_cfg,
+                str(marker_path) if marker_path else None,
+            ),
+            daemon=True,
+        )
+        proc.start()
+        self.workers.append(proc)
+        return proc
+
+    def test_direct_large_object_and_full_duplex_p2p_streaming_over_loopback(self):
+        echo_iface = f"p2p.echo.{uuid.uuid4().hex[:8]}"
+        duplex_iface = f"p2p.duplex.{uuid.uuid4().hex[:8]}"
+        marker = self.path / "worker_marker.json"
+        worker_direct = DirectConfig(
+            disable_relays=True,
+            bind_addr="127.0.0.1:0",
+            threshold_bytes=1024,
+        ).to_native_dict()
+        self._spawn_direct_worker(
+            self.grpc_endpoint, echo_iface, duplex_iface, worker_direct, marker_path=marker
+        )
+
+        client_cfg = DirectConfig(
+            disable_relays=True,
+            bind_addr="127.0.0.1:0",
+            threshold_bytes=1024,
+        )
+        with AnyserveClient(self.grpc_endpoint, token="client", direct=client_cfg) as client:
+            self.assertTrue(client.direct_enabled)
+            ep_id = client.direct_endpoint_id()
+            self.assertIsNotNone(ep_id)
+            self.assertEqual(len(ep_id), 64)
+
+            # 1. 512 KiB buffered P2P input + output object transfer
+            payload = os.urandom(512 * 1024)
+            expected_sha = hashlib.sha256(payload).hexdigest()
+            received_output = None
+            with client.invoke(
+                echo_iface,
+                payload,
+                options=ExecutionOptions(total_timeout_ms=15_000),
+            ) as events:
+                for ev in events:
+                    if ev["type"] == "finished":
+                        self.assertEqual(ev["state"], "succeeded")
+                        received_output = ev["outputs"][0]["inline"]
+                self.assertEqual(events.direct_path, "direct")
+                self.assertFalse(events.fell_back_inline)
+                self.assertGreaterEqual(events.p2p_bytes_in, len(payload))
+            self.assertEqual(hashlib.sha256(received_output).hexdigest(), expected_sha)
+
+            worker_info = json.loads(marker.read_text())
+            self.assertTrue(worker_info["is_p2p"])
+            self.assertEqual(worker_info["direct_path"], "direct")
+            self.assertGreaterEqual(worker_info["p2p_bytes_in"], len(payload))
+
+            # 2. Full-duplex live P2P streaming over iroh QUIC (anyserve/p2p-stream/1)
+            chunks = [b"chunk-one-" + b"a" * 32768, b"chunk-two-" + b"b" * 32768, b"chunk-three"]
+            got_frames: list[bytes] = []
+            stream_job_id = None
+            with client.invoke_stream(
+                duplex_iface,
+                options=ExecutionOptions(total_timeout_ms=15_000),
+            ) as inv:
+                def sender():
+                    for ch in chunks:
+                        inv.send(ch)
+                    inv.finish_input()
+
+                send_thread = threading.Thread(target=sender, daemon=True)
+                send_thread.start()
+                for ev in inv:
+                    stream_job_id = ev["job_id"]
+                    if ev["type"] == "output":
+                        got_frames.append(ev["data"])
+                    elif ev["type"] == "finished":
+                        self.assertEqual(ev["state"], "succeeded")
+                send_thread.join(timeout=5)
+                self.assertEqual(inv.direct_path, "direct")
+                self.assertFalse(inv.fell_back_inline)
+                self.assertGreater(inv.p2p_bytes_in, 0)
+                self.assertGreater(inv.p2p_bytes_out, 0)
+
+            self.assertEqual(got_frames, [b"p2p:" + ch for ch in chunks])
+            self.assertIsNotNone(stream_job_id)
+            job = client.get(stream_job_id, include_outputs=True)
+            self.assertEqual(job["state"], "succeeded")
+            receipt_metas = [o.get("metadata", {}) for o in job["outputs"]]
+            self.assertTrue(
+                any(
+                    m.get("anyserve.direct_stream") == "1"
+                    and m.get("anyserve.direct_path") == "direct"
+                    for m in receipt_metas
+                ),
+                f"expected P2P stream receipt metadata in {receipt_metas}",
+            )
+
+    def test_embedded_authenticated_p2p_relay_with_async_client_and_ws_control_plane(self):
+        echo_iface = f"p2p.relay.echo.{uuid.uuid4().hex[:8]}"
+        duplex_iface = f"p2p.relay.duplex.{uuid.uuid4().hex[:8]}"
+        relay_cfg = DirectConfig(
+            relay_url=self.relay_url,
+            advertise_direct_addrs=False,
+            bind_addr="127.0.0.1:0",
+            threshold_bytes=1024,
+        )
+        self._spawn_direct_worker(
+            self.ws_endpoint, echo_iface, duplex_iface, relay_cfg.to_native_dict()
+        )
+
+        async def run_async_checks():
+            async with AsyncAnyserveClient(
+                self.ws_endpoint, token="client", direct=relay_cfg
+            ) as client:
+                self.assertTrue(client.direct_enabled)
+                status = await client.direct_status()
+                self.assertIsNotNone(status)
+
+                # Buffered large object via embedded /p2p/ relay + ws:// control plane
+                payload = os.urandom(64 * 1024)
+                out = await client.call(
+                    echo_iface,
+                    payload,
+                    options=ExecutionOptions(total_timeout_ms=15_000),
+                )
+                self.assertEqual(out, payload)
+
+                # Full-duplex live P2P streaming via AsyncExecutionClient + embedded /p2p/ relay
+                async with await client.invoke_stream(
+                    duplex_iface,
+                    options=ExecutionOptions(total_timeout_ms=15_000),
+                ) as inv:
+                    await inv.send(b"async-p2p-1")
+                    await inv.send(b"async-p2p-2")
+                    await inv.finish_input()
+                    frames = []
+                    async for ev in inv:
+                        if ev["type"] == "output":
+                            frames.append(ev["data"])
+                        elif ev["type"] == "finished":
+                            self.assertEqual(ev["state"], "succeeded")
+                    self.assertEqual(frames, [b"p2p:async-p2p-1", b"p2p:async-p2p-2"])
+                    self.assertIn(inv.direct_path, ("direct", "relay"))
+                    self.assertGreater(inv.p2p_bytes_in, 0)
+                    self.assertGreater(inv.p2p_bytes_out, 0)
+
+        asyncio.run(run_async_checks())
+
+        # Verify Prometheus /metrics exports live P2P relay accept counts.
+        req = urllib.request.Request(
+            f"{self.http_base}/metrics",
+            headers={"Authorization": "Bearer client"},
+        )
+        with urllib.request.urlopen(req, timeout=3) as resp:
+            metrics_body = resp.read().decode("utf-8")
+        accepts = None
+        for line in metrics_body.splitlines():
+            if line.startswith("anyserve_p2p_relay_accepts_total "):
+                accepts = int(float(line.split()[1]))
+                break
+        self.assertIsNotNone(accepts, "missing anyserve_p2p_relay_accepts_total metric")
+        self.assertGreaterEqual(accepts, 2)
+
+    def test_direct_allowed_peers_mutual_auth_enforces_ed25519_allowlist(self):
+        echo_iface = f"p2p.acl.echo.{uuid.uuid4().hex[:8]}"
+        duplex_iface = f"p2p.acl.duplex.{uuid.uuid4().hex[:8]}"
+        worker_key = self.path / "worker.key"
+        allowed_key = self.path / "allowed.key"
+        denied_key = self.path / "denied.key"
+        worker_id = DirectEndpoint.keygen(worker_key)
+        allowed_id = DirectEndpoint.keygen(allowed_key)
+        DirectEndpoint.keygen(denied_key)
+
+        worker_cfg = DirectConfig(
+            disable_relays=True,
+            bind_addr="127.0.0.1:0",
+            secret_key_path=worker_key,
+            allowed_peers=[allowed_id],
+            threshold_bytes=64,
+        ).to_native_dict()
+        self._spawn_direct_worker(self.grpc_endpoint, echo_iface, duplex_iface, worker_cfg)
+
+        allowed_client_cfg = DirectConfig(
+            disable_relays=True,
+            bind_addr="127.0.0.1:0",
+            secret_key_path=allowed_key,
+            allowed_peers=[worker_id],
+            threshold_bytes=64,
+        )
+        denied_client_cfg = DirectConfig(
+            disable_relays=True,
+            bind_addr="127.0.0.1:0",
+            secret_key_path=denied_key,
+            threshold_bytes=64,
+            inline_fallback_limit_bytes=0,
+            idle_timeout_ms=2000,
+        )
+        sample = b"acl-secret-" + os.urandom(2048)
+
+        with AnyserveClient(self.grpc_endpoint, token="client", direct=allowed_client_cfg) as ok_client:
+            self.assertEqual(
+                ok_client.call(echo_iface, sample, options=ExecutionOptions(total_timeout_ms=15_000)),
+                sample,
+            )
+
+            with AnyserveClient(
+                self.grpc_endpoint, token="client", direct=denied_client_cfg
+            ) as denied_client:
+                with self.assertRaises(RuntimeError):
+                    denied_client.call(
+                        echo_iface,
+                        sample,
+                        options=ExecutionOptions(total_timeout_ms=6_000, max_attempts=1),
+                    )
+
+            # Worker remains completely healthy and serves authorized client right after rejection.
+            self.assertEqual(
+                ok_client.call(echo_iface, sample, options=ExecutionOptions(total_timeout_ms=15_000)),
+                sample,
+            )
 
 
 if __name__ == "__main__":

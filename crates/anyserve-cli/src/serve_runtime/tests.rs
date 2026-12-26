@@ -662,6 +662,7 @@ mod grpc_toggle_tests {
                 console_addr: console.map(|s| s.parse().unwrap()),
                 embedded_console_ui: ui,
                 public_endpoint: public,
+                p2p_relay_url: None,
                 auth_enabled: auth,
                 auto_tokens: auto,
             })
@@ -795,6 +796,7 @@ mod grpc_toggle_tests {
             console_addr: Some("[::]:3001".parse().unwrap()),
             embedded_console_ui: true,
             public_endpoint: None,
+            p2p_relay_url: None,
             auth_enabled: true,
             auto_tokens: Some(&auto),
         });
@@ -811,6 +813,7 @@ mod grpc_toggle_tests {
             console_addr: Some("127.0.0.1:3001".parse().unwrap()),
             embedded_console_ui: true,
             public_endpoint: Some("wss://demo.trycloudflare.com/"),
+            p2p_relay_url: None,
             auth_enabled: true,
             auto_tokens: Some(&auto),
         });
@@ -827,6 +830,7 @@ mod grpc_toggle_tests {
             console_addr: Some("0.0.0.0:3001".parse().unwrap()),
             embedded_console_ui: true,
             public_endpoint: Some("http://relay.local:8080/console/"),
+            p2p_relay_url: None,
             auth_enabled: true,
             auto_tokens: Some(&auto),
         });
@@ -873,6 +877,7 @@ mod grpc_toggle_tests {
             console_addr: Some("0.0.0.0:3001".parse().unwrap()),
             embedded_console_ui: true,
             public_endpoint: Some("wss://demo.example.com"),
+            p2p_relay_url: Some("https://demo.example.com/p2p"),
             auth_enabled: true,
             auto_tokens: Some(&auto),
         };

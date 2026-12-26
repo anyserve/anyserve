@@ -277,6 +277,11 @@ pub(crate) fn router(state: AppState) -> Router {
     let allowed_origins = Arc::clone(&state.allowed_origins);
     let http_ws =
         anyserve_core::http_ws_service::router_from_router(state.router.clone(), Arc::clone(&auth));
+    #[cfg(feature = "direct")]
+    let p2p_relay_router = state
+        .p2p_relay
+        .clone()
+        .map(crate::p2p_relay::EmbeddedP2pRelay::router);
     let app = Router::new()
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
@@ -303,6 +308,13 @@ pub(crate) fn router(state: AppState) -> Router {
             crate::serve_auth::require_client_token,
         ))
         .merge(http_ws);
+
+    #[cfg(feature = "direct")]
+    let app = if let Some(p2p_router) = p2p_relay_router {
+        app.merge(p2p_router)
+    } else {
+        app
+    };
 
     #[cfg(feature = "embed-console")]
     let app = app.fallback(super::embedded_ui::fallback_handler);
@@ -409,12 +421,23 @@ async fn metrics(State(state): State<AppState>) -> impl IntoResponse {
         .revocation_sync_ok
         .as_ref()
         .map(|ok| ok.load(Ordering::Relaxed));
+    #[cfg(feature = "direct")]
+    let p2p_metrics = state
+        .p2p_relay
+        .as_ref()
+        .map(crate::p2p_relay::EmbeddedP2pRelay::metrics_snapshot);
     (
         [(
             axum::http::header::CONTENT_TYPE,
             "text/plain; version=0.0.4",
         )],
-        super::metrics::render(&state.router, &state.auth, revocation_sync_ok),
+        super::metrics::render(
+            &state.router,
+            &state.auth,
+            revocation_sync_ok,
+            #[cfg(feature = "direct")]
+            p2p_metrics,
+        ),
     )
 }
 
@@ -425,6 +448,8 @@ async fn info(State(state): State<AppState>) -> Json<InfoResponse> {
         public_endpoint: state.control_plane.public_endpoint.clone(),
         public_demo_namespace: state.control_plane.public_demo_namespace.clone(),
         grpc_enabled: state.control_plane.grpc_enabled,
+        p2p_relay_enabled: state.control_plane.p2p_relay_enabled,
+        p2p_relay_url: state.control_plane.p2p_relay_url.clone(),
     })
 }
 
@@ -543,6 +568,8 @@ async fn overview(
             console_listen,
             public_endpoint: state.control_plane.public_endpoint.clone(),
             auth_portal_url: state.control_plane.auth_portal_url.clone(),
+            p2p_relay_enabled: state.control_plane.p2p_relay_enabled,
+            p2p_relay_url: state.control_plane.p2p_relay_url.clone(),
             auth_enabled: state.auth.is_enabled(),
             generation: stats.generation,
             retained_jobs: stats.retained_jobs,

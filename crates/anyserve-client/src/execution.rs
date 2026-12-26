@@ -30,7 +30,11 @@ use crate::{
 mod attempt;
 pub use attempt::Attempt;
 #[cfg(feature = "direct")]
-pub use attempt::{DirectAttempt, DirectAttemptError};
+pub use attempt::{DirectAttempt, DirectAttemptError, DirectStreamAttempt};
+#[cfg(feature = "direct")]
+mod direct_stream;
+#[cfg(feature = "direct")]
+pub use direct_stream::{DirectStreamSender, DirectStreamingInvocation};
 mod events;
 pub use events::{ExecutionEvents, RpcStream};
 
@@ -547,17 +551,29 @@ impl ExecutionClient {
         .await
     }
 
-    /// Enables optional `iroh` direct data-plane transfers for ephemeral
-    /// [`ExecutionClient::invoke_direct`] calls. The underlying `iroh` endpoint
-    /// is bound lazily on first use and reused across invocations.
+    /// Enables `iroh` direct P2P data-plane transfers for ephemeral
+    /// [`ExecutionClient::invoke_direct`] and [`ExecutionClient::invoke_stream_direct`]
+    /// calls. The underlying `iroh` endpoint is bound lazily on first use and reused
+    /// across invocations.
     #[cfg(feature = "direct")]
     pub fn with_direct(mut self, config: crate::direct::DirectConfig) -> Self {
         self.direct = Some(Arc::new(crate::direct::LazyDirectEndpoint::new(config)));
         self
     }
 
+    /// Attaches an already-bound [`crate::direct::DirectEndpoint`] so callers
+    /// can share one endpoint and QUIC connection pool across multiple clients.
+    #[cfg(feature = "direct")]
+    pub fn with_direct_endpoint(mut self, endpoint: Arc<crate::direct::DirectEndpoint>) -> Self {
+        self.direct = Some(Arc::new(crate::direct::LazyDirectEndpoint::from_existing(
+            endpoint,
+        )));
+        self
+    }
+
     /// Returns the lazily initialized [`crate::direct::DirectEndpoint`] if
-    /// configured via [`ExecutionClient::with_direct`].
+    /// configured via [`ExecutionClient::with_direct`] or
+    /// [`ExecutionClient::with_direct_endpoint`].
     #[cfg(feature = "direct")]
     pub async fn direct_endpoint(
         &self,
@@ -566,6 +582,30 @@ impl ExecutionClient {
             Some(lazy) => lazy.get_or_init().await.map(Some),
             None => Ok(None),
         }
+    }
+
+    /// Ephemeral full-duplex streaming invocation over `iroh` QUIC P2P
+    /// (`anyserve/p2p-stream/1`).
+    ///
+    /// Schedules via the control plane (requiring `anyserve.direct_stream = "1"`),
+    /// accepts the scheduled worker's QUIC P2P stream directly, and transfers 100%
+    /// of input chunks and output/progress frames peer-to-peer with zero payload
+    /// bytes relayed through the control plane.
+    #[cfg(feature = "direct")]
+    pub async fn invoke_stream_direct(
+        &mut self,
+        spec: v2::JobSpec,
+    ) -> Result<DirectStreamingInvocation, Status> {
+        let lazy = self.direct.clone().ok_or_else(|| {
+            Status::failed_precondition(
+                "direct data plane is not configured on ExecutionClient (call with_direct)",
+            )
+        })?;
+        let endpoint = lazy
+            .get_or_init()
+            .await
+            .map_err(crate::direct::DirectError::into_status)?;
+        DirectStreamingInvocation::start(self, endpoint, spec).await
     }
 
     /// Ephemeral invocation with optional `iroh` direct data-plane offloading
@@ -1027,6 +1067,28 @@ impl DirectWorkerSession {
         cancel: &crate::direct::DirectCancel,
     ) -> Result<DirectAttempt, DirectAttemptError> {
         Attempt::open_with_direct(
+            &mut self.session.data,
+            assignment,
+            limits,
+            heartbeat_timeout,
+            Arc::clone(&self.direct),
+            cancel,
+        )
+        .await
+    }
+
+    /// Opens a streaming assignment safely via [`Attempt::open_stream_with_direct`],
+    /// connecting directly over `iroh` QUIC (`anyserve/p2p-stream/1`) when the caller
+    /// provided `anyserve.direct_stream_uri`, or falling back to control-plane
+    /// streaming for legacy non-direct callers.
+    pub async fn open_stream_attempt(
+        &mut self,
+        assignment: &v2::Assign,
+        limits: &v2::Limits,
+        heartbeat_timeout: std::time::Duration,
+        cancel: &crate::direct::DirectCancel,
+    ) -> Result<DirectStreamAttempt, DirectAttemptError> {
+        Attempt::open_stream_with_direct(
             &mut self.session.data,
             assignment,
             limits,

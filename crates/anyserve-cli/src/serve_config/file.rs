@@ -6,8 +6,9 @@ use anyserve_core::auth::AuthPolicy;
 use serde::Deserialize;
 
 use super::{
-    AuthRevocationConfig, DEFAULT_CONSOLE_LISTEN, DEFAULT_REVOCATION_POLL_MS, InterfacePolicyDto,
-    MIN_REVOCATION_POLL_MS, ServeConsoleConfig,
+    AuthRevocationConfig, DEFAULT_CONSOLE_LISTEN, DEFAULT_P2P_MAX_RELAY_CLIENTS,
+    DEFAULT_REVOCATION_POLL_MS, InterfacePolicyDto, MIN_REVOCATION_POLL_MS, P2pConfig,
+    ServeConsoleConfig,
 };
 use anyserve_core::runtime::api::{InterfacePolicy, JournalConfig, RuntimeConfig};
 use std::collections::BTreeMap;
@@ -22,6 +23,7 @@ pub(super) struct AnyserveConfigFile {
     pub(super) journal: Option<JournalConfigFile>,
     pub(super) console: Option<ServeConsoleConfigFile>,
     pub(super) auth: Option<AuthConfigFile>,
+    pub(super) p2p: Option<P2pConfigFile>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -66,6 +68,9 @@ pub(super) const CONSOLE_AUTH_PORTAL_URL_ENV: &str = "ANYSERVE_CONSOLE_AUTH_PORT
 pub(super) const CONSOLE_PUBLIC_DEMO_NAMESPACE_ENV: &str = "ANYSERVE_CONSOLE_PUBLIC_DEMO_NAMESPACE";
 pub(super) const MEMORY_LIMIT_MB_ENV: &str = "ANYSERVE_MEMORY_LIMIT_MB";
 pub(super) const JOURNAL_MAX_BYTES_ENV: &str = "ANYSERVE_JOURNAL_MAX_BYTES";
+pub(super) const P2P_RELAY_ENABLED_ENV: &str = "ANYSERVE_P2P_RELAY_ENABLED";
+pub(super) const P2P_RELAY_URL_ENV: &str = "ANYSERVE_P2P_RELAY_URL";
+pub(super) const P2P_RELAY_AUTH_TOKEN_ENV: &str = "ANYSERVE_P2P_RELAY_AUTH_TOKEN";
 pub(super) const MIN_JOURNAL_MAX_BYTES: u64 = 65_536;
 
 pub(super) fn validate_journal_max_bytes(bytes: u64) -> Result<()> {
@@ -314,6 +319,73 @@ impl ServeConsoleConfigFile {
             auth_portal_url,
             public_demo_namespace,
         }))
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct P2pConfigFile {
+    relay_enabled: Option<bool>,
+    relay_url: Option<String>,
+    relay_auth_token: Option<String>,
+    relay_auth_token_env: Option<String>,
+    max_relay_clients: Option<usize>,
+}
+
+fn parse_env_bool(name: &str, raw: &str) -> Result<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Ok(true),
+        "0" | "false" | "no" | "off" => Ok(false),
+        other => anyhow::bail!("invalid boolean in {name}: '{other}' (expected true|false|1|0)"),
+    }
+}
+
+impl P2pConfigFile {
+    pub(super) fn resolve_with_env(
+        self,
+        cli_relay_enabled: bool,
+        cli_relay_url: Option<String>,
+        mut env: impl FnMut(&str) -> Option<String>,
+    ) -> Result<P2pConfig> {
+        let env_enabled = nonempty_trimmed(env(P2P_RELAY_ENABLED_ENV))
+            .map(|raw| parse_env_bool(P2P_RELAY_ENABLED_ENV, &raw))
+            .transpose()?;
+        let relay_enabled = if cli_relay_enabled {
+            true
+        } else {
+            env_enabled.or(self.relay_enabled).unwrap_or(false)
+        };
+        let relay_url = nonempty_trimmed(cli_relay_url)
+            .or_else(|| nonempty_trimmed(env(P2P_RELAY_URL_ENV)))
+            .or_else(|| nonempty_trimmed(self.relay_url));
+        if let Some(ref url) = relay_url {
+            let lower = url.to_ascii_lowercase();
+            anyhow::ensure!(
+                lower.starts_with("http://") || lower.starts_with("https://"),
+                "p2p.relay_url must use http:// or https:// scheme (got '{url}')"
+            );
+        }
+        let relay_auth_token =
+            match self.relay_auth_token_env.as_deref() {
+                Some(env_name) => nonempty_trimmed(Some(env(env_name).with_context(|| {
+                    format!("read p2p.relay_auth_token from env var {env_name}")
+                })?)),
+                None => nonempty_trimmed(env(P2P_RELAY_AUTH_TOKEN_ENV))
+                    .or_else(|| nonempty_trimmed(self.relay_auth_token)),
+            };
+        let max_relay_clients = self
+            .max_relay_clients
+            .unwrap_or(DEFAULT_P2P_MAX_RELAY_CLIENTS);
+        anyhow::ensure!(
+            max_relay_clients > 0,
+            "p2p.max_relay_clients must be positive"
+        );
+        Ok(P2pConfig {
+            relay_enabled,
+            relay_url,
+            relay_auth_token,
+            max_relay_clients,
+        })
     }
 }
 

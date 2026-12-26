@@ -12,6 +12,10 @@ pub const DIRECT_URI_SCHEME: &str = "anyserve+iroh";
 /// and `JobSpec.metadata` to negotiate direct data-plane support without core changes.
 pub const DIRECT_CAPABILITY_KEY: &str = "anyserve.direct";
 pub const DIRECT_CAPABILITY_VALUE: &str = "1";
+/// Capability flag and metadata keys for full-duplex live P2P streaming (`anyserve/p2p-stream/1`).
+pub const DIRECT_STREAM_CAPABILITY_KEY: &str = "anyserve.direct_stream";
+pub const DIRECT_STREAM_URI_METADATA_KEY: &str = "anyserve.direct_stream_uri";
+pub const DIRECT_STREAM_RECEIPT_METADATA_KEY: &str = "anyserve.direct_stream_receipt";
 /// Content-addressed metadata keys matching `anyserve-core` and Cloudflare DO identity hashing.
 pub const OBJECT_SHA256_METADATA_KEY: &str = "anyserve.sha256";
 pub const OBJECT_SIZE_METADATA_KEY: &str = "anyserve.size_bytes";
@@ -21,6 +25,7 @@ pub const DIRECT_BYTES_METADATA_KEY: &str = "anyserve.direct_bytes";
 /// Non-retryable attempt error codes produced before handler execution.
 pub const ERROR_CODE_DIRECT_UNSUPPORTED: &str = "direct_unsupported";
 pub const ERROR_CODE_DIRECT_PUBLIC_RELAY_THROTTLED: &str = "direct_public_relay_throttled";
+pub const ERROR_CODE_OUTPUT_INTERRUPTED: &str = "output_interrupted";
 
 /// Returns `true` when `uri` uses the `anyserve+iroh://` scheme.
 pub fn is_direct_uri(uri: &str) -> bool {

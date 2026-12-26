@@ -1,29 +1,36 @@
-//! Optional `iroh`-backed direct data plane for static large objects (`anyserve+iroh://`).
+//! `iroh`-backed peer-to-peer direct data plane (`anyserve+iroh://`) for both
+//! static large objects (`anyserve/direct/1`) and full-duplex live streaming
+//! (`anyserve/p2p-stream/1`).
 //!
-//! Enabled via the off-by-default `direct` Cargo feature on `anyserve-client`.
+//! Enabled by default via the `direct` Cargo feature on `anyserve-client`
+//! (disable with `--no-default-features` for minimal builds without `iroh`).
 //! Zero changes are required on the Rust control plane, protobuf schema, or
-//! Cloudflare Durable Object engine: large objects are passed opaquely through
-//! existing `Object::Uri` and `ResultChunk::uri` fields using `anyserve.sha256`
-//! and `anyserve.size_bytes` metadata.
+//! Cloudflare Durable Object engine: large objects pass opaquely through
+//! `Object::Uri` and `ResultChunk::uri` with `anyserve.sha256` / `anyserve.size_bytes`
+//! metadata, while live duplex streams rendezvous via `anyserve.direct_stream_uri`
+//! in `JobSpec.metadata` and transfer 100% of payload frames directly over QUIC.
 //!
 //! ## Trust boundary
 //! - Without [`DirectConfig::allowed_peers`], payload bytes bypass control-plane
 //!   forwarding/egress, but anyone possessing the capability URI during its TTL
-//!   (including the control-plane operator) can fetch the object.
+//!   (including the control-plane operator) can dial the endpoint.
 //! - With [`DirectConfig::allowed_peers`] configured (and persistent identities
 //!   via [`DirectConfig::secret_key_path`]), `iroh`'s Ed25519 TLS handshake
 //!   cryptographically rejects any peer not in the allowlist — including the
 //!   control-plane operator.
 //!
-//! ## Scope (v1)
-//! - Static large objects only (`Object::Uri` inputs and terminal `ResultChunk::uri`
-//!   outputs). Live streaming URIs are intentionally out of scope.
-//! - Auto-enabled only for live ephemeral `Invoke` (`ExecutionClient::invoke_direct`).
-//!   `Submit` / durable jobs stay inline unless explicitly opted in, because direct
-//!   object availability is tied to the holding process lifetime.
+//! ## Scope
+//! - Static large objects (in-memory `Bytes` and zero-RAM-bloat file-backed objects)
+//!   with SHA-256 verification, connection pooling, and offset-based resume.
+//! - Full-duplex live P2P streaming (`ExecutionClient::invoke_stream_direct` and
+//!   `DirectWorkerSession::open_stream_attempt`) with automatic pre-output fallback
+//!   and `output_interrupted` enforcement.
+//! - Strictly limited to ephemeral `Invoke` / `InvokeStream`. Durable `Submit`
+//!   stays on the control plane so journaled results survive process restarts.
 
 mod endpoint;
 mod store;
+pub mod stream;
 mod uri;
 
 #[cfg(test)]
@@ -36,18 +43,24 @@ use std::time::Duration;
 
 use tokio::sync::watch;
 
-pub use iroh::EndpointId;
 pub use iroh::endpoint::Connection as IrohConnection;
+pub use iroh::{EndpointAddr, EndpointId, RelayUrl, TransportAddr};
 
 pub use endpoint::{
-    DIRECT_ALPN, DefaultPathClassifier, DirectEndpoint, LazyDirectEndpoint, ObservedPath,
-    PathClassifier,
+    DIRECT_ALPN, DIRECT_PING_ALPN, DefaultPathClassifier, DirectEndpoint, LazyDirectEndpoint,
+    ObservedPath, PathClassifier, generate_or_load_endpoint_id, load_endpoint_id,
 };
 pub use store::{DirectObjectStore, InputLeaseGuard};
+pub use stream::{
+    DIRECT_STREAM_ALPN, DirectStreamFrame, DirectStreamInput, DirectStreamRendezvousGuard,
+    DirectStreamReport, P2pClientStream, P2pWorkerStream,
+};
 pub use uri::{ParsedDirectUri, decode_direct_uri, encode_direct_uri};
 
-/// Optional environment variable pointing to a self-hosted `iroh-relay` URL.
+/// Optional environment variable pointing to one or more comma-separated self-hosted `iroh-relay` URLs.
 pub const DIRECT_RELAY_URL_ENV: &str = "ANYSERVE_DIRECT_RELAY_URL";
+/// Optional environment variable carrying the bearer token sent to a self-hosted authenticated `iroh-relay`.
+pub const DIRECT_RELAY_TOKEN_ENV: &str = "ANYSERVE_DIRECT_RELAY_TOKEN";
 /// Optional environment variable pointing to a `0600` Ed25519 key file for a stable `EndpointId`.
 pub const DIRECT_SECRET_KEY_PATH_ENV: &str = "ANYSERVE_DIRECT_SECRET_KEY_PATH";
 
@@ -69,12 +82,20 @@ pub const DEFAULT_OUTPUT_CACHE_MAX_BYTES: usize = 512 * 1024 * 1024;
 pub const DEFAULT_OUTPUT_CACHE_TTL: Duration = Duration::from_secs(60);
 /// Default hard cap on concurrent inbound iroh connections per endpoint.
 pub const DEFAULT_MAX_CONCURRENT_CONNECTIONS: usize = 64;
+/// Default hard cap on pooled outbound iroh connections per endpoint.
+pub const DEFAULT_MAX_POOLED_CONNECTIONS: usize = 64;
 /// Default hard cap on concurrent streams per inbound iroh connection.
-pub const DEFAULT_MAX_STREAMS_PER_CONNECTION: usize = 8;
+pub const DEFAULT_MAX_STREAMS_PER_CONNECTION: usize = 16;
 /// Default hard cap on concurrent fetches for a single object token.
 pub const DEFAULT_MAX_CONCURRENT_FETCHES_PER_TOKEN: u32 = 2;
 /// Default receiver safety cap on single direct object allocation (1 GiB).
 pub const DEFAULT_MAX_OBJECT_BYTES: usize = 1024 * 1024 * 1024;
+/// Default hard cap on pending client P2P stream rendezvous entries.
+pub const DEFAULT_MAX_PENDING_STREAMS: usize = 256;
+/// Default TTL for pending client P2P stream rendezvous entries.
+pub const DEFAULT_STREAM_RENDEZVOUS_TTL: Duration = Duration::from_secs(120);
+/// Default maximum payload bytes per single full-duplex P2P stream frame (16 MiB).
+pub const DEFAULT_MAX_STREAM_FRAME_BYTES: usize = 16 * 1024 * 1024;
 /// Upper bound on per-job input token fetch allowance (matches `RuntimeConfig::max_attempts_limit`).
 pub const MAX_INPUT_FETCHES_LIMIT: u32 = 20;
 
@@ -100,6 +121,27 @@ pub struct DirectTransferReport {
     pub path: DirectPath,
     pub bytes: u64,
     pub sha256: String,
+}
+
+/// Live diagnostics snapshot of a bound [`DirectEndpoint`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DirectEndpointInfo {
+    pub endpoint_id: EndpointId,
+    pub direct_addrs: Vec<std::net::SocketAddr>,
+    pub relay_urls: Vec<String>,
+    pub pooled_connections: usize,
+    pub staged_inputs: usize,
+    pub cached_outputs: usize,
+    pub cached_output_bytes: usize,
+    pub pending_streams: usize,
+}
+
+/// Result of a live P2P reachability probe via [`DirectEndpoint::ping_peer`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DirectPingReport {
+    pub peer_id: EndpointId,
+    pub path: DirectPath,
+    pub rtt: Duration,
 }
 
 /// Cooperative cancellation signal bridged into active QUIC streams (`send.reset` / `recv.stop`).
@@ -145,13 +187,16 @@ impl DirectCancel {
     }
 }
 
-/// Configuration for an optional `iroh` direct data-plane endpoint.
+/// Configuration for an `iroh` direct P2P data-plane endpoint.
 #[derive(Clone)]
 pub struct DirectConfig {
-    /// Custom self-hosted `iroh-relay` URL (`ANYSERVE_DIRECT_RELAY_URL` fallback).
+    /// Custom self-hosted `iroh-relay` URL (or comma-separated list; `ANYSERVE_DIRECT_RELAY_URL` fallback).
     /// When `None` and `disable_relays == false`, uses `iroh`'s default n0 public
     /// relay strictly for hole-punch signaling (guarded by `upgrade_window`).
     pub relay_url: Option<String>,
+    /// Optional bearer token sent to a self-hosted authenticated `iroh-relay`
+    /// (`ANYSERVE_DIRECT_RELAY_TOKEN` fallback).
+    pub relay_auth_token: Option<String>,
     /// When `true`, disables all relays (`RelayMode::Disabled`, local/LAN direct IP only).
     pub disable_relays: bool,
     /// Optional explicit local socket address to bind exclusively (clearing default
@@ -162,8 +207,8 @@ pub struct DirectConfig {
     /// fallback) so this endpoint keeps a stable `EndpointId` across restarts for `allowed_peers`.
     /// When unset, an ephemeral per-process identity is generated.
     pub secret_key_path: Option<PathBuf>,
-    /// Optional allowlist of remote `EndpointId`s permitted to fetch objects from this endpoint.
-    /// Enforced via Ed25519 TLS peer identity immediately on `accept()`.
+    /// Optional allowlist of remote `EndpointId`s permitted to connect with this endpoint.
+    /// Enforced via `iroh`'s Ed25519 TLS peer identity hook on handshake completion.
     pub allowed_peers: Option<Vec<EndpointId>>,
     /// Include local/public `addr=<ip:port>` candidates in generated `anyserve+iroh://` URIs.
     /// Set to `false` to avoid exposing IP addresses to the control plane (hole-punching still
@@ -181,18 +226,29 @@ pub struct DirectConfig {
     pub idle_timeout: Duration,
     /// TTL ceiling for staged input object tokens (also revoked immediately on terminal/drop).
     pub input_token_ttl: Duration,
-    /// Hard memory ceiling for the worker's post-finish output LRU cache.
+    /// Hard memory ceiling for the worker's post-finish output LRU cache (in-memory objects).
     pub output_cache_max_bytes: usize,
     /// TTL for worker post-finish output entries (evicted early on client ACK).
     pub output_cache_ttl: Duration,
     /// Maximum concurrent inbound connections accepted by this endpoint.
     pub max_concurrent_connections: usize,
+    /// Maximum outbound peer connections retained in the reusable QUIC connection pool.
+    pub max_pooled_connections: usize,
     /// Maximum concurrent bidirectional streams served per inbound connection.
     pub max_streams_per_connection: usize,
     /// Maximum concurrent fetches allowed per object token.
     pub max_concurrent_fetches_per_token: u32,
     /// Safety cap on single received object allocation.
     pub max_object_bytes: usize,
+    /// Maximum concurrent pending P2P streaming rendezvous entries on this endpoint.
+    pub max_pending_streams: usize,
+    /// TTL for pending P2P streaming rendezvous entries.
+    pub stream_rendezvous_ttl: Duration,
+    /// Maximum payload bytes per single full-duplex P2P stream frame.
+    pub max_stream_frame_bytes: usize,
+    /// Whether `invoke_stream_direct` automatically falls back once to control-plane
+    /// relay streaming when a worker fails pre-handler with `direct_public_relay_throttled`.
+    pub fallback_to_relay: bool,
     /// Path classifier used to distinguish direct IP, custom relay, and throttled public relay.
     pub path_classifier: Arc<dyn PathClassifier>,
 }
@@ -203,6 +259,10 @@ impl Default for DirectConfig {
             .ok()
             .map(|v| v.trim().to_owned())
             .filter(|v| !v.is_empty());
+        let relay_auth_token = std::env::var(DIRECT_RELAY_TOKEN_ENV)
+            .ok()
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty());
         let secret_key_path = std::env::var(DIRECT_SECRET_KEY_PATH_ENV)
             .ok()
             .map(|v| v.trim().to_owned())
@@ -210,6 +270,7 @@ impl Default for DirectConfig {
             .map(PathBuf::from);
         Self {
             relay_url,
+            relay_auth_token,
             disable_relays: false,
             bind_addr: None,
             secret_key_path,
@@ -223,9 +284,14 @@ impl Default for DirectConfig {
             output_cache_max_bytes: DEFAULT_OUTPUT_CACHE_MAX_BYTES,
             output_cache_ttl: DEFAULT_OUTPUT_CACHE_TTL,
             max_concurrent_connections: DEFAULT_MAX_CONCURRENT_CONNECTIONS,
+            max_pooled_connections: DEFAULT_MAX_POOLED_CONNECTIONS,
             max_streams_per_connection: DEFAULT_MAX_STREAMS_PER_CONNECTION,
             max_concurrent_fetches_per_token: DEFAULT_MAX_CONCURRENT_FETCHES_PER_TOKEN,
             max_object_bytes: DEFAULT_MAX_OBJECT_BYTES,
+            max_pending_streams: DEFAULT_MAX_PENDING_STREAMS,
+            stream_rendezvous_ttl: DEFAULT_STREAM_RENDEZVOUS_TTL,
+            max_stream_frame_bytes: DEFAULT_MAX_STREAM_FRAME_BYTES,
+            fallback_to_relay: true,
             path_classifier: Arc::new(DefaultPathClassifier),
         }
     }
@@ -235,6 +301,10 @@ impl fmt::Debug for DirectConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("DirectConfig")
             .field("relay_url", &self.relay_url)
+            .field(
+                "relay_auth_token",
+                &self.relay_auth_token.as_ref().map(|_| "[configured]"),
+            )
             .field("disable_relays", &self.disable_relays)
             .field("bind_addr", &self.bind_addr)
             .field(
@@ -260,6 +330,7 @@ impl fmt::Debug for DirectConfig {
                 "max_concurrent_connections",
                 &self.max_concurrent_connections,
             )
+            .field("max_pooled_connections", &self.max_pooled_connections)
             .field(
                 "max_streams_per_connection",
                 &self.max_streams_per_connection,
@@ -269,6 +340,10 @@ impl fmt::Debug for DirectConfig {
                 &self.max_concurrent_fetches_per_token,
             )
             .field("max_object_bytes", &self.max_object_bytes)
+            .field("max_pending_streams", &self.max_pending_streams)
+            .field("stream_rendezvous_ttl", &self.stream_rendezvous_ttl)
+            .field("max_stream_frame_bytes", &self.max_stream_frame_bytes)
+            .field("fallback_to_relay", &self.fallback_to_relay)
             .finish()
     }
 }
@@ -295,11 +370,11 @@ pub enum DirectError {
 }
 
 impl DirectError {
-    /// Converts a pre-handler direct input error into a non-retryable attempt
-    /// failure outcome so callers can inspect `ErrorInfo::code` cleanly.
-    pub fn to_attempt_failure_outcome(&self) -> crate::v2::finish::Outcome {
-        let code = match self {
+    /// Structured snake_case error code for attempt failures and SDK error inspection.
+    pub fn error_code(&self) -> &'static str {
+        match self {
             Self::PublicRelayThrottled { .. } => crate::ERROR_CODE_DIRECT_PUBLIC_RELAY_THROTTLED,
+            Self::PeerRejected(_) => "direct_peer_rejected",
             Self::NotFoundOrExpired => "direct_token_expired",
             Self::FetchLimitExceeded => "direct_fetch_limit_exceeded",
             Self::Sha256Mismatch { .. } => "direct_sha256_mismatch",
@@ -307,9 +382,14 @@ impl DirectError {
             Self::Cancelled => "cancelled",
             Self::IdleTimeout => "direct_idle_timeout",
             _ => "direct_transfer_failed",
-        };
+        }
+    }
+
+    /// Converts a pre-handler direct input error into a non-retryable attempt
+    /// failure outcome so callers can inspect `ErrorInfo::code` cleanly.
+    pub fn to_attempt_failure_outcome(&self) -> crate::v2::finish::Outcome {
         crate::v2::finish::Outcome::Failed(crate::v2::ErrorInfo {
-            code: code.to_owned(),
+            code: self.error_code().to_owned(),
             message: self.to_string(),
             retryable: false,
         })

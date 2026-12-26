@@ -47,6 +47,7 @@ pub(crate) struct StartupSummary<'a> {
     pub console_addr: Option<SocketAddr>,
     pub embedded_console_ui: bool,
     pub public_endpoint: Option<&'a str>,
+    pub p2p_relay_url: Option<&'a str>,
     pub auth_enabled: bool,
     pub auto_tokens: Option<&'a AutoTokens>,
 }
@@ -96,6 +97,23 @@ fn console_http_base_url(console_addr: SocketAddr, public_endpoint: Option<&str>
     format!("http://{}", connectable_socket_addr(console_addr))
 }
 
+fn resolve_advertised_p2p_relay_url(
+    explicit_url: Option<&str>,
+    relay_enabled: bool,
+    console_addr: Option<SocketAddr>,
+    public_endpoint: Option<&str>,
+) -> Option<String> {
+    if let Some(url) = explicit_url {
+        return Some(url.trim_end_matches('/').to_owned());
+    }
+    if !relay_enabled {
+        return None;
+    }
+    let addr = console_addr?;
+    let base = console_http_base_url(addr, public_endpoint);
+    Some(format!("{base}/p2p"))
+}
+
 fn console_login_url(summary: &StartupSummary<'_>) -> Option<String> {
     let console_addr = summary.console_addr?;
     let auto = summary.auto_tokens?;
@@ -142,6 +160,9 @@ pub(crate) fn format_startup_summary(summary: &StartupSummary<'_>) -> String {
     }
     if let Some(public_endpoint) = summary.public_endpoint {
         let _ = writeln!(out, "  Public:   {public_endpoint}");
+    }
+    if let Some(p2p_relay_url) = summary.p2p_relay_url {
+        let _ = writeln!(out, "  P2P relay: {p2p_relay_url}");
     }
 
     if let Some(auto) = summary.auto_tokens {
@@ -215,6 +236,7 @@ fn emit_startup_ready(summary: &StartupSummary<'_>, json_logs: bool) {
             console = console_str.as_deref(),
             embedded_ui = summary.embedded_console_ui,
             public_endpoint = summary.public_endpoint,
+            p2p_relay_url = summary.p2p_relay_url,
             auth_enabled = summary.auth_enabled,
             auto_token_source,
             auto_token_path = auto_token_path.as_deref(),
@@ -228,6 +250,18 @@ fn emit_startup_ready(summary: &StartupSummary<'_>, json_logs: bool) {
 pub(crate) fn validate_listeners(config: &ResolvedServeConfig) -> Result<()> {
     if !config.grpc.enabled && config.console.is_none() {
         anyhow::bail!("cannot disable gRPC server when console server is also disabled");
+    }
+    if config.p2p.relay_enabled {
+        #[cfg(not(feature = "direct"))]
+        anyhow::bail!(
+            "embedded P2P relay requires building anyserve with the 'direct' feature enabled"
+        );
+        #[cfg(feature = "direct")]
+        if config.console.is_none() {
+            anyhow::bail!(
+                "embedded P2P relay (--p2p-relay / [p2p].relay_enabled) requires the HTTP console listener (--console-listen or [console])"
+            );
+        }
     }
     Ok(())
 }
@@ -535,6 +569,22 @@ pub(crate) async fn run(args: ServeArgs, json_logs: bool) -> Result<()> {
         }
     }
 
+    let p2p_config = config.p2p;
+    let p2p_relay_url = resolve_advertised_p2p_relay_url(
+        p2p_config.relay_url.as_deref(),
+        p2p_config.relay_enabled,
+        console_bound_addr,
+        public_endpoint.as_deref(),
+    );
+    #[cfg(feature = "direct")]
+    let p2p_relay = p2p_config.relay_enabled.then(|| {
+        crate::p2p_relay::EmbeddedP2pRelay::new(
+            Arc::clone(&auth),
+            p2p_config.relay_auth_token.clone(),
+            p2p_config.max_relay_clients,
+        )
+    });
+
     let console_meta = ControlPlaneMetadata {
         grpc_enabled: config.grpc.enabled,
         grpc_listen: grpc_listen_display,
@@ -548,6 +598,10 @@ pub(crate) async fn run(args: ServeArgs, json_logs: bool) -> Result<()> {
         public_demo_namespace: console_config
             .as_ref()
             .and_then(|c| c.public_demo_namespace.clone()),
+        p2p_relay_enabled: p2p_config.relay_enabled,
+        p2p_relay_url: p2p_relay_url.clone(),
+        #[cfg(feature = "direct")]
+        p2p_relay,
         revocation_sync_ok,
         settings_path,
     };
@@ -586,6 +640,8 @@ pub(crate) async fn run(args: ServeArgs, json_logs: bool) -> Result<()> {
         info!(
             %console,
             embedded_ui = cfg!(feature = "embed-console"),
+            p2p_relay = p2p_config.relay_enabled,
+            p2p_relay_url = p2p_relay_url.as_deref(),
             "console api started"
         );
     }
@@ -596,6 +652,7 @@ pub(crate) async fn run(args: ServeArgs, json_logs: bool) -> Result<()> {
         console_addr: console_bound_addr,
         embedded_console_ui: cfg!(feature = "embed-console"),
         public_endpoint: public_endpoint.as_deref(),
+        p2p_relay_url: p2p_relay_url.as_deref(),
         auth_enabled: auth.is_enabled(),
         auto_tokens: auto_tokens.as_ref(),
     };

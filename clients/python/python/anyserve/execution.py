@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 from typing import Any, AsyncIterator, Iterator
 
 from ._native import ExecutionTransport, RpcError
+from .direct import DirectOptionArg, normalize_direct_arg
 
 DEFAULT_ENDPOINT = "http://127.0.0.1:50052"
 
@@ -47,6 +48,26 @@ class ExecutionEvents(Iterator[dict[str, Any]]):
 
     def __next__(self) -> dict[str, Any]:
         return next(self._events)
+
+    @property
+    def direct_path(self) -> str | None:
+        return getattr(self._events, "direct_path", None)
+
+    @property
+    def fell_back_inline(self) -> bool:
+        return bool(getattr(self._events, "fell_back_inline", False))
+
+    @property
+    def fallback_from_job_id(self) -> str | None:
+        return getattr(self._events, "fallback_from_job_id", None)
+
+    @property
+    def p2p_bytes_in(self) -> int:
+        return int(getattr(self._events, "p2p_bytes_in", 0))
+
+    @property
+    def p2p_bytes_out(self) -> int:
+        return int(getattr(self._events, "p2p_bytes_out", 0))
 
     def close(self) -> None:
         self._events.close()
@@ -91,13 +112,50 @@ class ExecutionClient:
         *,
         token: str | None = None,
         namespace: str | None = None,
+        direct: DirectOptionArg = None,
     ) -> None:
-        if namespace is None:
-            self._transport = ExecutionTransport(resolve_endpoint(endpoint), token)
+        resolved_token = token if token is not None else os.environ.get("ANYSERVE_TOKEN")
+        normalized_direct = normalize_direct_arg(direct, fallback_token=resolved_token)
+        if normalized_direct is None:
+            if namespace is None:
+                self._transport = ExecutionTransport(resolve_endpoint(endpoint), token)
+            else:
+                self._transport = ExecutionTransport(
+                    resolve_endpoint(endpoint), token, namespace
+                )
         else:
             self._transport = ExecutionTransport(
-                resolve_endpoint(endpoint), token, namespace
+                resolve_endpoint(endpoint),
+                token,
+                namespace,
+                direct=normalized_direct,
             )
+
+    @property
+    def direct_enabled(self) -> bool:
+        return bool(getattr(self._transport, "direct_enabled", False))
+
+    def direct_endpoint_id(self) -> str | None:
+        fn = getattr(self._transport, "direct_endpoint_id", None)
+        return fn() if fn is not None else None
+
+    def direct_status(self) -> dict[str, Any] | None:
+        fn = getattr(self._transport, "direct_status", None)
+        return fn() if fn is not None else None
+
+    def close_direct(self) -> None:
+        fn = getattr(self._transport, "close_direct", None)
+        if fn is not None:
+            fn()
+
+    def close(self) -> None:
+        self.close_direct()
+
+    def __enter__(self) -> ExecutionClient:
+        return self
+
+    def __exit__(self, *_: Any) -> None:
+        self.close()
 
     def submit(
         self, interface: str, inputs: bytes | list[dict[str, Any]] = b"", *,
@@ -118,20 +176,51 @@ class ExecutionClient:
         self, interface: str, inputs: bytes | list[dict[str, Any]] = b"", *,
         options: ExecutionOptions | None = None,
     ) -> ExecutionEvents:
-        """Return live events. Closing the response cancels unfinished execution."""
+        """Return live events. Uses iroh P2P automatically when ``direct`` is enabled."""
+        if self.direct_enabled:
+            return self.invoke_direct(interface, inputs, options=options)
         return ExecutionEvents(self._transport.invoke(_spec(interface, inputs, options, "ephemeral")))
+
+    def invoke_direct(
+        self, interface: str, inputs: bytes | list[dict[str, Any]] = b"", *,
+        options: ExecutionOptions | None = None,
+    ) -> ExecutionEvents:
+        """Return live events using the iroh P2P direct data plane for large objects."""
+        return ExecutionEvents(
+            self._transport.invoke_direct(_spec(interface, inputs, options, "ephemeral"))
+        )
 
     def invoke_stream(
         self, interface: str, *, options: ExecutionOptions | None = None,
     ) -> StreamingInvocation:
+        """Open a live duplex stream. Uses iroh P2P automatically when ``direct`` is enabled."""
+        if self.direct_enabled:
+            return self.invoke_stream_direct(interface, options=options)
         native = self._transport.invoke_stream(_spec(interface, [], options, "ephemeral"))
+        return StreamingInvocation(native)
+
+    def invoke_stream_direct(
+        self, interface: str, *, options: ExecutionOptions | None = None,
+    ) -> StreamingInvocation:
+        """Open a full-duplex live streaming invocation over iroh QUIC P2P."""
+        native = self._transport.invoke_stream_direct(_spec(interface, [], options, "ephemeral"))
         return StreamingInvocation(native)
 
     def execute(
         self, interface: str, inputs: bytes | list[dict[str, Any]] = b"", *,
         options: ExecutionOptions | None = None,
     ) -> list[dict[str, Any]]:
+        if self.direct_enabled:
+            return self.execute_direct(interface, inputs, options=options)
         return _outputs(self._transport.execute(_spec(interface, inputs, options, "ephemeral")))
+
+    def execute_direct(
+        self, interface: str, inputs: bytes | list[dict[str, Any]] = b"", *,
+        options: ExecutionOptions | None = None,
+    ) -> list[dict[str, Any]]:
+        return _outputs(
+            self._transport.execute_direct(_spec(interface, inputs, options, "ephemeral"))
+        )
 
     def call(
         self, interface: str, payload: bytes = b"", *, options: ExecutionOptions | None = None,
@@ -146,6 +235,17 @@ class ExecutionClient:
         if len(outputs) != 1 or "inline" not in outputs[0]:
             raise RuntimeError(
                 f"{interface} returned {len(outputs)} result objects; call() expects one inline result"
+            )
+        return outputs[0]["inline"]
+
+    def call_direct(
+        self, interface: str, payload: bytes = b"", *, options: ExecutionOptions | None = None,
+    ) -> bytes:
+        """Explicit iroh P2P variant of ``call()``."""
+        outputs = self.execute_direct(interface, payload, options=options)
+        if len(outputs) != 1 or "inline" not in outputs[0]:
+            raise RuntimeError(
+                f"{interface} returned {len(outputs)} result objects; call_direct() expects one inline result"
             )
         return outputs[0]["inline"]
 
@@ -219,6 +319,26 @@ class AsyncExecutionEvents(AsyncIterator[dict[str, Any]]):
             raise StopAsyncIteration
         return item
 
+    @property
+    def direct_path(self) -> str | None:
+        return self._events.direct_path
+
+    @property
+    def fell_back_inline(self) -> bool:
+        return self._events.fell_back_inline
+
+    @property
+    def fallback_from_job_id(self) -> str | None:
+        return self._events.fallback_from_job_id
+
+    @property
+    def p2p_bytes_in(self) -> int:
+        return self._events.p2p_bytes_in
+
+    @property
+    def p2p_bytes_out(self) -> int:
+        return self._events.p2p_bytes_out
+
     def close(self) -> None:
         self._events.close()
 
@@ -258,8 +378,36 @@ class AsyncExecutionClient:
         *,
         token: str | None = None,
         namespace: str | None = None,
+        direct: DirectOptionArg = None,
     ) -> None:
-        self._sync = ExecutionClient(endpoint, token=token, namespace=namespace)
+        if direct is None:
+            self._sync = ExecutionClient(endpoint, token=token, namespace=namespace)
+        else:
+            self._sync = ExecutionClient(
+                endpoint, token=token, namespace=namespace, direct=direct
+            )
+
+    @property
+    def direct_enabled(self) -> bool:
+        return self._sync.direct_enabled
+
+    async def direct_endpoint_id(self) -> str | None:
+        return await asyncio.to_thread(self._sync.direct_endpoint_id)
+
+    async def direct_status(self) -> dict[str, Any] | None:
+        return await asyncio.to_thread(self._sync.direct_status)
+
+    async def close_direct(self) -> None:
+        await asyncio.to_thread(self._sync.close_direct)
+
+    async def aclose(self) -> None:
+        await self.close_direct()
+
+    async def __aenter__(self) -> AsyncExecutionClient:
+        return self
+
+    async def __aexit__(self, *_: Any) -> None:
+        await self.aclose()
 
     async def submit(
         self,
@@ -293,6 +441,18 @@ class AsyncExecutionClient:
         )
         return AsyncExecutionEvents(events)
 
+    async def invoke_direct(
+        self,
+        interface: str,
+        inputs: bytes | list[dict[str, Any]] = b"",
+        *,
+        options: ExecutionOptions | None = None,
+    ) -> AsyncExecutionEvents:
+        events = await asyncio.to_thread(
+            self._sync.invoke_direct, interface, inputs, options=options
+        )
+        return AsyncExecutionEvents(events)
+
     async def invoke_stream(
         self,
         interface: str,
@@ -301,6 +461,17 @@ class AsyncExecutionClient:
     ) -> AsyncStreamingInvocation:
         invocation = await asyncio.to_thread(
             self._sync.invoke_stream, interface, options=options
+        )
+        return AsyncStreamingInvocation(invocation)
+
+    async def invoke_stream_direct(
+        self,
+        interface: str,
+        *,
+        options: ExecutionOptions | None = None,
+    ) -> AsyncStreamingInvocation:
+        invocation = await asyncio.to_thread(
+            self._sync.invoke_stream_direct, interface, options=options
         )
         return AsyncStreamingInvocation(invocation)
 
@@ -315,6 +486,17 @@ class AsyncExecutionClient:
             self._sync.execute, interface, inputs, options=options
         )
 
+    async def execute_direct(
+        self,
+        interface: str,
+        inputs: bytes | list[dict[str, Any]] = b"",
+        *,
+        options: ExecutionOptions | None = None,
+    ) -> list[dict[str, Any]]:
+        return await asyncio.to_thread(
+            self._sync.execute_direct, interface, inputs, options=options
+        )
+
     async def call(
         self,
         interface: str,
@@ -324,6 +506,17 @@ class AsyncExecutionClient:
     ) -> bytes:
         return await asyncio.to_thread(
             self._sync.call, interface, payload, options=options
+        )
+
+    async def call_direct(
+        self,
+        interface: str,
+        payload: bytes = b"",
+        *,
+        options: ExecutionOptions | None = None,
+    ) -> bytes:
+        return await asyncio.to_thread(
+            self._sync.call_direct, interface, payload, options=options
         )
 
     async def get(self, job_id: str, *, include_outputs: bool = True) -> dict[str, Any]:

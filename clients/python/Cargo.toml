@@ -9,9 +9,14 @@ repository.workspace = true
 name = "_native"
 crate-type = ["cdylib"]
 
+[features]
+default = ["direct"]
+direct = ["anyserve-client/direct"]
+
 [dependencies]
 anyhow.workspace = true
-anyserve-client = { path = "../../crates/anyserve-client" }
+anyserve-client = { path = "../../crates/anyserve-client", default-features = false }
+bytes.workspace = true
 pyo3.workspace = true
 tokio.workspace = true
 tonic.workspace = true

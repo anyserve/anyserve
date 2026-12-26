@@ -1,3 +1,4 @@
+mod direct;
 mod execution;
 mod session;
 
@@ -8,6 +9,7 @@ use pyo3::types::{PyBytes, PyDict, PyString};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 pyo3::create_exception!(_native, RpcError, PyRuntimeError);
+pyo3::create_exception!(_native, DirectTransferError, PyRuntimeError);
 use tokio::runtime::{Builder, Runtime};
 
 type SharedRuntime = Arc<Runtime>;
@@ -71,6 +73,11 @@ impl<'a, 'py> FromPyObject<'a, 'py> for PyObjectRef {
 #[pymodule]
 fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("RpcError", m.py().get_type::<RpcError>())?;
+    m.add(
+        "DirectTransferError",
+        m.py().get_type::<DirectTransferError>(),
+    )?;
+    m.add_class::<direct::DirectEndpointHandle>()?;
     m.add_class::<execution::ExecutionTransport>()?;
     m.add_class::<execution::ExecutionEvents>()?;
     m.add_class::<execution::InputInvocation>()?;

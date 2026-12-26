@@ -11,10 +11,14 @@ use anyserve_core::runtime::api::{InterfaceStats, PoolStats};
 const MAX_METRIC_SERIES: usize = 100;
 const OTHER_LABEL: &str = "_other";
 
+#[cfg(feature = "direct")]
+use crate::p2p_relay::P2pRelayMetricsSnapshot;
+
 pub(super) fn render(
     router: &RuntimeRouter,
     auth: &AuthPolicy,
     revocation_sync_ok: Option<bool>,
+    #[cfg(feature = "direct")] p2p_relay: Option<P2pRelayMetricsSnapshot>,
 ) -> String {
     let snapshot = router.snapshot();
     let health = snapshot.health;
@@ -247,6 +251,104 @@ pub(super) fn render(
             out,
             "anyserve_journal_last_commit_duration_seconds {}",
             journal.last_commit_micros as f64 / 1_000_000.0
+        );
+    }
+    #[cfg(feature = "direct")]
+    if let Some(relay) = p2p_relay {
+        write_header(
+            &mut out,
+            "anyserve_p2p_relay_clients",
+            "gauge",
+            "Currently connected iroh P2P relay clients.",
+        );
+        let _ = writeln!(out, "anyserve_p2p_relay_clients {}", relay.active_clients);
+
+        write_header(
+            &mut out,
+            "anyserve_p2p_relay_max_clients",
+            "gauge",
+            "Configured maximum concurrent iroh P2P relay clients.",
+        );
+        let _ = writeln!(out, "anyserve_p2p_relay_max_clients {}", relay.max_clients);
+
+        write_header(
+            &mut out,
+            "anyserve_p2p_relay_accepts_total",
+            "counter",
+            "Total iroh P2P relay client connections accepted.",
+        );
+        let _ = writeln!(out, "anyserve_p2p_relay_accepts_total {}", relay.accepts);
+
+        write_header(
+            &mut out,
+            "anyserve_p2p_relay_disconnects_total",
+            "counter",
+            "Total iroh P2P relay client connections disconnected.",
+        );
+        let _ = writeln!(
+            out,
+            "anyserve_p2p_relay_disconnects_total {}",
+            relay.disconnects
+        );
+
+        write_header(
+            &mut out,
+            "anyserve_p2p_relay_bytes_sent_total",
+            "counter",
+            "Total bytes forwarded to clients by the embedded iroh P2P relay.",
+        );
+        let _ = writeln!(
+            out,
+            "anyserve_p2p_relay_bytes_sent_total {}",
+            relay.bytes_sent
+        );
+
+        write_header(
+            &mut out,
+            "anyserve_p2p_relay_bytes_recv_total",
+            "counter",
+            "Total bytes received from clients by the embedded iroh P2P relay.",
+        );
+        let _ = writeln!(
+            out,
+            "anyserve_p2p_relay_bytes_recv_total {}",
+            relay.bytes_recv
+        );
+
+        write_header(
+            &mut out,
+            "anyserve_p2p_relay_packets_sent_total",
+            "counter",
+            "Total datagram frames sent by the embedded iroh P2P relay.",
+        );
+        let _ = writeln!(
+            out,
+            "anyserve_p2p_relay_packets_sent_total {}",
+            relay.send_packets_sent
+        );
+
+        write_header(
+            &mut out,
+            "anyserve_p2p_relay_packets_recv_total",
+            "counter",
+            "Total datagram frames received by the embedded iroh P2P relay.",
+        );
+        let _ = writeln!(
+            out,
+            "anyserve_p2p_relay_packets_recv_total {}",
+            relay.send_packets_recv
+        );
+
+        write_header(
+            &mut out,
+            "anyserve_p2p_relay_packets_dropped_total",
+            "counter",
+            "Total datagram frames dropped by the embedded iroh P2P relay.",
+        );
+        let _ = writeln!(
+            out,
+            "anyserve_p2p_relay_packets_dropped_total {}",
+            relay.send_packets_dropped
         );
     }
     out
