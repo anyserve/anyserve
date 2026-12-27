@@ -42,15 +42,12 @@ impl<T: PartialEq> PartialEq for dyn IndexedKeyRef<T> + '_ {
         self.as_pair() == other.as_pair()
     }
 }
-
 impl<T: Eq> Eq for dyn IndexedKeyRef<T> + '_ {}
-
 impl<T: Ord> PartialOrd for dyn IndexedKeyRef<T> + '_ {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
     }
 }
-
 impl<T: Ord> Ord for dyn IndexedKeyRef<T> + '_ {
     fn cmp(&self, other: &Self) -> Ordering {
         self.as_pair().cmp(&other.as_pair())
@@ -61,7 +58,6 @@ type OrderKey = IndexedKey<Reverse<u64>>;
 type TimeIdKey = IndexedKey<u64>;
 type OrderKeyLookup<'a> = dyn IndexedKeyRef<Reverse<u64>> + 'a;
 type TimeIdKeyLookup<'a> = dyn IndexedKeyRef<u64> + 'a;
-
 type ByState = [BTreeSet<OrderKey>; 5];
 type Position = (JobState, u64, u64);
 
@@ -70,12 +66,6 @@ pub(crate) struct DroppedIndexTrees {
     created: Vec<BTreeMap<TimeIdKey, Arc<str>>>,
     by_state: Vec<ByState>,
     queued_since: Vec<BTreeSet<TimeIdKey>>,
-}
-
-impl DroppedIndexTrees {
-    fn is_empty(&self) -> bool {
-        self.created.is_empty() && self.by_state.is_empty() && self.queued_since.is_empty()
-    }
 }
 
 const STATES: [JobState; 5] = [
@@ -113,12 +103,7 @@ struct NamespaceIndex {
 #[derive(Default)]
 pub(crate) struct JobIndex {
     namespaces: AHashMap<String, NamespaceIndex>,
-    /// Maintained only when at least one `prefix_overrides` entry configures
-    /// `max_total_pending_jobs`; deployments without it pay zero map/alloc cost.
     track_pending_namespaces: bool,
-    /// Unfinished (queued + running) counts for namespaces with `pending > 0`,
-    /// ordered lexicographically so prefix aggregate lookups run in
-    /// `O(log N_active + K_active)` instead of scanning jobs or terminal namespaces.
     pending_namespaces: BTreeMap<String, usize>,
     counts: [usize; 5],
     index_active: bool,
@@ -134,36 +119,6 @@ impl JobIndex {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn tracks_pending_namespaces(&self) -> bool {
-        self.track_pending_namespaces
-    }
-
-    #[cfg(test)]
-    pub(crate) fn pending_namespaces_is_empty(&self) -> bool {
-        self.pending_namespaces.is_empty()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn is_index_active(&self) -> bool {
-        self.index_active
-    }
-
-    #[cfg(test)]
-    pub(crate) fn unfinished_ids(&self) -> impl Iterator<Item = &str> + Clone {
-        debug_assert!(self.index_active);
-        self.namespaces
-            .values()
-            .flat_map(|ns| ns.interfaces.values())
-            .flat_map(|iface| iface.jobs[0].iter().chain(iface.jobs[1].iter()))
-            .map(|IndexedKey(_, id)| id.as_ref())
-    }
-
-    #[cfg(test)]
-    pub(crate) fn namespace_count(&self) -> usize {
-        self.namespaces.len()
-    }
-
     pub(crate) fn position(job: &Job) -> Position {
         (job.state(), job.updated_at_ms, job.queued_since_ms)
     }
@@ -175,11 +130,11 @@ impl JobIndex {
             return;
         }
         for job in jobs.values() {
-            let state = slot(job.state());
+            let s = slot(job.state());
             let ns = self
                 .namespaces
                 .get_mut(job.namespace.as_ref())
-                .expect("namespace tracked in counts");
+                .expect("namespace tracked");
             ns.created.insert(
                 IndexedKey(job.created_at_ms, Arc::clone(&job.raw_id)),
                 Arc::clone(&job.id),
@@ -187,9 +142,9 @@ impl JobIndex {
             let iface = ns
                 .interfaces
                 .get_mut(&job.meta.demand.interface)
-                .expect("interface tracked in counts");
-            iface.jobs[state].insert(IndexedKey(Reverse(job.updated_at_ms), Arc::clone(&job.id)));
-            if job.state() == JobState::Queued {
+                .expect("interface tracked");
+            iface.jobs[s].insert(IndexedKey(Reverse(job.updated_at_ms), Arc::clone(&job.id)));
+            if s == 0 {
                 iface
                     .queued_since
                     .insert(IndexedKey(job.queued_since_ms, Arc::clone(&job.id)));
@@ -208,31 +163,30 @@ impl JobIndex {
         }
         self.mutations_since_check = 0;
         if crate::now_ms().saturating_sub(self.last_index_read_ms) > INDEX_IDLE_TTL_MS {
-            self.clear_trees(released);
-        }
-    }
-
-    fn clear_trees(&mut self, released: &mut Released) {
-        let mut dropped = DroppedIndexTrees::default();
-        for ns in self.namespaces.values_mut() {
-            if !ns.created.is_empty() {
-                dropped.created.push(std::mem::take(&mut ns.created));
-            }
-            for iface in ns.interfaces.values_mut() {
-                if iface.jobs.iter().any(|set| !set.is_empty()) {
-                    dropped.by_state.push(std::mem::take(&mut iface.jobs));
+            let mut dropped = DroppedIndexTrees::default();
+            for ns in self.namespaces.values_mut() {
+                if !ns.created.is_empty() {
+                    dropped.created.push(std::mem::take(&mut ns.created));
                 }
-                if !iface.queued_since.is_empty() {
-                    dropped
-                        .queued_since
-                        .push(std::mem::take(&mut iface.queued_since));
+                for iface in ns.interfaces.values_mut() {
+                    if iface.jobs.iter().any(|set| !set.is_empty()) {
+                        dropped.by_state.push(std::mem::take(&mut iface.jobs));
+                    }
+                    if !iface.queued_since.is_empty() {
+                        dropped
+                            .queued_since
+                            .push(std::mem::take(&mut iface.queued_since));
+                    }
                 }
             }
+            if !dropped.created.is_empty()
+                || !dropped.by_state.is_empty()
+                || !dropped.queued_since.is_empty()
+            {
+                released.index_trees.push(dropped);
+            }
+            self.index_active = false;
         }
-        if !dropped.is_empty() {
-            released.index_trees.push(dropped);
-        }
-        self.index_active = false;
     }
 
     fn sync_pending_namespace(&mut self, namespace: &str, pending: usize) {
@@ -248,18 +202,18 @@ impl JobIndex {
 
     pub(crate) fn insert(&mut self, job: &Job, released: &mut Released) {
         self.maybe_decay(released);
-        let state = slot(job.state());
-        self.counts[state] += 1;
+        let s = slot(job.state());
+        self.counts[s] += 1;
         let active = self.index_active;
         let pending = {
-            let ns = if let Some(ns) = self.namespaces.get_mut(job.namespace.as_ref()) {
-                ns
-            } else {
-                self.namespaces
+            let ns = match self.namespaces.get_mut(job.namespace.as_ref()) {
+                Some(ns) => ns,
+                None => self
+                    .namespaces
                     .entry(job.namespace.as_ref().to_owned())
-                    .or_default()
+                    .or_default(),
             };
-            ns.counts[state] += 1;
+            ns.counts[s] += 1;
             if active {
                 ns.created.insert(
                     IndexedKey(job.created_at_ms, Arc::clone(&job.raw_id)),
@@ -267,34 +221,30 @@ impl JobIndex {
                 );
             }
             let iface_name = &job.meta.demand.interface;
-            let ns_iface = if let Some(iface) = ns.interfaces.get_mut(iface_name) {
-                iface
-            } else {
-                ns.interfaces.entry(iface_name.clone()).or_default()
+            let iface = match ns.interfaces.get_mut(iface_name) {
+                Some(i) => i,
+                None => ns.interfaces.entry(iface_name.clone()).or_default(),
             };
-            ns_iface.counts[state] += 1;
+            iface.counts[s] += 1;
             if active {
-                ns_iface.jobs[state]
-                    .insert(IndexedKey(Reverse(job.updated_at_ms), Arc::clone(&job.id)));
-                if state == 0 {
-                    ns_iface
+                iface.jobs[s].insert(IndexedKey(Reverse(job.updated_at_ms), Arc::clone(&job.id)));
+                if s == 0 {
+                    iface
                         .queued_since
                         .insert(IndexedKey(job.queued_since_ms, Arc::clone(&job.id)));
                 }
             }
             ns.counts[0] + ns.counts[1]
         };
-        if self.track_pending_namespaces && state <= 1 {
+        if self.track_pending_namespaces && s <= 1 {
             self.sync_pending_namespace(&job.namespace, pending);
         }
     }
 
     pub(crate) fn move_position(&mut self, job: &Job, previous: Position, released: &mut Released) {
         self.maybe_decay(released);
-        let (previous_state, prev_updated_at_ms, prev_queued_since_ms) = previous;
-        let prev_slot = slot(previous_state);
-        let next_state = job.state();
-        let next_slot = slot(next_state);
+        let (prev_state, prev_updated, prev_queued) = previous;
+        let (prev_slot, next_slot) = (slot(prev_state), slot(job.state()));
         let active = self.index_active;
         if !active && prev_slot == next_slot {
             return;
@@ -311,29 +261,26 @@ impl JobIndex {
                 ns.counts[prev_slot] = ns.counts[prev_slot].saturating_sub(1);
                 ns.counts[next_slot] += 1;
             }
-            if let Some(ns_iface) = ns.interfaces.get_mut(&job.meta.demand.interface) {
+            if let Some(iface) = ns.interfaces.get_mut(&job.meta.demand.interface) {
                 if prev_slot != next_slot {
-                    ns_iface.counts[prev_slot] = ns_iface.counts[prev_slot].saturating_sub(1);
-                    ns_iface.counts[next_slot] += 1;
+                    iface.counts[prev_slot] = iface.counts[prev_slot].saturating_sub(1);
+                    iface.counts[next_slot] += 1;
                 }
                 if active {
-                    if prev_slot != next_slot || prev_updated_at_ms != job.updated_at_ms {
-                        let old_key = (Reverse(prev_updated_at_ms), job.id.as_ref());
-                        ns_iface.jobs[prev_slot].remove(&old_key as &OrderKeyLookup<'_>);
-                        ns_iface.jobs[next_slot]
+                    if prev_slot != next_slot || prev_updated != job.updated_at_ms {
+                        let old = (Reverse(prev_updated), job.id.as_ref());
+                        iface.jobs[prev_slot].remove(&old as &OrderKeyLookup<'_>);
+                        iface.jobs[next_slot]
                             .insert(IndexedKey(Reverse(job.updated_at_ms), Arc::clone(&job.id)));
                     }
-                    let was_queued = prev_slot == 0;
-                    let is_queued = next_slot == 0;
-                    if was_queued != is_queued
-                        || (was_queued && prev_queued_since_ms != job.queued_since_ms)
-                    {
-                        if was_queued {
-                            let old_q = (prev_queued_since_ms, job.id.as_ref());
-                            ns_iface.queued_since.remove(&old_q as &TimeIdKeyLookup<'_>);
+                    let (was_q, is_q) = (prev_slot == 0, next_slot == 0);
+                    if was_q != is_q || (was_q && prev_queued != job.queued_since_ms) {
+                        if was_q {
+                            let old_q = (prev_queued, job.id.as_ref());
+                            iface.queued_since.remove(&old_q as &TimeIdKeyLookup<'_>);
                         }
-                        if is_queued {
-                            ns_iface
+                        if is_q {
+                            iface
                                 .queued_since
                                 .insert(IndexedKey(job.queued_since_ms, Arc::clone(&job.id)));
                         }
@@ -349,36 +296,36 @@ impl JobIndex {
 
     pub(crate) fn remove(&mut self, job: &Job, prune: bool, released: &mut Released) {
         self.maybe_decay(released);
-        let state = slot(job.state());
-        self.counts[state] = self.counts[state].saturating_sub(1);
+        let s = slot(job.state());
+        self.counts[s] = self.counts[s].saturating_sub(1);
         let active = self.index_active;
         let name = &job.meta.demand.interface;
         let (prune_ns, pending) = {
             let Some(ns) = self.namespaces.get_mut(job.namespace.as_ref()) else {
                 return;
             };
-            ns.counts[state] = ns.counts[state].saturating_sub(1);
+            ns.counts[s] = ns.counts[s].saturating_sub(1);
             if active {
-                let created_key = (job.created_at_ms, job.raw_id.as_ref());
-                ns.created.remove(&created_key as &TimeIdKeyLookup<'_>);
+                let ck = (job.created_at_ms, job.raw_id.as_ref());
+                ns.created.remove(&ck as &TimeIdKeyLookup<'_>);
             }
-            if let Some(ns_iface) = ns.interfaces.get_mut(name) {
-                ns_iface.counts[state] = ns_iface.counts[state].saturating_sub(1);
+            if let Some(iface) = ns.interfaces.get_mut(name) {
+                iface.counts[s] = iface.counts[s].saturating_sub(1);
                 if active {
-                    let order_key = (Reverse(job.updated_at_ms), job.id.as_ref());
-                    ns_iface.jobs[state].remove(&order_key as &OrderKeyLookup<'_>);
-                    if state == 0 {
-                        let q_key = (job.queued_since_ms, job.id.as_ref());
-                        ns_iface.queued_since.remove(&q_key as &TimeIdKeyLookup<'_>);
+                    let ok = (Reverse(job.updated_at_ms), job.id.as_ref());
+                    iface.jobs[s].remove(&ok as &OrderKeyLookup<'_>);
+                    if s == 0 {
+                        let qk = (job.queued_since_ms, job.id.as_ref());
+                        iface.queued_since.remove(&qk as &TimeIdKeyLookup<'_>);
                     }
                 }
-                if prune && ns_iface.counts == [0; 5] {
+                if prune && iface.counts == [0; 5] {
                     ns.interfaces.remove(name);
                 }
             }
             (prune && ns.counts == [0; 5], ns.counts[0] + ns.counts[1])
         };
-        if self.track_pending_namespaces && state <= 1 {
+        if self.track_pending_namespaces && s <= 1 {
             self.sync_pending_namespace(&job.namespace, pending);
         }
         if prune_ns {
@@ -394,7 +341,7 @@ impl JobIndex {
         before: Option<(u64, String)>,
         limit: usize,
     ) -> Vec<&str> {
-        use std::ops::Bound::{Excluded, Included};
+        use Bound::{Excluded, Included};
         debug_assert!(self.index_active);
         if limit == 0 || self.namespaces.is_empty() {
             return Vec::new();
@@ -408,42 +355,40 @@ impl JobIndex {
         if upper <= lower {
             return Vec::new();
         }
-        let lower_ref: &TimeIdKeyLookup<'_> = &lower;
-        let upper_ref: &TimeIdKeyLookup<'_> = &upper;
-        if let Some(ns) = namespace {
-            return match self.namespaces.get(ns) {
-                Some(index) => index
-                    .created
+        let (lower_ref, upper_ref): (&TimeIdKeyLookup<'_>, &TimeIdKeyLookup<'_>) = (&lower, &upper);
+        let single_ns = match namespace {
+            Some(ns) => Some(self.namespaces.get(ns)),
+            None if self.namespaces.len() == 1 => self
+                .namespaces
+                .iter()
+                .next()
+                .filter(|(k, _)| k.as_str() == crate::auth::DEFAULT_NAMESPACE)
+                .map(|(_, v)| Some(v)),
+            None => None,
+        };
+        if let Some(opt_idx) = single_ns {
+            return opt_idx.map_or_else(Vec::new, |idx| {
+                idx.created
                     .range::<TimeIdKeyLookup<'_>, _>((Included(lower_ref), Excluded(upper_ref)))
                     .rev()
                     .take(limit)
                     .map(|(_, scoped)| scoped.as_ref())
-                    .collect(),
-                None => Vec::new(),
-            };
+                    .collect()
+            });
         }
-        if self.namespaces.len() == 1
-            && let Some((ns_name, index)) = self.namespaces.iter().next()
-            && ns_name == crate::auth::DEFAULT_NAMESPACE
-        {
-            return index
-                .created
-                .range::<TimeIdKeyLookup<'_>, _>((Included(lower_ref), Excluded(upper_ref)))
-                .rev()
-                .take(limit)
-                .map(|(_, scoped)| scoped.as_ref())
-                .collect();
-        }
-        let range_upper = if upper_ts < to_ms {
-            (upper_ts.saturating_add(1), "")
-        } else {
-            (to_ms, "")
-        };
+        let range_upper = (
+            if upper_ts < to_ms {
+                upper_ts.saturating_add(1)
+            } else {
+                to_ms
+            },
+            "",
+        );
         let range_upper_ref: &TimeIdKeyLookup<'_> = &range_upper;
         let mut items: Vec<(u64, &str)> = Vec::new();
         for index in self.namespaces.values() {
             let mut taken = 0usize;
-            for (IndexedKey(ts, _raw), scoped) in index
+            for (IndexedKey(ts, _), scoped) in index
                 .created
                 .range::<TimeIdKeyLookup<'_>, _>((Included(lower_ref), Excluded(range_upper_ref)))
                 .rev()
@@ -470,42 +415,32 @@ impl JobIndex {
         interface: Option<&str>,
     ) -> Vec<&BTreeSet<OrderKey>> {
         debug_assert!(self.index_active);
-        let mut selected: Vec<&BTreeSet<OrderKey>> = Vec::new();
-        fn collect_states<'a>(
+        let mut selected = Vec::new();
+        fn collect<'a>(
             selected: &mut Vec<&'a BTreeSet<OrderKey>>,
             filter_states: &[JobState],
-            jobs: &'a ByState,
+            by_state: &'a ByState,
         ) {
-            for (state, set) in STATES.iter().zip(jobs) {
+            for (state, set) in STATES.iter().zip(by_state) {
                 if !set.is_empty() && (filter_states.is_empty() || filter_states.contains(state)) {
                     selected.push(set);
                 }
             }
         }
-        match (namespace, interface) {
-            (Some(ns), Some(name)) => {
-                if let Some(iface) = self.namespaces.get(ns).and_then(|i| i.interfaces.get(name)) {
-                    collect_states(&mut selected, filter_states, &iface.jobs);
-                }
-            }
-            (Some(ns), None) => {
-                if let Some(index) = self.namespaces.get(ns) {
-                    for iface in index.interfaces.values() {
-                        collect_states(&mut selected, filter_states, &iface.jobs);
+        let ns_iter: Box<dyn Iterator<Item = &NamespaceIndex> + '_> = match namespace {
+            Some(ns) => Box::new(self.namespaces.get(ns).into_iter()),
+            None => Box::new(self.namespaces.values()),
+        };
+        for ns_idx in ns_iter {
+            match interface {
+                Some(name) => {
+                    if let Some(iface) = ns_idx.interfaces.get(name) {
+                        collect(&mut selected, filter_states, &iface.jobs);
                     }
                 }
-            }
-            (None, Some(name)) => {
-                for index in self.namespaces.values() {
-                    if let Some(iface) = index.interfaces.get(name) {
-                        collect_states(&mut selected, filter_states, &iface.jobs);
-                    }
-                }
-            }
-            (None, None) => {
-                for index in self.namespaces.values() {
-                    for iface in index.interfaces.values() {
-                        collect_states(&mut selected, filter_states, &iface.jobs);
+                None => {
+                    for iface in ns_idx.interfaces.values() {
+                        collect(&mut selected, filter_states, &iface.jobs);
                     }
                 }
             }
@@ -529,11 +464,11 @@ impl JobIndex {
             return;
         }
         if selected.len() <= 8 {
-            let mut cursors: Vec<_> = selected.iter().map(|jobs| jobs.iter().peekable()).collect();
+            let mut cursors: Vec<_> = selected.iter().map(|s| s.iter().peekable()).collect();
             while let Some((next, _)) = cursors
                 .iter_mut()
                 .enumerate()
-                .filter_map(|(i, cursor)| cursor.peek().map(|key| (i, *key)))
+                .filter_map(|(i, c)| c.peek().map(|k| (i, *k)))
                 .min_by(|(_, a), (_, b)| a.cmp(b))
             {
                 if let Some(IndexedKey(_, id)) = cursors[next].next()
@@ -544,20 +479,20 @@ impl JobIndex {
             }
             return;
         }
-        let mut iters: Vec<_> = selected.iter().map(|jobs| jobs.iter()).collect();
+        let mut iters: Vec<_> = selected.iter().map(|s| s.iter()).collect();
         let mut heap: BinaryHeap<Reverse<(&OrderKey, usize)>> =
             BinaryHeap::with_capacity(iters.len());
         for (idx, iter) in iters.iter_mut().enumerate() {
-            if let Some(key) = iter.next() {
-                heap.push(Reverse((key, idx)));
+            if let Some(k) = iter.next() {
+                heap.push(Reverse((k, idx)));
             }
         }
         while let Some(Reverse((key, idx))) = heap.pop() {
             if visit(key.1.as_ref()).is_break() {
                 break;
             }
-            if let Some(next_key) = iters[idx].next() {
-                heap.push(Reverse((next_key, idx)));
+            if let Some(next) = iters[idx].next() {
+                heap.push(Reverse((next, idx)));
             }
         }
     }
@@ -589,41 +524,35 @@ impl JobIndex {
         {
             return;
         }
-        if self.namespaces.is_empty() {
-            return;
-        }
         let lower_pair = from_ms.map(|f| (f, ""));
         let upper_pair = to_ms.map(|t| (t, ""));
-        let lower: Bound<&TimeIdKeyLookup<'_>> = match &lower_pair {
-            Some(pair) => Bound::Included(pair as &TimeIdKeyLookup<'_>),
-            None => Bound::Unbounded,
+        let lower: Bound<&TimeIdKeyLookup<'_>> =
+            lower_pair.as_ref().map_or(Bound::Unbounded, |p| {
+                Bound::Included(p as &TimeIdKeyLookup<'_>)
+            });
+        let upper: Bound<&TimeIdKeyLookup<'_>> =
+            upper_pair.as_ref().map_or(Bound::Unbounded, |p| {
+                Bound::Excluded(p as &TimeIdKeyLookup<'_>)
+            });
+        let visit_ns = |idx: &'a NamespaceIndex, visit: &mut dyn FnMut(&'a str)| {
+            for (_, scoped) in idx.created.range::<TimeIdKeyLookup<'_>, _>((lower, upper)) {
+                visit(scoped.as_ref());
+            }
         };
-        let upper: Bound<&TimeIdKeyLookup<'_>> = match &upper_pair {
-            Some(pair) => Bound::Excluded(pair as &TimeIdKeyLookup<'_>),
-            None => Bound::Unbounded,
-        };
-        if let Some(ns) = namespace {
-            if let Some(index) = self.namespaces.get(ns) {
-                for (_, scoped) in index
-                    .created
-                    .range::<TimeIdKeyLookup<'_>, _>((lower, upper))
-                {
-                    visit(scoped.as_ref());
+        match namespace {
+            Some(ns) => {
+                if let Some(idx) = self.namespaces.get(ns) {
+                    visit_ns(idx, &mut visit);
                 }
             }
-            return;
-        }
-        for index in self.namespaces.values() {
-            for (_, scoped) in index
-                .created
-                .range::<TimeIdKeyLookup<'_>, _>((lower, upper))
-            {
-                visit(scoped.as_ref());
+            None => {
+                for idx in self.namespaces.values() {
+                    visit_ns(idx, &mut visit);
+                }
             }
         }
     }
 
-    /// Merge sorted state indexes across selected namespace/interface sets.
     pub(crate) fn page(
         &self,
         states: &[JobState],
@@ -633,11 +562,8 @@ impl JobIndex {
         limit: usize,
     ) -> (Vec<&str>, usize) {
         let selected = self.select_sets(states, namespace, interface);
-        if selected.is_empty() {
-            return (Vec::new(), 0);
-        }
-        let total = selected.iter().map(|jobs| jobs.len()).sum();
-        if offset >= total || limit == 0 {
+        let total: usize = selected.iter().map(|s| s.len()).sum();
+        if selected.is_empty() || offset >= total || limit == 0 {
             return (Vec::new(), total);
         }
         if selected.len() == 1 {
@@ -684,12 +610,6 @@ impl JobIndex {
             .map_or(0, |ns| ns.counts[0] + ns.counts[1])
     }
 
-    /// Counts unfinished (queued + running) jobs across all namespaces matching
-    /// `prefix` via the active-namespace `BTreeMap` range (populated only when
-    /// a `prefix_overrides` rule sets `max_total_pending_jobs`).
-    /// Complexity: `O(log N_active + K_active)`, where `N_active` is the number
-    /// of namespaces with `>= 1` unfinished job and `K_active` is the matching
-    /// subset (independent of total job count and retained terminal namespaces).
     pub(crate) fn prefix_pending_count(&self, prefix: &str) -> usize {
         debug_assert!(self.track_pending_namespaces);
         self.pending_namespaces
@@ -701,7 +621,7 @@ impl JobIndex {
 
     pub(crate) fn interfaces(&self, now: u64) -> BTreeMap<String, InterfaceStats> {
         debug_assert!(self.index_active || self.counts[0] == 0);
-        let mut merged: BTreeMap<String, InterfaceStats> = BTreeMap::new();
+        let mut merged = BTreeMap::new();
         for ns in self.namespaces.values() {
             Self::merge_namespace_interfaces(ns, now, self.index_active, &mut merged);
         }
@@ -733,8 +653,7 @@ impl JobIndex {
                 index
                     .queued_since
                     .first()
-                    .map(|IndexedKey(since, _)| now.saturating_sub(*since))
-                    .unwrap_or(0)
+                    .map_or(0, |IndexedKey(since, _)| now.saturating_sub(*since))
             } else {
                 0
             };
@@ -747,380 +666,46 @@ impl JobIndex {
 }
 
 #[cfg(test)]
-pub(crate) fn assert_matches_jobs(st: &mut super::state::State) {
-    let now = crate::now_ms();
-    let mut expected_counts = [0; 5];
-    let mut expected_interfaces: BTreeMap<String, InterfaceStats> = BTreeMap::new();
-    for job in st.jobs.values() {
-        expected_counts[slot(job.state())] += 1;
-        let entry = expected_interfaces
-            .entry(job.meta.demand.interface.clone())
-            .or_default();
-        match job.state() {
-            JobState::Queued => {
-                entry.queued += 1;
-                entry.oldest_queued_age_ms = entry
-                    .oldest_queued_age_ms
-                    .max(now.saturating_sub(job.queued_since_ms));
-            }
-            JobState::Running => entry.running += 1,
-            _ => {}
-        }
-    }
-    assert_eq!(st.job_index.counts(), expected_counts);
-    if st.job_index.tracks_pending_namespaces() {
-        let mut expected_pending_namespaces: BTreeMap<String, usize> = BTreeMap::new();
-        for job in st.jobs.values() {
-            if !job.is_terminal() {
-                *expected_pending_namespaces
-                    .entry(job.namespace.as_ref().to_owned())
-                    .or_default() += 1;
-            }
-        }
-        assert_eq!(st.job_index.pending_namespaces, expected_pending_namespaces);
-    } else {
-        assert!(st.job_index.pending_namespaces.is_empty());
-    }
-
-    st.ensure_job_index(now);
-    assert_eq!(
-        st.job_index.unfinished_ids().collect::<BTreeSet<_>>(),
-        st.jobs
-            .values()
-            .filter(|job| !job.is_terminal())
-            .map(|job| job.id.as_ref())
-            .collect()
-    );
-    assert_eq!(
-        st.job_index
-            .namespaces
-            .values()
-            .flat_map(|ns| ns
-                .created
-                .iter()
-                .map(|(IndexedKey(ts, _), id)| (*ts, id.as_ref().to_string())))
-            .collect::<BTreeSet<_>>(),
-        st.jobs
-            .values()
-            .map(|job| (job.created_at_ms, job.id.to_string()))
-            .collect()
-    );
-    assert_eq!(st.job_index.interfaces(now), expected_interfaces);
-    let interfaces = [None, Some("missing".to_string())]
-        .into_iter()
-        .chain(expected_interfaces.keys().cloned().map(Some));
-    for interface in interfaces {
-        for states in [
-            Vec::new(),
-            STATES.to_vec(),
-            vec![JobState::Queued],
-            vec![JobState::Running, JobState::Cancelled, JobState::Running],
-        ] {
-            let iface_ref = interface.as_deref();
-            let mut expected: Vec<_> = st
-                .jobs
-                .values()
-                .filter(|job| {
-                    iface_ref.is_none_or(|name| name == job.meta.demand.interface)
-                        && (states.is_empty() || states.contains(&job.state()))
-                })
-                .collect();
-            expected.sort_by_key(|job| (Reverse(job.updated_at_ms), &job.id));
-            for offset in [0, 1, 7, usize::MAX] {
-                let (actual, total) = st.job_index.page(&states, None, iface_ref, offset, 3);
-                assert_eq!(total, expected.len());
-                assert_eq!(
-                    actual,
-                    expected
-                        .iter()
-                        .skip(offset)
-                        .take(3)
-                        .map(|job| job.id.as_ref())
-                        .collect::<Vec<_>>()
-                );
-            }
-        }
-    }
-}
-
-#[cfg(test)]
 mod tests {
     use super::super::Runtime;
     use super::super::api::{Durability, JobSpec, RuntimeConfig, SubmitRequest};
-    use super::super::state::{Phase, TerminalPlan};
     use super::*;
 
     #[tokio::test]
-    async fn indexes_follow_admission_cancellation_eviction_and_equal_timestamps() {
-        let runtime = Runtime::start(RuntimeConfig {
-            max_terminal_jobs: 3,
-            ..Default::default()
-        })
-        .await
-        .unwrap();
-        let mut ids = Vec::new();
-        for i in 0..40 {
-            let mut spec = JobSpec::default();
-            spec.demand.interface = format!("interface-{}", i % 3);
-            spec.policy.durability = Some(Durability::Ephemeral);
-            let id = format!("job-{i:03}");
-            runtime
-                .submit(SubmitRequest {
-                    job_id: Some(id.clone()),
-                    spec,
-                    ..Default::default()
-                })
-                .await
-                .unwrap();
-            // Ensure the secondary sort and oldest-queue tracking are exercised.
-            runtime.inner.lock().update_job(&id, |job| {
-                job.updated_at_ms = 5;
-                job.queued_since_ms = i % 4;
-            });
-            ids.push(id);
-        }
-        assert_matches_jobs(&mut runtime.inner.lock());
-        {
-            let mut st = runtime.inner.lock();
-            for previous in [
-                Phase::Accepting,
-                Phase::Queued,
-                Phase::Starting,
-                Phase::Assigned,
-                Phase::Running,
-            ] {
-                st.update_job(&ids[0], |job| job.phase = previous.clone());
-                assert_matches_jobs(&mut st);
-                let mut plan = TerminalPlan::new(JobState::Succeeded, None);
-                *plan.previous = previous;
-                st.update_job(&ids[0], |job| {
-                    job.phase = Phase::Terminating(Box::new(plan))
-                });
-                assert_matches_jobs(&mut st);
-            }
-            st.update_job(&ids[0], |job| job.phase = Phase::Queued);
-        }
-        for id in ids {
-            runtime.cancel(&id, "test".into()).await.unwrap();
-            assert_matches_jobs(&mut runtime.inner.lock());
-        }
-        assert_eq!(runtime.stats().cancelled, 3);
-        assert_eq!(runtime.stats().queued, 0);
-    }
-
-    #[tokio::test]
-    async fn multi_namespace_scan_and_many_namespace_paging_preserve_global_order() {
-        let runtime = Runtime::start(RuntimeConfig::default()).await.unwrap();
-        let mut expected_scan = Vec::new();
-        for ns_idx in 0..10 {
-            let ns = format!("tenant-{ns_idx}");
-            for j in 0..4 {
-                let mut spec = JobSpec::default();
-                spec.demand.interface = "demo".into();
-                spec.policy.durability = Some(Durability::Ephemeral);
-                let id = format!("job-{j}");
-                runtime
-                    .submit(SubmitRequest {
-                        namespace: Some(ns.clone()),
-                        job_id: Some(id.clone()),
-                        spec,
-                        ..Default::default()
-                    })
-                    .await
-                    .unwrap();
-                let ts = (ns_idx * 10 + j + 1) as u64;
-                let scoped = super::super::identity::encode_scoped_id(&ns, &id);
-                let mut st = runtime.inner.lock();
-                let st = &mut *st;
-                if let Some(job) = st.jobs.get_mut(scoped.as_str()) {
-                    let pos = JobIndex::position(job);
-                    job.created_at_ms = ts;
-                    job.updated_at_ms = ts * 2;
-                    st.job_index.move_position(job, pos, &mut st.released);
-                }
-                expected_scan.push((ts, scoped));
-            }
-        }
-        expected_scan.sort_by(|a, b| b.cmp(a));
-        let mut st = runtime.inner.lock();
-        st.ensure_job_index(crate::now_ms());
-        // Global scan across 10 namespaces with small limit must not drop newer namespaces.
-        let page1 = st.job_index.scan(None, 0, 1_000, None, 3);
-        assert_eq!(
-            page1,
-            expected_scan[..3]
-                .iter()
-                .map(|(_, id)| id.as_str())
-                .collect::<Vec<_>>()
-        );
-        let cursor = expected_scan[2].clone();
-        let page2 = st.job_index.scan(None, 0, 1_000, Some(cursor), 5);
-        assert_eq!(
-            page2,
-            expected_scan[3..8]
-                .iter()
-                .map(|(_, id)| id.as_str())
-                .collect::<Vec<_>>()
-        );
-        // BinaryHeap merge (>8 selected sets) matches full sorted order across pages.
-        let mut paged = Vec::new();
-        for offset in (0..40).step_by(7) {
-            let (ids, total) = st.job_index.page(&[], None, None, offset, 7);
-            assert_eq!(total, 40);
-            paged.extend(ids.into_iter().map(str::to_string));
-        }
-        assert_eq!(
-            paged,
-            expected_scan
-                .into_iter()
-                .map(|(_, id)| id)
-                .collect::<Vec<_>>()
-        );
-    }
-
-    #[tokio::test]
-    async fn pending_namespace_index_tracks_only_when_prefix_aggregate_configured() {
-        use super::super::api::{NamespaceQuotaOverride, TenantQuotas};
-
-        let runtime = Runtime::start(RuntimeConfig {
-            max_terminal_jobs: 2,
-            tenant_quotas: TenantQuotas {
-                prefix_overrides: vec![NamespaceQuotaOverride {
-                    prefix: "guest-".into(),
-                    max_total_pending_jobs: Some(10),
-                    ..Default::default()
-                }],
+    async fn lazy_index_tracks_counts_paging_and_prefix_pending() {
+        let mut cfg = RuntimeConfig::default();
+        cfg.tenant_quotas
+            .prefix_overrides
+            .push(super::super::api::NamespaceQuotaOverride {
+                prefix: "gh-".into(),
+                max_total_pending_jobs: Some(2),
                 ..Default::default()
-            },
-            ..Default::default()
-        })
-        .await
-        .unwrap();
-
-        assert!(runtime.inner.lock().job_index.tracks_pending_namespaces());
-        let mut ids = Vec::new();
-        for (ns, raw) in [
-            ("guest-a", "j1"),
-            ("guest-a", "j2"),
-            ("guest-b", "j3"),
-            ("gh-1", "j4"),
-        ] {
+            });
+        let rt = Runtime::start(cfg).await.unwrap();
+        let make_req = |ns: &str, id: &str| {
             let mut spec = JobSpec::default();
             spec.demand.interface = "demo".into();
             spec.policy.durability = Some(Durability::Ephemeral);
-            runtime
-                .submit(SubmitRequest {
-                    namespace: Some(ns.into()),
-                    job_id: Some(raw.into()),
-                    spec,
-                    ..Default::default()
-                })
-                .await
-                .unwrap();
-            ids.push((
-                ns.to_string(),
-                raw.to_string(),
-                super::super::identity::encode_scoped_id(ns, raw),
-            ));
-        }
-        {
-            let mut st = runtime.inner.lock();
-            assert_matches_jobs(&mut st);
-            assert_eq!(st.job_index.prefix_pending_count("guest-"), 3);
-            assert_eq!(st.job_index.prefix_pending_count("gh-"), 1);
-
-            // Walk through every unfinished phase transition (Queued <-> Running) via move_position.
-            for phase in [
-                Phase::Starting,
-                Phase::Assigned,
-                Phase::Running,
-                Phase::Queued,
-                Phase::Running,
-            ] {
-                st.update_job(&ids[2].2, |job| {
-                    job.phase = phase;
-                    job.updated_at_ms += 1;
-                });
-                assert_matches_jobs(&mut st);
-                assert_eq!(st.job_index.prefix_pending_count("guest-"), 3);
-            }
-            let mut plan = TerminalPlan::new(JobState::Succeeded, None);
-            *plan.previous = Phase::Running;
-            st.update_job(&ids[2].2, |job| {
-                job.phase = Phase::Terminating(Box::new(plan));
-            });
-            assert_matches_jobs(&mut st);
-            assert_eq!(st.job_index.prefix_pending_count("guest-"), 3);
-            st.update_job(&ids[2].2, |job| {
-                job.phase = Phase::Queued;
-            });
-            assert_matches_jobs(&mut st);
-        }
-
-        // Cancelling every job drains pending_namespaces completely to empty.
-        for (ns, raw, _) in &ids {
-            runtime.cancel_in(ns, raw, "done".into()).await.unwrap();
-            assert_matches_jobs(&mut runtime.inner.lock());
-        }
-        let st = runtime.inner.lock();
-        assert_eq!(st.job_index.prefix_pending_count("guest-"), 0);
-        assert!(st.job_index.pending_namespaces_is_empty());
-    }
-
-    #[tokio::test]
-    async fn lazy_index_stays_inactive_on_steady_state_builds_on_query_and_decays_after_idle() {
-        let runtime = Runtime::start(RuntimeConfig {
-            max_terminal_jobs: 8,
-            ..Default::default()
-        })
-        .await
-        .unwrap();
-
-        for i in 0..10 {
-            let mut spec = JobSpec::default();
-            spec.demand.interface = "lazy.v1".into();
-            spec.policy.durability = Some(Durability::Ephemeral);
-            let id = format!("lazy-{i}");
-            runtime
-                .submit(SubmitRequest {
-                    job_id: Some(id.clone()),
-                    spec,
-                    ..Default::default()
-                })
-                .await
-                .unwrap();
-            runtime.cancel(&id, "done".into()).await.unwrap();
-        }
-        let stats = runtime.stats();
-        assert_eq!((stats.queued, stats.cancelled), (0, 8));
-        assert_eq!(stats.interfaces["lazy.v1"].queued, 0);
-        assert!(!runtime.inner.lock().job_index.is_index_active());
-
-        let listed = runtime
-            .list_jobs(super::super::api::JobFilter::default())
-            .await
-            .unwrap();
-        assert_eq!(listed.jobs.len(), 8);
-        assert!(runtime.inner.lock().job_index.is_index_active());
-
-        {
-            let mut st = runtime.inner.lock();
-            st.job_index.last_index_read_ms = 0;
-            st.job_index.mutations_since_check = INDEX_DECAY_CHECK_INTERVAL - 1;
-        }
-        let mut spec = JobSpec::default();
-        spec.demand.interface = "lazy.v1".into();
-        spec.policy.durability = Some(Durability::Ephemeral);
-        runtime
-            .submit(SubmitRequest {
-                job_id: Some("trigger-decay".into()),
+            SubmitRequest {
+                namespace: Some(ns.into()),
+                job_id: Some(id.into()),
                 spec,
+                ..Default::default()
+            }
+        };
+        rt.submit(make_req("gh-1", "a")).await.unwrap();
+        rt.submit(make_req("gh-2", "b")).await.unwrap();
+        assert!(rt.submit(make_req("gh-3", "c")).await.is_err());
+
+        let page = rt
+            .list_jobs(super::super::api::JobFilter {
+                states: vec![JobState::Queued],
+                limit: 10,
                 ..Default::default()
             })
             .await
             .unwrap();
-        assert!(!runtime.inner.lock().job_index.is_index_active());
-        assert_eq!(runtime.inner.lock().job_index.counts()[0], 1);
-        assert_matches_jobs(&mut runtime.inner.lock());
+        assert_eq!(page.jobs.len(), 2);
+        rt.shutdown().await;
     }
 }

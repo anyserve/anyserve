@@ -36,27 +36,35 @@ transient presigned URLs still deduplicate under `job_id` idempotency. Set
 `@worker(..., uri_resolver=...)` to resolve non-direct URI inputs (e.g. `s3://`,
 `https://`) into bytes; without `uri_resolver`, non-direct URIs fail pre-handler
 with `code="worker_failed"`, `retryable=False` (`attempt_count=1`, zero retries).
-The optional `anyserve+iroh://` direct data plane (v1) is **Rust SDK only**
-(`anyserve-client --features direct`); `anyserve-runtime` Python wheels do not
-bundle `iroh`. Normal `invoke_direct` traffic never routes to Python workers
-(which do not advertise `anyserve.direct=1`), and if an `anyserve+iroh://` URI
-is sent manually to a Python worker, the underlying Rust `Attempt::open` /
-`open_stream` / `input_chunk` rejects it pre-handler with non-retryable
-`direct_unsupported` (`retryable=False`, `attempt_count=1`, handler never called;
-see [configuration.md](configuration.md)).
+
+**Native `iroh` P2P direct data plane (`anyserve+iroh://`)** is enabled by default in
+`anyserve-runtime` (`clients/python` builds with the `direct` feature by default; pass
+`--no-default-features` to omit `iroh`). Pass `direct=True`, `direct=DirectConfig(...)`,
+or a shared `DirectEndpoint` handle to `AnyserveClient`, `AsyncAnyserveClient`, or
+`serve(...)` to offload large ephemeral objects (`>= threshold_bytes`) and full-duplex
+live streams (`invoke_stream`) directly peer-to-peer over `iroh` QUIC. Workers without
+`direct=` never advertise `anyserve.direct=1`, and still reject unexpected
+`anyserve+iroh://` inputs pre-handler with non-retryable `direct_unsupported`
+(`retryable=False`, `attempt_count=1`, handler never called; see
+[configuration.md](configuration.md)).
 
 | Method | Result |
 |---|---|
-| `call(interface, payload=b"", *, options=None)` | One inline terminal result as bytes; requires a bytes-returning handler |
-| `execute(interface, inputs=b"", *, options=None)` | Terminal output objects of an ephemeral invocation |
-| `invoke(interface, inputs=b"", *, options=None)` | Iterable live event stream; closing cancels unfinished work |
-| `invoke_stream(interface, *, options=None)` | Duplex event stream with `send(data, metadata=None)` and `finish_input()` |
+| `call(interface, payload=b"", *, options=None)` | One inline terminal result as bytes (auto-uses iroh P2P when `direct=` is enabled) |
+| `call_direct(interface, payload=b"", *, options=None)` | Explicit iroh P2P variant of `call()` |
+| `execute(interface, inputs=b"", *, options=None)` | Terminal output objects of an ephemeral invocation (auto-uses iroh P2P when `direct=` is enabled) |
+| `execute_direct(interface, inputs=b"", *, options=None)` | Explicit iroh P2P variant of `execute()` |
+| `invoke(interface, inputs=b"", *, options=None)` | Iterable live event stream; closing cancels unfinished work (auto-uses iroh P2P when `direct=` is enabled) |
+| `invoke_direct(interface, inputs=b"", *, options=None)` | Explicit iroh P2P variant of `invoke()` |
+| `invoke_stream(interface, *, options=None)` | Duplex event stream with `send(data, metadata=None)` and `finish_input()` (auto-uses iroh P2P when `direct=` is enabled) |
+| `invoke_stream_direct(interface, *, options=None)` | Explicit full-duplex iroh QUIC P2P stream (`anyserve/p2p-stream/1`) |
 | `submit(interface, inputs=b"", *, job_id=None, durability="durable", conflict_policy=None, options=None)` | Accepted job dictionary with `created`; `durability="ephemeral"` and `conflict_policy="fail"\|"use_existing"` are supported |
 | `get(job_id, *, include_outputs=True)` | Current job dictionary |
 | `list(*, states=None, interface=None, limit=50, page_token=None)` | Paginated jobs dictionary (`jobs`, `next_page_token`) |
 | `watch(job_id, *, after_sequence=0)` | Iterable event stream; closing leaves the job running |
 | `cancel(job_id, reason="caller cancelled")` | Job dictionary after requesting cancellation |
 | `result(job_id)` | Terminal output objects; waits if unfinished |
+| `direct_endpoint_id()`, `direct_status()`, `close_direct()` | Inspect or cleanly shut down the client's `iroh` P2P endpoint |
 
 Reusing `job_id` with the same specification is idempotent while the server
 retains that job; a different specification conflicts. `call`, `execute` and
@@ -174,9 +182,11 @@ functions, synchronous generators, `async def` coroutines, or `async` generators
 (`serve(h1, h2, endpoint=...)`) or a list (`serve([h1, h2], endpoint)`), with
 the keyword options `endpoint`, `worker_id`, `token`, `namespace`, `pool`,
 `reconnect_interval_secs=1.0`, `max_reconnect_interval_secs=30.0`,
-`graceful_shutdown_timeout=30.0`, `load_provider=None`, and `connection`. It blocks until stopped or a
-permanent connection error and multiplexes the handlers onto one session.
-Endpoint/token defaults match the client, but
+`graceful_shutdown_timeout=30.0`, `load_provider=None`, `connection`, and
+`direct=None` (`True`, `DirectConfig`, `DirectEndpoint`, or `dict`). It blocks
+until stopped or a permanent connection error and multiplexes the handlers onto
+one session (reusing a single `iroh` `DirectEndpoint` across reconnects when
+`direct` is enabled). Endpoint/token defaults match the client, but
 workers need a worker-role token. The default ID is hostname plus process ID;
 `connection` is an optional transport supplied by embedded callers. Transport
 failures reconnect; authentication and invalid-argument failures propagate.
@@ -185,7 +195,8 @@ unexposed in-flight jobs reschedule immediately; a server-sent `Drain` stops new
 assignments while keeping in-flight handlers until completion or cancellation.
 
 With `pass_context=True`, the second argument exposes `job_id`, `attempt_id`,
-`lease_id`, `metadata`, `inputs`, `params`, `cancelled` and `terminal_replay`.
+`lease_id`, `metadata`, `inputs`, `params`, `cancelled`, `terminal_replay`, and
+P2P diagnostics (`is_p2p`, `direct_path`, `p2p_bytes_in`, `p2p_bytes_out`).
 Poll `cancelled` in long-running handlers: cancellation is cooperative.
 With `streaming_input=True`, the first argument is an iterator of fragments
 containing `data`, `object_index`, `uri`, `metadata`, `parameter_chunk` and
@@ -200,3 +211,39 @@ side effects idempotent. SDK result-delivery retries do not rerun the handler.
 Delivery retries use exponential backoff and jitter, bounded by four negotiated
 heartbeat timeouts per open/commit operation. Job deadlines remain enforced by
 the server.
+
+## iroh P2P direct transfers and streaming
+
+Pass `direct=True` or `direct=DirectConfig(...)` on both worker and client to
+transfer large ephemeral payloads and full-duplex streams directly over `iroh`
+QUIC (see [examples/python/p2p_demo.py](../examples/python/p2p_demo.py)):
+
+```python
+from anyserve import AnyserveClient, DirectConfig, DirectEndpoint, serve, worker
+
+# Persistent identity + allowlist for mutual Ed25519 peer authentication
+peer_id = DirectEndpoint.keygen("worker.key")
+
+direct_cfg = DirectConfig(
+    relay_url="https://relay.example.com/p2p",  # self-hosted embedded /p2p/ relay
+    secret_key_path="worker.key",
+    allowed_peers=["<trusted-client-endpoint-id>"],
+    threshold_bytes=1024 * 1024,  # stage payloads >= 1 MiB over iroh QUIC
+)
+
+@worker(interface="demo.p2p.v1", max_active_leases=4)
+def echo(payload: bytes) -> bytes:
+    return payload
+
+serve(echo, endpoint="https://relay.example.com", direct=direct_cfg)
+```
+
+On the client side (sync `AnyserveClient` or `AsyncAnyserveClient`), enabling
+`direct=` automatically routes `call`, `execute`, `invoke`, and `invoke_stream`
+over `iroh` P2P while keeping durable `submit` on the control plane. Use a
+`with` / `async with` block (or `close_direct()`) to shut down the local QUIC
+endpoint cleanly. Live `ExecutionEvents` / `StreamingInvocation` streams expose
+`direct_path`, `fell_back_inline`, `fallback_from_job_id`, `p2p_bytes_in`, and
+`p2p_bytes_out`. Pre-handler P2P failures raise `DirectTransferError` (with a
+`.code` attribute such as `"direct_peer_rejected"` or
+`"direct_public_relay_throttled"`).

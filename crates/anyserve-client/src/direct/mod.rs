@@ -1,84 +1,61 @@
-//! Optional `iroh`-backed direct data plane for static large objects (`anyserve+iroh://`).
-//!
-//! Enabled via the off-by-default `direct` Cargo feature on `anyserve-client`.
-//! Zero changes are required on the Rust control plane, protobuf schema, or
-//! Cloudflare Durable Object engine: large objects are passed opaquely through
-//! existing `Object::Uri` and `ResultChunk::uri` fields using `anyserve.sha256`
-//! and `anyserve.size_bytes` metadata.
-//!
-//! ## Trust boundary
-//! - Without [`DirectConfig::allowed_peers`], payload bytes bypass control-plane
-//!   forwarding/egress, but anyone possessing the capability URI during its TTL
-//!   (including the control-plane operator) can fetch the object.
-//! - With [`DirectConfig::allowed_peers`] configured (and persistent identities
-//!   via [`DirectConfig::secret_key_path`]), `iroh`'s Ed25519 TLS handshake
-//!   cryptographically rejects any peer not in the allowlist — including the
-//!   control-plane operator.
-//!
-//! ## Scope (v1)
-//! - Static large objects only (`Object::Uri` inputs and terminal `ResultChunk::uri`
-//!   outputs). Live streaming URIs are intentionally out of scope.
-//! - Auto-enabled only for live ephemeral `Invoke` (`ExecutionClient::invoke_direct`).
-//!   `Submit` / durable jobs stay inline unless explicitly opted in, because direct
-//!   object availability is tied to the holding process lifetime.
+//! `iroh`-backed peer-to-peer direct data plane (`anyserve+iroh://`) for static
+//! large objects (`anyserve/direct/1`) and full-duplex live streaming (`anyserve/p2p-stream/1`).
 
 mod endpoint;
 mod store;
-mod uri;
+pub mod stream;
 
 #[cfg(test)]
 mod tests;
 
 use std::fmt;
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use sha2::{Digest as _, Sha256};
 use tokio::sync::watch;
+use url::Url;
 
-pub use iroh::EndpointId;
 pub use iroh::endpoint::Connection as IrohConnection;
+pub use iroh::{EndpointAddr, EndpointId, RelayUrl, TransportAddr};
 
 pub use endpoint::{
-    DIRECT_ALPN, DefaultPathClassifier, DirectEndpoint, LazyDirectEndpoint, ObservedPath,
-    PathClassifier,
+    DIRECT_ALPN, DIRECT_PING_ALPN, DefaultPathClassifier, DirectEndpoint, LazyDirectEndpoint,
+    ObservedPath, PathClassifier, generate_or_load_endpoint_id, load_endpoint_id,
 };
 pub use store::{DirectObjectStore, InputLeaseGuard};
-pub use uri::{ParsedDirectUri, decode_direct_uri, encode_direct_uri};
+pub use stream::{
+    DIRECT_STREAM_ALPN, DirectStreamFrame, DirectStreamInput, DirectStreamRendezvousGuard,
+    DirectStreamReport, P2pClientStream, P2pWorkerStream,
+};
 
-/// Optional environment variable pointing to a self-hosted `iroh-relay` URL.
 pub const DIRECT_RELAY_URL_ENV: &str = "ANYSERVE_DIRECT_RELAY_URL";
-/// Optional environment variable pointing to a `0600` Ed25519 key file for a stable `EndpointId`.
+pub const DIRECT_RELAY_TOKEN_ENV: &str = "ANYSERVE_DIRECT_RELAY_TOKEN";
 pub const DIRECT_SECRET_KEY_PATH_ENV: &str = "ANYSERVE_DIRECT_SECRET_KEY_PATH";
 
-/// Default minimum payload size (1 MiB) staged via direct transfer.
 pub const DEFAULT_DIRECT_THRESHOLD_BYTES: usize = 1024 * 1024;
-/// Default maximum total input bytes eligible for automatic inline fallback on
-/// public-relay-only networks (matches VPS `max_inline_object_bytes` = 8 MiB).
 pub const DEFAULT_INLINE_FALLBACK_LIMIT_BYTES: usize = 8 * 1024 * 1024;
-/// Default upgrade window to wait for direct UDP hole-punching when connected
-/// via n0's rate-limited public relay (`*.relay.n0.iroh.link`).
 pub const DEFAULT_UPGRADE_WINDOW: Duration = Duration::from_millis(1_500);
-/// Default per-read/write idle timeout on direct QUIC streams.
 pub const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
-/// Default TTL for staged input tokens (also revoked immediately on terminal/drop).
 pub const DEFAULT_INPUT_TOKEN_TTL: Duration = Duration::from_secs(300);
-/// Default post-finish worker output LRU cache byte ceiling (512 MiB).
 pub const DEFAULT_OUTPUT_CACHE_MAX_BYTES: usize = 512 * 1024 * 1024;
-/// Default post-finish worker output LRU cache TTL (60 s; evicted early on client ACK).
 pub const DEFAULT_OUTPUT_CACHE_TTL: Duration = Duration::from_secs(60);
-/// Default hard cap on concurrent inbound iroh connections per endpoint.
 pub const DEFAULT_MAX_CONCURRENT_CONNECTIONS: usize = 64;
-/// Default hard cap on concurrent streams per inbound iroh connection.
-pub const DEFAULT_MAX_STREAMS_PER_CONNECTION: usize = 8;
-/// Default hard cap on concurrent fetches for a single object token.
+pub const DEFAULT_MAX_POOLED_CONNECTIONS: usize = 64;
+pub const DEFAULT_MAX_STREAMS_PER_CONNECTION: usize = 16;
 pub const DEFAULT_MAX_CONCURRENT_FETCHES_PER_TOKEN: u32 = 2;
-/// Default receiver safety cap on single direct object allocation (1 GiB).
 pub const DEFAULT_MAX_OBJECT_BYTES: usize = 1024 * 1024 * 1024;
-/// Upper bound on per-job input token fetch allowance (matches `RuntimeConfig::max_attempts_limit`).
+pub const DEFAULT_MAX_PENDING_STREAMS: usize = 256;
+pub const DEFAULT_STREAM_RENDEZVOUS_TTL: Duration = Duration::from_secs(120);
+pub const DEFAULT_MAX_STREAM_FRAME_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_INPUT_FETCHES_LIMIT: u32 = 20;
 
-/// Selected transport path observed for a direct transfer (SDK-reported).
+pub(crate) type TokenDigest = [u8; 32];
+pub(crate) const CANCEL_VARINT_CODE: u32 = 1;
+pub(crate) const MAX_TOKEN_WIRE_LEN: usize = 128;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DirectPath {
     Direct,
@@ -94,7 +71,6 @@ impl DirectPath {
     }
 }
 
-/// Telemetry summary of one direct object fetch.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DirectTransferReport {
     pub path: DirectPath,
@@ -102,7 +78,26 @@ pub struct DirectTransferReport {
     pub sha256: String,
 }
 
-/// Cooperative cancellation signal bridged into active QUIC streams (`send.reset` / `recv.stop`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DirectEndpointInfo {
+    pub endpoint_id: EndpointId,
+    pub direct_addrs: Vec<SocketAddr>,
+    pub relay_urls: Vec<String>,
+    pub pooled_connections: usize,
+    pub staged_inputs: usize,
+    pub cached_outputs: usize,
+    pub cached_output_bytes: usize,
+    pub pending_streams: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DirectPingReport {
+    pub peer_id: EndpointId,
+    pub path: DirectPath,
+    pub rtt: Duration,
+}
+
+/// Cooperative cancellation signal bridged into active QUIC streams.
 #[derive(Clone, Debug)]
 pub struct DirectCancel {
     tx: Arc<watch::Sender<bool>>,
@@ -145,74 +140,50 @@ impl DirectCancel {
     }
 }
 
-/// Configuration for an optional `iroh` direct data-plane endpoint.
+/// Configuration for an `iroh` direct P2P data-plane endpoint.
 #[derive(Clone)]
 pub struct DirectConfig {
-    /// Custom self-hosted `iroh-relay` URL (`ANYSERVE_DIRECT_RELAY_URL` fallback).
-    /// When `None` and `disable_relays == false`, uses `iroh`'s default n0 public
-    /// relay strictly for hole-punch signaling (guarded by `upgrade_window`).
     pub relay_url: Option<String>,
-    /// When `true`, disables all relays (`RelayMode::Disabled`, local/LAN direct IP only).
+    pub relay_auth_token: Option<String>,
     pub disable_relays: bool,
-    /// Optional explicit local socket address to bind exclusively (clearing default
-    /// `0.0.0.0:0` / `[::]:0` transports). Useful for binding to a specific interface
-    /// or restricting hermetic tests strictly to loopback (`127.0.0.1:0`).
-    pub bind_addr: Option<std::net::SocketAddr>,
-    /// Optional path to a `0600` Ed25519 secret key file (`ANYSERVE_DIRECT_SECRET_KEY_PATH`
-    /// fallback) so this endpoint keeps a stable `EndpointId` across restarts for `allowed_peers`.
-    /// When unset, an ephemeral per-process identity is generated.
+    pub bind_addr: Option<SocketAddr>,
     pub secret_key_path: Option<PathBuf>,
-    /// Optional allowlist of remote `EndpointId`s permitted to fetch objects from this endpoint.
-    /// Enforced via Ed25519 TLS peer identity immediately on `accept()`.
     pub allowed_peers: Option<Vec<EndpointId>>,
-    /// Include local/public `addr=<ip:port>` candidates in generated `anyserve+iroh://` URIs.
-    /// Set to `false` to avoid exposing IP addresses to the control plane (hole-punching still
-    /// works via `relay=`).
     pub advertise_direct_addrs: bool,
-    /// Minimum inline payload bytes to stage over direct transfer.
     pub threshold_bytes: usize,
-    /// Maximum total input bytes eligible for automatic inline fallback when the
-    /// worker hits `direct_public_relay_throttled` (set to `0` to always fail fast).
     pub inline_fallback_limit_bytes: usize,
-    /// How long to wait for direct IP upgrade when initially connected only via
-    /// n0's rate-limited public relay before failing fast / falling back.
     pub upgrade_window: Duration,
-    /// Per-read/write idle timeout on direct QUIC streams.
     pub idle_timeout: Duration,
-    /// TTL ceiling for staged input object tokens (also revoked immediately on terminal/drop).
     pub input_token_ttl: Duration,
-    /// Hard memory ceiling for the worker's post-finish output LRU cache.
     pub output_cache_max_bytes: usize,
-    /// TTL for worker post-finish output entries (evicted early on client ACK).
     pub output_cache_ttl: Duration,
-    /// Maximum concurrent inbound connections accepted by this endpoint.
     pub max_concurrent_connections: usize,
-    /// Maximum concurrent bidirectional streams served per inbound connection.
+    pub max_pooled_connections: usize,
     pub max_streams_per_connection: usize,
-    /// Maximum concurrent fetches allowed per object token.
     pub max_concurrent_fetches_per_token: u32,
-    /// Safety cap on single received object allocation.
     pub max_object_bytes: usize,
-    /// Path classifier used to distinguish direct IP, custom relay, and throttled public relay.
+    pub max_pending_streams: usize,
+    pub stream_rendezvous_ttl: Duration,
+    pub max_stream_frame_bytes: usize,
+    pub fallback_to_relay: bool,
     pub path_classifier: Arc<dyn PathClassifier>,
+}
+
+fn env_opt(key: &str) -> Option<String> {
+    std::env::var(key)
+        .ok()
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
 }
 
 impl Default for DirectConfig {
     fn default() -> Self {
-        let relay_url = std::env::var(DIRECT_RELAY_URL_ENV)
-            .ok()
-            .map(|v| v.trim().to_owned())
-            .filter(|v| !v.is_empty());
-        let secret_key_path = std::env::var(DIRECT_SECRET_KEY_PATH_ENV)
-            .ok()
-            .map(|v| v.trim().to_owned())
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from);
         Self {
-            relay_url,
+            relay_url: env_opt(DIRECT_RELAY_URL_ENV),
+            relay_auth_token: env_opt(DIRECT_RELAY_TOKEN_ENV),
             disable_relays: false,
             bind_addr: None,
-            secret_key_path,
+            secret_key_path: env_opt(DIRECT_SECRET_KEY_PATH_ENV).map(PathBuf::from),
             allowed_peers: None,
             advertise_direct_addrs: true,
             threshold_bytes: DEFAULT_DIRECT_THRESHOLD_BYTES,
@@ -223,9 +194,14 @@ impl Default for DirectConfig {
             output_cache_max_bytes: DEFAULT_OUTPUT_CACHE_MAX_BYTES,
             output_cache_ttl: DEFAULT_OUTPUT_CACHE_TTL,
             max_concurrent_connections: DEFAULT_MAX_CONCURRENT_CONNECTIONS,
+            max_pooled_connections: DEFAULT_MAX_POOLED_CONNECTIONS,
             max_streams_per_connection: DEFAULT_MAX_STREAMS_PER_CONNECTION,
             max_concurrent_fetches_per_token: DEFAULT_MAX_CONCURRENT_FETCHES_PER_TOKEN,
             max_object_bytes: DEFAULT_MAX_OBJECT_BYTES,
+            max_pending_streams: DEFAULT_MAX_PENDING_STREAMS,
+            stream_rendezvous_ttl: DEFAULT_STREAM_RENDEZVOUS_TTL,
+            max_stream_frame_bytes: DEFAULT_MAX_STREAM_FRAME_BYTES,
+            fallback_to_relay: true,
             path_classifier: Arc::new(DefaultPathClassifier),
         }
     }
@@ -235,6 +211,10 @@ impl fmt::Debug for DirectConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("DirectConfig")
             .field("relay_url", &self.relay_url)
+            .field(
+                "relay_auth_token",
+                &self.relay_auth_token.as_ref().map(|_| "[configured]"),
+            )
             .field("disable_relays", &self.disable_relays)
             .field("bind_addr", &self.bind_addr)
             .field(
@@ -247,29 +227,8 @@ impl fmt::Debug for DirectConfig {
             )
             .field("advertise_direct_addrs", &self.advertise_direct_addrs)
             .field("threshold_bytes", &self.threshold_bytes)
-            .field(
-                "inline_fallback_limit_bytes",
-                &self.inline_fallback_limit_bytes,
-            )
-            .field("upgrade_window", &self.upgrade_window)
-            .field("idle_timeout", &self.idle_timeout)
-            .field("input_token_ttl", &self.input_token_ttl)
-            .field("output_cache_max_bytes", &self.output_cache_max_bytes)
-            .field("output_cache_ttl", &self.output_cache_ttl)
-            .field(
-                "max_concurrent_connections",
-                &self.max_concurrent_connections,
-            )
-            .field(
-                "max_streams_per_connection",
-                &self.max_streams_per_connection,
-            )
-            .field(
-                "max_concurrent_fetches_per_token",
-                &self.max_concurrent_fetches_per_token,
-            )
-            .field("max_object_bytes", &self.max_object_bytes)
-            .finish()
+            .field("fallback_to_relay", &self.fallback_to_relay)
+            .finish_non_exhaustive()
     }
 }
 
@@ -295,11 +254,10 @@ pub enum DirectError {
 }
 
 impl DirectError {
-    /// Converts a pre-handler direct input error into a non-retryable attempt
-    /// failure outcome so callers can inspect `ErrorInfo::code` cleanly.
-    pub fn to_attempt_failure_outcome(&self) -> crate::v2::finish::Outcome {
-        let code = match self {
+    pub fn error_code(&self) -> &'static str {
+        match self {
             Self::PublicRelayThrottled { .. } => crate::ERROR_CODE_DIRECT_PUBLIC_RELAY_THROTTLED,
+            Self::PeerRejected(_) => "direct_peer_rejected",
             Self::NotFoundOrExpired => "direct_token_expired",
             Self::FetchLimitExceeded => "direct_fetch_limit_exceeded",
             Self::Sha256Mismatch { .. } => "direct_sha256_mismatch",
@@ -307,48 +265,45 @@ impl DirectError {
             Self::Cancelled => "cancelled",
             Self::IdleTimeout => "direct_idle_timeout",
             _ => "direct_transfer_failed",
-        };
+        }
+    }
+
+    pub fn to_attempt_failure_outcome(&self) -> crate::v2::finish::Outcome {
         crate::v2::finish::Outcome::Failed(crate::v2::ErrorInfo {
-            code: code.to_owned(),
+            code: self.error_code().to_owned(),
             message: self.to_string(),
             retryable: false,
         })
     }
 
     pub fn into_status(self) -> tonic::Status {
-        match &self {
-            Self::InvalidUri(_) | Self::InvalidConfig(_) => {
-                tonic::Status::invalid_argument(self.to_string())
-            }
-            Self::Cancelled => tonic::Status::cancelled(self.to_string()),
-            Self::IdleTimeout => tonic::Status::deadline_exceeded(self.to_string()),
+        use tonic::Code;
+        let code = match &self {
+            Self::InvalidUri(_) | Self::InvalidConfig(_) => Code::InvalidArgument,
+            Self::Cancelled => Code::Cancelled,
+            Self::IdleTimeout => Code::DeadlineExceeded,
             Self::PublicRelayThrottled { .. }
             | Self::NotFoundOrExpired
             | Self::FetchLimitExceeded
-            | Self::PeerRejected(_) => tonic::Status::failed_precondition(self.to_string()),
+            | Self::PeerRejected(_) => Code::FailedPrecondition,
             Self::ConcurrencyLimitExceeded
             | Self::ObjectTooLarge { .. }
-            | Self::OutputCacheExceeded { .. } => {
-                tonic::Status::resource_exhausted(self.to_string())
-            }
-            Self::Sha256Mismatch { .. } | Self::SizeMismatch { .. } => {
-                tonic::Status::data_loss(self.to_string())
-            }
-            Self::Bind(_) | Self::Connect(_) | Self::Protocol(_) => {
-                tonic::Status::unavailable(self.to_string())
-            }
-        }
+            | Self::OutputCacheExceeded { .. } => Code::ResourceExhausted,
+            Self::Sha256Mismatch { .. } | Self::SizeMismatch { .. } => Code::DataLoss,
+            Self::Bind(_) | Self::Connect(_) | Self::Protocol(_) => Code::Unavailable,
+        };
+        tonic::Status::new(code, self.to_string())
     }
 }
 
 impl fmt::Display for DirectError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::InvalidUri(msg) => write!(f, "invalid direct URI: {msg}"),
-            Self::InvalidConfig(msg) => write!(f, "invalid direct config: {msg}"),
-            Self::Bind(msg) => write!(f, "failed to bind direct iroh endpoint: {msg}"),
-            Self::Connect(msg) => write!(f, "failed to connect to direct peer: {msg}"),
-            Self::PeerRejected(msg) => write!(f, "direct peer rejected connection: {msg}"),
+            Self::InvalidUri(m) => write!(f, "invalid direct URI: {m}"),
+            Self::InvalidConfig(m) => write!(f, "invalid direct config: {m}"),
+            Self::Bind(m) => write!(f, "failed to bind direct iroh endpoint: {m}"),
+            Self::Connect(m) => write!(f, "failed to connect to direct peer: {m}"),
+            Self::PeerRejected(m) => write!(f, "direct peer rejected connection: {m}"),
             Self::NotFoundOrExpired => write!(f, "direct object token not found or expired"),
             Self::FetchLimitExceeded => write!(f, "direct object token fetch limit exceeded"),
             Self::ConcurrencyLimitExceeded => {
@@ -364,35 +319,154 @@ impl fmt::Display for DirectError {
                     "direct object sha256 mismatch: expected {expected}, got {actual}"
                 )
             }
-            Self::SizeMismatch { expected, actual } => {
-                write!(
-                    f,
-                    "direct object size mismatch: expected {expected} bytes, got {actual} bytes"
-                )
-            }
-            Self::ObjectTooLarge { size, limit } => {
-                write!(
-                    f,
-                    "direct object size {size} bytes exceeds configured max_object_bytes ({limit})"
-                )
-            }
-            Self::OutputCacheExceeded { size, limit } => {
-                write!(
-                    f,
-                    "direct output size {size} bytes exceeds output_cache_max_bytes ({limit})"
-                )
-            }
+            Self::SizeMismatch { expected, actual } => write!(
+                f,
+                "direct object size mismatch: expected {expected} bytes, got {actual} bytes"
+            ),
+            Self::ObjectTooLarge { size, limit } => write!(
+                f,
+                "direct object size {size} bytes exceeds configured max_object_bytes ({limit})"
+            ),
+            Self::OutputCacheExceeded { size, limit } => write!(
+                f,
+                "direct output size {size} bytes exceeds output_cache_max_bytes ({limit})"
+            ),
             Self::Cancelled => write!(f, "direct transfer cancelled"),
             Self::IdleTimeout => write!(f, "direct transfer idle timeout"),
-            Self::Protocol(msg) => write!(f, "direct protocol error: {msg}"),
+            Self::Protocol(m) => write!(f, "direct protocol error: {m}"),
         }
     }
 }
 
 impl std::error::Error for DirectError {}
 
-/// Derives per-job input token fetch allowance from `ExecutionPolicy::max_attempts`,
-/// bounded to `3..=MAX_INPUT_FETCHES_LIMIT` (20) so attempt retries can re-read safely.
+/// Decoded `anyserve+iroh://<endpoint-id>/<token>?relay=<url>&addr=<ip:port>`.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ParsedDirectUri {
+    pub endpoint_id: EndpointId,
+    pub token: String,
+    pub addrs: Vec<TransportAddr>,
+}
+
+impl ParsedDirectUri {
+    pub fn endpoint_addr(&self) -> EndpointAddr {
+        EndpointAddr::from_parts(self.endpoint_id, self.addrs.clone())
+    }
+}
+
+impl fmt::Debug for ParsedDirectUri {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        struct RedactedAddr<'a>(&'a TransportAddr);
+        impl fmt::Debug for RedactedAddr<'_> {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                match self.0 {
+                    TransportAddr::Ip(_) => f.write_str("Ip([redacted])"),
+                    TransportAddr::Relay(url) => write!(f, "Relay({url})"),
+                    _ => f.write_str("[other]"),
+                }
+            }
+        }
+        struct RedactedList<'a>(&'a [TransportAddr]);
+        impl fmt::Debug for RedactedList<'_> {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.debug_list()
+                    .entries(self.0.iter().map(RedactedAddr))
+                    .finish()
+            }
+        }
+        f.debug_struct("ParsedDirectUri")
+            .field("endpoint_id", &self.endpoint_id)
+            .field("token", &"[redacted]")
+            .field("addrs", &RedactedList(&self.addrs))
+            .finish()
+    }
+}
+
+pub fn encode_direct_uri(
+    addr: &EndpointAddr,
+    token: &str,
+    advertise_direct_addrs: bool,
+) -> Result<String, DirectError> {
+    validate_token(token)?;
+    let mut url = Url::parse(&format!(
+        "{}://{}/{token}",
+        crate::DIRECT_URI_SCHEME,
+        addr.id
+    ))
+    .map_err(|e| DirectError::InvalidUri(e.to_string()))?;
+    let mut has_q = false;
+    {
+        let mut q = url.query_pairs_mut();
+        for relay in addr.relay_urls() {
+            q.append_pair("relay", relay.as_str());
+            has_q = true;
+        }
+        if advertise_direct_addrs {
+            for ip in addr.ip_addrs() {
+                q.append_pair("addr", &ip.to_string());
+                has_q = true;
+            }
+        }
+    }
+    if !has_q {
+        url.set_query(None);
+    }
+    Ok(url.into())
+}
+
+pub fn decode_direct_uri(raw: &str) -> Result<ParsedDirectUri, DirectError> {
+    let url = Url::parse(raw).map_err(|e| DirectError::InvalidUri(e.to_string()))?;
+    if url.scheme() != crate::DIRECT_URI_SCHEME {
+        return Err(DirectError::InvalidUri(format!(
+            "expected scheme '{}', got '{}'",
+            crate::DIRECT_URI_SCHEME,
+            url.scheme()
+        )));
+    }
+    let endpoint_id: EndpointId = url
+        .host_str()
+        .ok_or_else(|| DirectError::InvalidUri("missing endpoint id".into()))?
+        .parse()
+        .map_err(|e| DirectError::InvalidUri(format!("invalid endpoint id: {e}")))?;
+    let token = url.path().trim_start_matches('/').to_owned();
+    validate_token(&token)?;
+
+    let mut addrs = Vec::new();
+    for (k, v) in url.query_pairs() {
+        match k.as_ref() {
+            "relay" => addrs
+                .push(TransportAddr::Relay(v.parse().map_err(|e| {
+                    DirectError::InvalidUri(format!("invalid relay url: {e}"))
+                })?)),
+            "addr" => addrs
+                .push(TransportAddr::Ip(v.parse().map_err(|e| {
+                    DirectError::InvalidUri(format!("invalid socket addr: {e}"))
+                })?)),
+            _ => {}
+        }
+    }
+    Ok(ParsedDirectUri {
+        endpoint_id,
+        token,
+        addrs,
+    })
+}
+
+fn validate_token(token: &str) -> Result<(), DirectError> {
+    if token.is_empty()
+        || token.len() > MAX_TOKEN_WIRE_LEN
+        || !token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        return Err(DirectError::InvalidUri(format!(
+            "object token must be 1..={MAX_TOKEN_WIRE_LEN} ASCII [a-zA-Z0-9_-] characters"
+        )));
+    }
+    Ok(())
+}
+
+/// Derives per-job input token fetch allowance from `ExecutionPolicy::max_attempts` (`3..=20`).
 pub fn derive_input_max_fetches(policy_max_attempts: Option<u32>) -> u32 {
     policy_max_attempts
         .filter(|&n| n > 0)
@@ -400,11 +474,16 @@ pub fn derive_input_max_fetches(policy_max_attempts: Option<u32>) -> u32 {
         .clamp(3, MAX_INPUT_FETCHES_LIMIT)
 }
 
-/// Computes lowercase hex SHA-256 of `data`.
+pub(crate) fn token_digest(token: &str) -> TokenDigest {
+    Sha256::digest(token.as_bytes()).into()
+}
+
+pub(crate) fn generate_token() -> String {
+    uuid::Uuid::new_v4().simple().to_string()
+}
+
 pub(crate) fn sha256_hex(data: &[u8]) -> String {
-    use sha2::{Digest as _, Sha256};
-    let digest = Sha256::digest(data);
-    hex_lower(&digest)
+    hex_lower(&Sha256::digest(data))
 }
 
 pub(crate) fn hex_lower(bytes: &[u8]) -> String {
@@ -415,4 +494,58 @@ pub(crate) fn hex_lower(bytes: &[u8]) -> String {
         out.push(HEX[(b & 0x0f) as usize] as char);
     }
     out
+}
+
+pub(crate) async fn send_status_and_finish(send: &mut iroh::endpoint::SendStream, status: u8) {
+    let _ = send.write_all(&[status]).await;
+    let _ = send.finish();
+}
+
+pub(crate) async fn io_ok<T, E>(
+    fut: impl std::future::Future<Output = Result<T, E>>,
+    timeout: Duration,
+) -> bool {
+    matches!(tokio::time::timeout(timeout, fut).await, Ok(Ok(_)))
+}
+
+pub(crate) async fn io_checked<T, E: fmt::Display>(
+    fut: impl std::future::Future<Output = Result<T, E>>,
+    timeout: Duration,
+    cancel: &DirectCancel,
+) -> Result<T, DirectError> {
+    tokio::select! {
+        _ = cancel.cancelled() => Err(DirectError::Cancelled),
+        res = tokio::time::timeout(timeout, fut) => match res {
+            Ok(Ok(val)) => Ok(val),
+            Ok(Err(e)) => {
+                let msg = e.to_string();
+                if msg.contains("peer_not_allowed") || msg.contains("application closed") {
+                    Err(DirectError::PeerRejected(msg))
+                } else {
+                    Err(DirectError::Protocol(msg))
+                }
+            }
+            Err(_) => Err(DirectError::IdleTimeout),
+        }
+    }
+}
+
+pub(crate) async fn resolve_direct_outputs(
+    endpoint: &DirectEndpoint,
+    cancel: &DirectCancel,
+    outputs: &mut [crate::v2::Object],
+    mut reports: Option<&mut Vec<DirectTransferReport>>,
+) -> Result<(), DirectError> {
+    for obj in outputs {
+        let uri = match &obj.body {
+            Some(crate::v2::object::Body::Uri(u)) if crate::is_direct_uri(u) => u.clone(),
+            _ => continue,
+        };
+        let (bytes, report) = endpoint.fetch_object(&uri, &obj.metadata, cancel).await?;
+        obj.body = Some(crate::v2::object::Body::Inline(bytes));
+        if let Some(list) = reports.as_deref_mut() {
+            list.push(report);
+        }
+    }
+    Ok(())
 }

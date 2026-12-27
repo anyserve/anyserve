@@ -9,28 +9,17 @@ import { isOfflineWorker } from "./types";
 export function CopyButton({ text, label = "Copy", resetKey }: { text: string | (() => string); label?: string; resetKey?: string }) {
   const [copied, setCopied] = useState(false);
   const timerRef = useRef<number | null>(null);
+  const clear = () => { if (timerRef.current != null) { window.clearTimeout(timerRef.current); timerRef.current = null; } };
 
-  useEffect(() => {
-    setCopied(false);
-    if (timerRef.current != null) {
-      window.clearTimeout(timerRef.current);
-      timerRef.current = null;
-    }
-  }, [resetKey]);
-
-  useEffect(() => () => {
-    if (timerRef.current != null) window.clearTimeout(timerRef.current);
-  }, []);
+  useEffect(() => { setCopied(false); clear(); }, [resetKey]);
+  useEffect(() => clear, []);
 
   async function handleCopy() {
     try {
       await navigator.clipboard?.writeText(typeof text === "function" ? text() : text);
-      setCopied(true);
-      if (timerRef.current != null) window.clearTimeout(timerRef.current);
+      setCopied(true); clear();
       timerRef.current = window.setTimeout(() => setCopied(false), 1500);
-    } catch {
-      // Ignore clipboard unavailability in headless or non-HTTPS contexts.
-    }
+    } catch { /* ignore clipboard unavailability */ }
   }
 
   return (
@@ -46,123 +35,55 @@ export function StatsRow({ stats, onSelectState }: { stats: PaneStat[]; onSelect
     <div className="stat-row" style={{ gridTemplateColumns: `repeat(${Math.max(1, stats.length)}, minmax(0, 1fr))` }}>
       {stats.map((stat) => {
         const cls = `stat-card${stat.tone ? ` tone-${stat.tone}` : ""}${stat.active ? " is-active" : ""}`;
-        if (onSelectState && stat.state != null) {
-          const targetState = stat.active && stat.state !== "all" ? "all" : stat.state;
-          return (
-            <button
-              key={stat.label}
-              type="button"
-              className={`${cls} stat-card--interactive`}
-              aria-pressed={Boolean(stat.active)}
-              onClick={() => onSelectState(targetState)}
-            >
-              <span>{stat.label}</span>{" "}
-              <strong>{typeof stat.value === "number" ? formatNumber(stat.value) : stat.value}</strong>
-            </button>
-          );
-        }
-        return (
-          <div key={stat.label} className={cls}>
-            <span>{stat.label}</span>{" "}
-            <strong>{typeof stat.value === "number" ? formatNumber(stat.value) : stat.value}</strong>
-          </div>
-        );
+        const content = <><span>{stat.label}</span> <strong>{typeof stat.value === "number" ? formatNumber(stat.value) : stat.value}</strong></>;
+        return onSelectState && stat.state != null ? (
+          <button key={stat.label} type="button" className={`${cls} stat-card--interactive`} aria-pressed={Boolean(stat.active)} onClick={() => onSelectState(stat.active && stat.state !== "all" ? "all" : stat.state!)}>
+            {content}
+          </button>
+        ) : <div key={stat.label} className={cls}>{content}</div>;
       })}
     </div>
   );
 }
 
-export function PanelHeader(props: { title: string; meta?: string | null; actions?: ReactNode }) {
-  return (
-    <div className="panel__header">
-      <div className="panel__header-title">
-        <h1>{props.title}</h1>
-        {props.meta ? <span>{props.meta}</span> : null}
-      </div>
-      {props.actions ? <div className="panel__header-actions">{props.actions}</div> : null}
-    </div>
-  );
-}
+export const PanelHeader = ({ title, meta, actions }: { title: string; meta?: string | null; actions?: ReactNode }) => (
+  <div className="panel__header">
+    <div className="panel__header-title"><h1>{title}</h1>{meta ? <span>{meta}</span> : null}</div>
+    {actions ? <div className="panel__header-actions">{actions}</div> : null}
+  </div>
+);
 
-export function SelectField(props: {
-  label: string;
-  value: string;
-  options: Array<{ value: string; label: string }>;
-  onChange: (value: string) => void;
-  disabled?: boolean;
+export function SelectField({ label, value, options, onChange, disabled }: {
+  label: string; value: string; options: Array<{ value: string; label: string }>; onChange: (value: string) => void; disabled?: boolean;
 }) {
-  const currentLabel = props.options.find((opt) => opt.value === props.value)?.label ?? props.value;
+  const currentLabel = options.find((opt) => opt.value === value)?.label ?? value;
   return (
     <label className="field">
-      <span className="field__label">{props.label}</span>
-      <select className="field__control" value={props.value} title={currentLabel} disabled={props.disabled} onChange={(e) => props.onChange(e.target.value)}>
-        {props.options.map((opt) => (
-          <option key={opt.value} value={opt.value}>{opt.label}</option>
-        ))}
+      <span className="field__label">{label}</span>
+      <select className="field__control" value={value} title={currentLabel} disabled={disabled} onChange={(e) => onChange(e.target.value)}>
+        {options.map((opt) => <option key={opt.value} value={opt.value}>{opt.label}</option>)}
       </select>
     </label>
   );
 }
 
-export function SearchInput(props: { value: string; placeholder: string; onChange: (value: string) => void }) {
-  return (
-    <div className="search-box">
-      <IconSearch className="search-box__icon" />
-      <input
-        type="search"
-        className="search-box__input"
-        value={props.value}
-        onChange={(e) => props.onChange(e.target.value)}
-        placeholder={props.placeholder}
-        aria-label={props.placeholder}
-      />
-      {props.value ? (
-        <button
-          type="button"
-          className="search-box__clear"
-          aria-label="Clear search"
-          onClick={() => props.onChange("")}
-        >
-          <IconClose width={12} height={12} />
-        </button>
-      ) : null}
-    </div>
-  );
-}
+export const SearchInput = ({ value, placeholder, onChange }: { value: string; placeholder: string; onChange: (value: string) => void }) => (
+  <div className="search-box">
+    <IconSearch className="search-box__icon" />
+    <input type="search" className="search-box__input" value={value} onChange={(e) => onChange(e.target.value)} placeholder={placeholder} aria-label={placeholder} />
+    {value ? <button type="button" className="search-box__clear" aria-label="Clear search" onClick={() => onChange("")}><IconClose width={12} height={12} /></button> : null}
+  </div>
+);
 
-export function EmptyState({ message, inline }: { message: string; inline?: boolean }) {
-  return <div className={inline ? "empty-inline" : "empty"}>{message}</div>;
-}
+export const EmptyState = ({ message, inline }: { message: string; inline?: boolean }) => <div className={inline ? "empty-inline" : "empty"}>{message}</div>;
 
-export function StateBadge({ state }: { state: JobState }) {
-  return (
-    <span className={`badge badge--${state}`}>
-      <i className="badge__dot" aria-hidden="true" />
-      {state}
-    </span>
-  );
-}
+export const StateBadge = ({ state }: { state: JobState }) => (
+  <span className={`badge badge--${state}`}><i className="badge__dot" aria-hidden="true" />{state}</span>
+);
 
-export function WorkerStateBadge({
-  worker,
-}: {
-  worker: Pick<WorkerSummary, "healthy" | "connected" | "draining" | "state" | "offline_since_ms">;
-}) {
-  const kind = isOfflineWorker(worker)
-    ? "offline"
-    : !worker.connected
-      ? "disconnected"
-      : worker.draining
-        ? "draining"
-        : worker.healthy
-          ? "healthy"
-          : "unavailable";
-  return (
-    <span className={`badge badge--worker-${kind}`}>
-      <i className="badge__dot" aria-hidden="true" />
-      {kind}
-    </span>
-  );
+export function WorkerStateBadge({ worker }: { worker: Pick<WorkerSummary, "healthy" | "connected" | "draining" | "state" | "offline_since_ms"> }) {
+  const kind = isOfflineWorker(worker) ? "offline" : !worker.connected ? "disconnected" : worker.draining ? "draining" : worker.healthy ? "healthy" : "unavailable";
+  return <span className={`badge badge--worker-${kind}`}><i className="badge__dot" aria-hidden="true" />{kind}</span>;
 }
 
 export function ProgressMeter({ percent, tone }: { percent: number; tone?: "accent" | "warn" | "danger" | "ok" }) {
@@ -175,15 +96,7 @@ export function ProgressMeter({ percent, tone }: { percent: number; tone?: "acce
   );
 }
 
-export function TierChain({
-  tiers,
-  highlightPool,
-  onSelectPool,
-}: {
-  tiers: PoolTierPolicy[];
-  highlightPool?: string;
-  onSelectPool?: (poolName: string) => void;
-}) {
+export function TierChain({ tiers, highlightPool, onSelectPool }: { tiers: PoolTierPolicy[]; highlightPool?: string; onSelectPool?: (poolName: string) => void }) {
   return (
     <div className="tier-chain">
       {tiers.map((tier, idx) => {
@@ -202,47 +115,25 @@ export function TierChain({
           </>
         );
         return onSelectPool ? (
-          <button
-            key={`${tier.pool}-${idx}`}
-            type="button"
-            className={`tier-node tier-node--interactive${isCurrent ? " is-current" : ""}`}
-            onClick={() => onSelectPool(tier.pool)}
-          >
-            {body}
-          </button>
-        ) : (
-          <div key={`${tier.pool}-${idx}`} className={`tier-node${isCurrent ? " is-current" : ""}`}>
-            {body}
-          </div>
-        );
+          <button key={`${tier.pool}-${idx}`} type="button" className={`tier-node tier-node--interactive${isCurrent ? " is-current" : ""}`} onClick={() => onSelectPool(tier.pool)}>{body}</button>
+        ) : <div key={`${tier.pool}-${idx}`} className={`tier-node${isCurrent ? " is-current" : ""}`}>{body}</div>;
       })}
     </div>
   );
 }
 
-export function WorkerMiniList(props: {
-  workers: WorkerSummary[];
-  emptyMessage: string;
-  showLeases?: boolean;
-  onSelect: (workerId: string) => void;
-}) {
-  if (props.workers.length === 0) return <EmptyState message={props.emptyMessage} inline />;
+export function WorkerMiniList({ workers, emptyMessage, showLeases, onSelect }: { workers: WorkerSummary[]; emptyMessage: string; showLeases?: boolean; onSelect: (workerId: string) => void }) {
+  if (workers.length === 0) return <EmptyState message={emptyMessage} inline />;
   return (
     <div className="mini-list">
-      {props.workers.map((worker) => {
-        const offline = isOfflineWorker(worker);
+      {workers.map((w) => {
+        const offline = isOfflineWorker(w);
         return (
-          <button
-            key={`${worker.namespace ?? "default"}::${worker.worker_id}::${offline ? "offline" : (worker.session_id ?? "live")}`}
-            type="button"
-            className="mini-row"
-            onClick={() => props.onSelect(worker.worker_id)}
-          >
-            <span className="mono ellipsis" title={worker.worker_id}>{worker.worker_id}</span>
+          <button key={`${w.namespace ?? "default"}::${w.worker_id}::${offline ? "offline" : (w.session_id ?? "live")}`} type="button" className="mini-row" onClick={() => onSelect(w.worker_id)}>
+            <span className="mono ellipsis" title={w.worker_id}>{w.worker_id}</span>
             <span className="mini-row__meta">
-              {props.showLeases && !offline ? <span className="num">{worker.active_leases}/{worker.max_concurrency}</span> : null}
-              {(!props.showLeases || offline) ? <span className="tag">{formatPool(worker.pool)}</span> : null}
-              <WorkerStateBadge worker={worker} />
+              {showLeases && !offline ? <span className="num">{w.active_leases}/{w.max_concurrency}</span> : <span className="tag">{formatPool(w.pool)}</span>}
+              <WorkerStateBadge worker={w} />
             </span>
           </button>
         );
@@ -252,26 +143,14 @@ export function WorkerMiniList(props: {
 }
 
 const JobRow = memo(function JobRow({
-  job,
-  isSelected,
-  onSelect,
-  onOpenInterface,
-  onOpenWorker,
-  onFilterNamespace,
+  job, isSelected, onSelect, onOpenInterface, onOpenWorker, onFilterNamespace,
 }: {
-  job: JobSummary;
-  isSelected: boolean;
-  onSelect: (jobId: string) => void;
-  onOpenInterface?: (iface: string) => void;
-  onOpenWorker?: (workerId: string) => void;
-  onFilterNamespace?: (namespace: string) => void;
+  job: JobSummary; isSelected: boolean; onSelect: (jobId: string) => void;
+  onOpenInterface?: (iface: string) => void; onOpenWorker?: (workerId: string) => void; onFilterNamespace?: (namespace: string) => void;
 }) {
   const ns = job.namespace && job.namespace !== "default" ? job.namespace : null;
   return (
-    <tr
-      className={isSelected ? "is-selected" : ""}
-      onClick={() => onSelect(job.job_id)}
-    >
+    <tr className={isSelected ? "is-selected" : ""} onClick={() => onSelect(job.job_id)}>
       <td>
         <div className="cell-stack">
           <StateBadge state={job.state} />
@@ -282,106 +161,46 @@ const JobRow = memo(function JobRow({
         <div className="table__primary mono ellipsis" title={job.job_id}>{job.job_id}</div>
         <div className="table__secondary">
           <span className="ellipsis">{job.source ?? job.metadata.request_id ?? "direct"}</span>
-          {ns ? (
-            onFilterNamespace ? (
-              <button
-                type="button"
-                className="tag tag--link"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  onFilterNamespace(ns);
-                }}
-              >
-                {ns}
-              </button>
-            ) : (
-              <span className="tag">{ns}</span>
-            )
-          ) : null}
+          {ns ? (onFilterNamespace ? <button type="button" className="tag tag--link" onClick={(e) => { e.stopPropagation(); onFilterNamespace(ns); }}>{ns}</button> : <span className="tag">{ns}</span>) : null}
           {job.durability ? <span className="tag">{job.durability}</span> : null}
         </div>
       </td>
       <td>
-        {onOpenInterface ? (
-          <button
-            type="button"
-            className="cell-link mono ellipsis"
-            title={`Open interface ${job.interface_name}`}
-            onClick={(e) => {
-              e.stopPropagation();
-              onOpenInterface(job.interface_name);
-            }}
-          >
-            {job.interface_name}
-          </button>
-        ) : (
-          <span className="mono ellipsis" title={job.interface_name}>{job.interface_name}</span>
-        )}
+        {onOpenInterface ? <button type="button" className="cell-link mono ellipsis" title={`Open interface ${job.interface_name}`} onClick={(e) => { e.stopPropagation(); onOpenInterface(job.interface_name); }}>{job.interface_name}</button>
+          : <span className="mono ellipsis" title={job.interface_name}>{job.interface_name}</span>}
       </td>
       <td>
-        {job.latest_worker_id && onOpenWorker ? (
-          <button
-            type="button"
-            className="cell-link mono ellipsis"
-            title={`Open worker ${job.latest_worker_id}`}
-            onClick={(e) => {
-              e.stopPropagation();
-              onOpenWorker(job.latest_worker_id!);
-            }}
-          >
-            {job.latest_worker_id}
-          </button>
-        ) : (
-          <span className="mono ellipsis" title={job.latest_worker_id ?? "Unassigned"}>
-            {job.latest_worker_id ?? "Unassigned"}
-          </span>
-        )}
+        {job.latest_worker_id && onOpenWorker ? <button type="button" className="cell-link mono ellipsis" title={`Open worker ${job.latest_worker_id}`} onClick={(e) => { e.stopPropagation(); onOpenWorker(job.latest_worker_id!); }}>{job.latest_worker_id}</button>
+          : <span className="mono ellipsis" title={job.latest_worker_id ?? "Unassigned"}>{job.latest_worker_id ?? "Unassigned"}</span>}
       </td>
       <td className="num">{job.attempt_count}</td>
       <td>
-        <div className="mono table__timestamp" title={formatTimestamp(job.updated_at_ms)}>
-          {formatShortTime(job.updated_at_ms)}
-        </div>
+        <div className="mono table__timestamp" title={formatTimestamp(job.updated_at_ms)}>{formatShortTime(job.updated_at_ms)}</div>
         {job.duration_ms != null ? <div className="table__secondary num">{formatDuration(job.duration_ms)}</div> : null}
       </td>
     </tr>
   );
 });
 
-export const JobsTable = memo(function JobsTable(props: {
-  jobs: JobSummary[];
-  selectedJobId: string | null;
-  emptyMessage: string;
-  onSelect: (jobId: string) => void;
-  onOpenInterface?: (iface: string) => void;
-  onOpenWorker?: (workerId: string) => void;
-  onFilterNamespace?: (namespace: string) => void;
+export const JobsTable = memo(function JobsTable({
+  jobs, selectedJobId, emptyMessage, onSelect, onOpenInterface, onOpenWorker, onFilterNamespace,
+}: {
+  jobs: JobSummary[]; selectedJobId: string | null; emptyMessage: string; onSelect: (jobId: string) => void;
+  onOpenInterface?: (iface: string) => void; onOpenWorker?: (workerId: string) => void; onFilterNamespace?: (namespace: string) => void;
 }) {
-  if (props.jobs.length === 0) return <EmptyState message={props.emptyMessage} />;
+  if (jobs.length === 0) return <EmptyState message={emptyMessage} />;
   return (
     <div className="table-wrap">
       <table className="table table--fixed table--interactive">
         <thead>
           <tr>
-            <th style={{ width: "17%" }}>Status</th>
-            <th style={{ width: "23%" }}>Job</th>
-            <th style={{ width: "20%" }}>Interface</th>
-            <th style={{ width: "16%" }}>Worker</th>
-            <th style={{ width: "11%" }}>Attempts</th>
-            <th style={{ width: "13%" }}>Updated</th>
+            <th style={{ width: "17%" }}>Status</th><th style={{ width: "23%" }}>Job</th><th style={{ width: "20%" }}>Interface</th>
+            <th style={{ width: "16%" }}>Worker</th><th style={{ width: "11%" }}>Attempts</th><th style={{ width: "13%" }}>Updated</th>
           </tr>
         </thead>
         <tbody>
-          {props.jobs.map((job) => (
-            <JobRow
-              key={`${job.namespace ?? "default"}::${job.job_id}`}
-              job={job}
-              isSelected={job.job_id === props.selectedJobId}
-              onSelect={props.onSelect}
-              onOpenInterface={props.onOpenInterface}
-              onOpenWorker={props.onOpenWorker}
-              onFilterNamespace={props.onFilterNamespace}
-            />
+          {jobs.map((job) => (
+            <JobRow key={`${job.namespace ?? "default"}::${job.job_id}`} job={job} isSelected={job.job_id === selectedJobId} onSelect={onSelect} onOpenInterface={onOpenInterface} onOpenWorker={onOpenWorker} onFilterNamespace={onFilterNamespace} />
           ))}
         </tbody>
       </table>
@@ -389,14 +208,12 @@ export const JobsTable = memo(function JobsTable(props: {
   );
 });
 
-export const InterfacesTable = memo(function InterfacesTable(props: {
-  interfaces: InterfaceSummary[];
-  selectedName?: string | null;
-  onSelect?: (name: string) => void;
-  onOpenPool?: (interfaceName: string, poolName: string) => void;
-  compact?: boolean;
+export const InterfacesTable = memo(function InterfacesTable({
+  interfaces, selectedName, onSelect, onOpenPool, compact = false,
+}: {
+  interfaces: InterfaceSummary[]; selectedName?: string | null; onSelect?: (name: string) => void;
+  onOpenPool?: (interfaceName: string, poolName: string) => void; compact?: boolean;
 }) {
-  const { interfaces, selectedName, onSelect, onOpenPool, compact = false } = props;
   if (interfaces.length === 0) return <EmptyState message="No interfaces match the filter" inline={compact} />;
   return (
     <div className="table-wrap">
@@ -417,26 +234,14 @@ export const InterfacesTable = memo(function InterfacesTable(props: {
             const tiers = item.policy?.pool_tiers ?? [];
             const tip = tiers.map((t, i) => `${i > 0 ? "→ " : ""}${formatPool(t.pool)}${t.spillover_after_ms > 0 ? ` (${formatDuration(t.spillover_after_ms)})` : ""}`).join(" ");
             return (
-              <tr
-                key={item.name}
-                className={selectedName === item.name ? "is-selected" : ""}
-                onClick={onSelect ? () => onSelect(item.name) : undefined}
-              >
+              <tr key={item.name} className={selectedName === item.name ? "is-selected" : ""} onClick={onSelect ? () => onSelect(item.name) : undefined}>
                 <td>
                   <div className="table__primary mono ellipsis" title={item.name}>{item.name}</div>
                   {item.sessions === 0 ? (
                     <div className="table__secondary ellipsis">
                       {(item.offline_workers ?? 0) > 0 ? (
-                        <>
-                          <span className="tag">Offline</span>
-                          <span>
-                            {formatNumber(item.offline_workers!)} worker{item.offline_workers === 1 ? "" : "s"}
-                            {item.last_seen_at_ms ? ` · ${formatShortTime(item.last_seen_at_ms)}` : ""}
-                          </span>
-                        </>
-                      ) : (
-                        <span className="muted">{item.policy ? "Policy only · no workers" : "History only · no workers"}</span>
-                      )}
+                        <><span className="tag">Offline</span><span>{formatNumber(item.offline_workers!)} worker{item.offline_workers === 1 ? "" : "s"}{item.last_seen_at_ms ? ` · ${formatShortTime(item.last_seen_at_ms)}` : ""}</span></>
+                      ) : <span className="muted">{item.policy ? "Policy only · no workers" : "History only · no workers"}</span>}
                     </div>
                   ) : null}
                 </td>
@@ -451,27 +256,11 @@ export const InterfacesTable = memo(function InterfacesTable(props: {
                       {tiers.map((tier, idx) => {
                         const label = `${idx > 0 ? "→ " : ""}${formatPool(tier.pool)}${!compact && tier.spillover_after_ms > 0 ? ` (${formatDuration(tier.spillover_after_ms)})` : ""}`;
                         return onOpenPool ? (
-                          <button
-                            key={`${tier.pool}-${idx}`}
-                            type="button"
-                            className="tag tag--link ellipsis"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              onOpenPool(item.name, tier.pool);
-                            }}
-                          >
-                            {label}
-                          </button>
-                        ) : (
-                          <span key={`${tier.pool}-${idx}`} className="tag ellipsis">{label}</span>
-                        );
+                          <button key={`${tier.pool}-${idx}`} type="button" className="tag tag--link ellipsis" onClick={(e) => { e.stopPropagation(); onOpenPool(item.name, tier.pool); }}>{label}</button>
+                        ) : <span key={`${tier.pool}-${idx}`} className="tag ellipsis">{label}</span>;
                       })}
                     </div>
-                  ) : (
-                    <span className="muted">
-                      {item.policy?.max_queue != null ? `max=${item.policy.max_queue}` : "Default"}
-                    </span>
-                  )}
+                  ) : <span className="muted">{item.policy?.max_queue != null ? `max=${item.policy.max_queue}` : "Default"}</span>}
                 </td>
               </tr>
             );

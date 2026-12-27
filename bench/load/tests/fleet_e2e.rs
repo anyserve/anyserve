@@ -11,7 +11,7 @@ use anyserve_core::runtime::{
 use anyserve_core::worker_service::WorkerGrpcService;
 use serde_json::Value;
 use tokio::net::TcpListener;
-use tokio_stream::wrappers::TcpListenerStream;
+use tonic::codegen::tokio_stream::wrappers::TcpListenerStream;
 
 #[tokio::test]
 async fn demo_fleet_runs_durable_streaming_and_failover_end_to_end() {

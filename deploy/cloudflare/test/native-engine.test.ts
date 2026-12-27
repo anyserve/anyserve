@@ -5261,4 +5261,84 @@ describe("Phase 3 & 4 parity: /api/info, worker drain, tenant redaction, /rpc/v2
     expect(anonWs.status).toBe(101);
     expect(anonWs.response.headers.get("Sec-WebSocket-Protocol")).toBe("anyserve.v2");
   });
+
+  it("uses selectTopKJobs partial sort identically to full sort when >64 jobs match a small page", async () => {
+    const platform = new SimulatedNativePlatform();
+    for (let i = 0; i < 80; i++) {
+      platform.advanceMs(10);
+      const body = pb.encodeSubmitRequest({
+        jobId: `topk-${String(i).padStart(3, "0")}`,
+        spec: { demand: { interface: "topk.v1" } },
+      });
+      const res = await platform.unaryPost("/rpc/v2/client/submit", body);
+      expect(res.status).toBe(200);
+    }
+
+    const page1 = await platform.engine.fetch(
+      new Request("https://anyserve.example.com/api/jobs?interface=topk.v1&limit=5&buckets=16"),
+    );
+    expect(page1.status).toBe(200);
+    const j1 = (await page1.json()) as {
+      jobs: Array<{ job_id: string }>;
+      total: number;
+      next_page_token: string | null;
+      histogram: { buckets: Array<{ active: number }> };
+    };
+    expect(j1.total).toBe(80);
+    expect(j1.jobs.map((j) => j.job_id)).toEqual(["topk-079", "topk-078", "topk-077", "topk-076", "topk-075"]);
+    expect(j1.next_page_token).toBe("5");
+    expect(j1.histogram.buckets.reduce((s, b) => s + b.active, 0)).toBe(80);
+
+    const page2 = await platform.engine.fetch(
+      new Request("https://anyserve.example.com/api/jobs?interface=topk.v1&limit=5&page_token=5"),
+    );
+    expect(page2.status).toBe(200);
+    const j2 = (await page2.json()) as { jobs: Array<{ job_id: string }> };
+    expect(j2.jobs.map((j) => j.job_id)).toEqual(["topk-074", "topk-073", "topk-072", "topk-071", "topk-070"]);
+  });
+
+  it("redacts anyserve+iroh:// capability tokens and peer IPs server-side in /api/jobs and /api/jobs/:id while preserving ordinary URIs", async () => {
+    const platform = new SimulatedNativePlatform();
+    const rawIroh = "anyserve+iroh://epcf123/secret_cf_tok?relay=https://r.example.com/p2p&addr=10.9.8.7:4444";
+    const expectedIroh = "anyserve+iroh://epcf123/[redacted]?relay=https://r.example.com/p2p&addr=[redacted]";
+    const rawS3 = "s3://cf-bucket/obj?sig=ok";
+
+    const submitRes = await platform.unaryPost(
+      "/rpc/v2/client/submit",
+      pb.encodeSubmitRequest({
+        jobId: "p2p-redact-1",
+        spec: {
+          demand: { interface: "redact.v1" },
+          metadata: { "anyserve.direct_stream_uri": rawIroh, artifact_url: rawS3 },
+          inputs: [
+            { body: { case: "uri", value: rawIroh }, metadata: { ref: rawIroh } },
+            { body: { case: "uri", value: rawS3 }, metadata: {} },
+          ],
+        },
+      }),
+    );
+    expect(submitRes.status).toBe(200);
+
+    const listRes = await platform.engine.fetch(new Request("https://anyserve.example.com/api/jobs?limit=10"));
+    expect(listRes.status).toBe(200);
+    const listText = await listRes.text();
+    expect(listText).toContain(expectedIroh);
+    expect(listText).toContain(rawS3);
+    expect(listText).not.toContain("secret_cf_tok");
+    expect(listText).not.toContain("10.9.8.7:4444");
+
+    const detailRes = await platform.engine.fetch(new Request("https://anyserve.example.com/api/jobs/p2p-redact-1"));
+    expect(detailRes.status).toBe(200);
+    const detail = (await detailRes.json()) as {
+      job: {
+        metadata: Record<string, string>;
+        inputs: Array<{ uri: string | null; metadata: Record<string, string> }>;
+      };
+    };
+    expect(detail.job.metadata["anyserve.direct_stream_uri"]).toBe(expectedIroh);
+    expect(detail.job.metadata.artifact_url).toBe(rawS3);
+    expect(detail.job.inputs[0]!.uri).toBe(expectedIroh);
+    expect(detail.job.inputs[0]!.metadata.ref).toBe(expectedIroh);
+    expect(detail.job.inputs[1]!.uri).toBe(rawS3);
+  });
 });

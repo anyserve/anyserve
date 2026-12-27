@@ -28,11 +28,10 @@ pub(crate) async fn require_client_token(
     if matches!(path, "/metrics" | "/api/settings" | "/api/settings/reset") {
         return match auth.policy.authorize_operator_headers(request.headers()) {
             Ok(()) => next.run(request).await,
-            Err(status) => auth_error_response(status),
+            Err(status) => auth_error(status),
         };
     }
-    let has_auth_header = request.headers().contains_key(AUTHORIZATION);
-    if !has_auth_header
+    if !request.headers().contains_key(AUTHORIZATION)
         && request.method() == Method::GET
         && let Some(demo_ns) = auth.public_demo_namespace.as_deref()
         && is_public_demo_read_path(path)
@@ -53,7 +52,7 @@ pub(crate) async fn require_client_token(
             request.extensions_mut().insert(principal);
             next.run(request).await
         }
-        Err(status) => auth_error_response(status),
+        Err(status) => auth_error(status),
     }
 }
 
@@ -64,7 +63,7 @@ fn is_public_demo_read_path(path: &str) -> bool {
     ) || (path.starts_with("/api/jobs/") && !path.ends_with("/cancel"))
 }
 
-fn auth_error_response(status: tonic::Status) -> Response {
+fn auth_error(status: tonic::Status) -> Response {
     let code = if status.code() == tonic::Code::PermissionDenied {
         StatusCode::FORBIDDEN
     } else {

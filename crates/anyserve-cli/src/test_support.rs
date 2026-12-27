@@ -1,4 +1,4 @@
-//! Real TCP services shared by integration tests; no external databases or GPU.
+//! Shared TCP test harness for `anyserve-cli` tests.
 use std::time::Duration;
 
 use anyserve_client::execution::{WorkerSession, v2};
@@ -14,6 +14,7 @@ pub(crate) struct Server {
     pub endpoint: String,
     task: tokio::task::JoinHandle<()>,
 }
+
 impl Server {
     pub async fn start(config: RuntimeConfig, auth: AuthPolicy) -> Self {
         let runtime = Runtime::start(config).await.unwrap();
@@ -22,7 +23,7 @@ impl Server {
         let client = ClientGrpcService::new(runtime.clone());
         let worker = WorkerGrpcService::server(runtime.clone());
         let task = tokio::spawn(async move {
-            tonic::transport::Server::builder()
+            let _ = tonic::transport::Server::builder()
                 .layer(AuthLayer::new(auth))
                 .add_service(
                     ClientServer::new(client)
@@ -31,8 +32,7 @@ impl Server {
                 )
                 .add_service(worker)
                 .serve_with_incoming(TcpListenerStream::new(listener))
-                .await
-                .unwrap();
+                .await;
         });
         Self {
             runtime,
@@ -40,11 +40,13 @@ impl Server {
             task,
         }
     }
+
     pub async fn stop(self) {
         self.task.abort();
         self.runtime.shutdown().await;
     }
 }
+
 impl Drop for Server {
     fn drop(&mut self) {
         self.task.abort();
@@ -56,6 +58,7 @@ pub(crate) struct Worker {
     pub limits: v2::Limits,
     pub heartbeat_timeout: Duration,
 }
+
 impl Worker {
     pub async fn connect(
         server: &Server,
@@ -71,7 +74,7 @@ impl Worker {
                 interfaces,
                 max_concurrency: concurrency,
                 total_capacity: std::collections::HashMap::from([(
-                    "slot".to_owned(),
+                    "slot".into(),
                     i64::from(concurrency),
                 )]),
                 ..Default::default()
@@ -79,19 +82,20 @@ impl Worker {
         )
         .await
         .unwrap();
-        let Some(v2::server_message::Msg::Welcome(welcome)) =
+        let Some(v2::server_message::Msg::Welcome(w)) =
             session.messages.message().await.unwrap().unwrap().msg
         else {
             panic!("missing Welcome");
         };
         let worker = Self {
             session,
-            limits: welcome.limits.unwrap(),
-            heartbeat_timeout: Duration::from_millis(u64::from(welcome.heartbeat_timeout_ms)),
+            limits: w.limits.unwrap(),
+            heartbeat_timeout: Duration::from_millis(u64::from(w.heartbeat_timeout_ms)),
         };
         worker.credit(concurrency).await;
         worker
     }
+
     pub async fn credit(&self, free_slots: u32) {
         self.session
             .control
@@ -101,24 +105,25 @@ impl Worker {
             .await
             .unwrap();
     }
+
     pub async fn assignment(&mut self) -> v2::Assign {
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
-                if let Some(v2::server_message::Msg::Assign(assignment)) =
+                if let Some(v2::server_message::Msg::Assign(a)) =
                     self.session.messages.message().await.unwrap().unwrap().msg
                 {
                     self.session
                         .control
                         .send(v2::WorkerMessage {
                             msg: Some(v2::worker_message::Msg::AssignReply(v2::AssignReply {
-                                lease_id: assignment.lease_id.clone(),
+                                lease_id: a.lease_id.clone(),
                                 accepted: true,
                                 reject_reason: String::new(),
                             })),
                         })
                         .await
                         .unwrap();
-                    return assignment;
+                    return a;
                 }
             }
         })
@@ -129,7 +134,7 @@ impl Worker {
 
 pub(crate) fn temporary_path(label: &str) -> std::path::PathBuf {
     use std::sync::atomic::{AtomicU64, Ordering};
-    static NEXT_PATH: AtomicU64 = AtomicU64::new(0);
+    static NEXT: AtomicU64 = AtomicU64::new(0);
     std::env::temp_dir().join(format!(
         "anyserve-{label}-{}-{}-{}",
         std::process::id(),
@@ -137,7 +142,6 @@ pub(crate) fn temporary_path(label: &str) -> std::path::PathBuf {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos(),
-        // Wall-clock reads can be equal across parallel tests on macOS.
-        NEXT_PATH.fetch_add(1, Ordering::Relaxed)
+        NEXT.fetch_add(1, Ordering::Relaxed)
     ))
 }

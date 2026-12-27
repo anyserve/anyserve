@@ -8,7 +8,6 @@ import fnmatch
 import json
 import os
 import subprocess
-import sys
 
 ALL_PYTHON_VERSIONS = ["3.10", "3.12", "3.14"]
 FAST_PYTHON_VERSIONS = ["3.12"]
@@ -32,9 +31,11 @@ GLOBAL_CORE_FILES = {
     "rust-toolchain.toml",
 }
 
+ALL_FLAGS = ("full", "rust", "rust_direct", "python", "console", "cloudflare", "bench", "container", "helm")
 
-def matches_any(path: str, patterns: tuple[str, ...]) -> bool:
-    for pat in patterns:
+
+def is_docs_only_file(path: str) -> bool:
+    for pat in DOCS_ONLY_PATTERNS:
         if pat.endswith("/**"):
             prefix = pat[:-3]
             if path == prefix or path.startswith(prefix + "/"):
@@ -44,98 +45,44 @@ def matches_any(path: str, patterns: tuple[str, ...]) -> bool:
     return False
 
 
-def is_docs_only_file(path: str) -> bool:
-    return matches_any(path, DOCS_ONLY_PATTERNS)
-
-
 def classify_paths(paths: list[str] | None, *, full: bool) -> dict[str, object]:
     if full:
-        return {
-            "full": True,
-            "rust": True,
-            "rust_direct": True,
-            "python": True,
-            "console": True,
-            "cloudflare": True,
-            "bench": True,
-            "container": True,
-            "helm": True,
-            "python_versions": ALL_PYTHON_VERSIONS,
-        }
+        return {k: True for k in ALL_FLAGS} | {"python_versions": ALL_PYTHON_VERSIONS}
 
-    # Unknown diff range (e.g. force-push or new branch): run all fast core gates safely.
     if paths is None:
         return {
-            "full": False,
-            "rust": True,
-            "rust_direct": False,
-            "python": True,
-            "console": True,
-            "cloudflare": True,
-            "bench": False,
-            "container": False,
-            "helm": True,
-            "python_versions": FAST_PYTHON_VERSIONS,
+            "full": False, "rust": True, "rust_direct": False, "python": True,
+            "console": True, "cloudflare": True, "bench": False, "container": False,
+            "helm": True, "python_versions": FAST_PYTHON_VERSIONS,
         }
 
     normalized = [p.strip().removeprefix("./") for p in paths if p.strip()]
     if not normalized or all(is_docs_only_file(p) for p in normalized):
-        return {
-            "full": False,
-            "rust": False,
-            "rust_direct": False,
-            "python": False,
-            "console": False,
-            "cloudflare": False,
-            "bench": False,
-            "container": False,
-            "helm": False,
-            "python_versions": FAST_PYTHON_VERSIONS,
-        }
+        return {k: False for k in ALL_FLAGS} | {"python_versions": FAST_PYTHON_VERSIONS}
 
-    if any(p in GLOBAL_CORE_FILES for p in normalized):
-        rust = True
-        python = True
-        console = True
-        cloudflare = True
-        helm = True
-    else:
-        rust = any(
-            p.startswith(("crates/", "plugins/", "examples/", "console/"))
-            for p in normalized
-        )
-        python = any(
-            p.startswith(("crates/", "clients/python/", "examples/python/", "deploy/cloudflare/"))
-            for p in normalized
-        )
-        console = any(
-            p.startswith("console/") or p == "deploy/cloudflare/src/native/proto.ts"
-            for p in normalized
-        )
-        cloudflare = any(p.startswith("deploy/cloudflare/") for p in normalized)
-        helm = any(p.startswith("deploy/helm/") for p in normalized)
-
-    # Heavy jobs stay off on normal push/PR unless their own dedicated files changed.
-    bench = any(p.startswith("bench/") for p in normalized)
-    container = any(
-        p in {"Dockerfile", ".dockerignore", "plugins/anyserve-auth-github/Dockerfile"}
-        for p in normalized
-    )
-    rust_direct = any(
-        "direct" in p and p.startswith("crates/")
-        for p in normalized
-    )
-
+    core = any(p in GLOBAL_CORE_FILES for p in normalized)
     return {
         "full": False,
-        "rust": rust,
-        "rust_direct": rust_direct,
-        "python": python,
-        "console": console,
-        "cloudflare": cloudflare,
-        "bench": bench,
-        "container": container,
-        "helm": helm,
+        "rust": core or any(p.startswith(("crates/", "plugins/", "examples/", "console/")) for p in normalized),
+        "rust_direct": any(
+            (("direct" in p or "p2p" in p) and p.startswith("crates/")) or p == "clients/python/src/direct.rs"
+            for p in normalized
+        ),
+        "python": core or any(
+            p.startswith(("crates/", "clients/python/", "examples/python/", "deploy/cloudflare/"))
+            for p in normalized
+        ),
+        "console": core or any(
+            p.startswith("console/") or p == "deploy/cloudflare/src/native/proto.ts"
+            for p in normalized
+        ),
+        "cloudflare": core or any(p.startswith("deploy/cloudflare/") for p in normalized),
+        "bench": any(p.startswith("bench/") for p in normalized),
+        "container": any(
+            p in {"Dockerfile", ".dockerignore", "plugins/anyserve-auth-github/Dockerfile"}
+            for p in normalized
+        ),
+        "helm": core or any(p.startswith("deploy/helm/") for p in normalized),
         "python_versions": FAST_PYTHON_VERSIONS,
     }
 
@@ -146,16 +93,11 @@ def git_changed_files(base: str, head: str) -> list[str] | None:
     for ref in (base, head):
         probe = subprocess.run(
             ["git", "cat-file", "-e", f"{ref}^{{commit}}"],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            check=False,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
         )
         if probe.returncode != 0:
             return None
-    out = subprocess.check_output(
-        ["git", "diff", "--name-only", f"{base}...{head}"],
-        text=True,
-    )
+    out = subprocess.check_output(["git", "diff", "--name-only", f"{base}...{head}"], text=True)
     return [line for line in out.splitlines() if line.strip()]
 
 
@@ -169,10 +111,7 @@ def main() -> int:
     args = parser.parse_args()
 
     full = args.force_full.lower() == "true" or args.event in {"schedule", "workflow_call"}
-    changed: list[str] | None = None
-    if not full and args.event in {"push", "pull_request"}:
-        changed = git_changed_files(args.base, args.head)
-
+    changed = None if full or args.event not in {"push", "pull_request"} else git_changed_files(args.base, args.head)
     result = classify_paths(changed, full=full)
 
     print(f"CI mode: {'full' if result['full'] else 'fast'} (event={args.event})")
@@ -183,10 +122,8 @@ def main() -> int:
     if args.github_output:
         with open(args.github_output, "a", encoding="utf-8") as fh:
             for key, value in result.items():
-                if isinstance(value, bool):
-                    fh.write(f"{key}={'true' if value else 'false'}\n")
-                else:
-                    fh.write(f"{key}={json.dumps(value, separators=(',', ':'))}\n")
+                encoded = ("true" if value else "false") if isinstance(value, bool) else json.dumps(value, separators=(",", ":"))
+                fh.write(f"{key}={encoded}\n")
     return 0
 
 

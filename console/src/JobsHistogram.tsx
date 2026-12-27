@@ -6,32 +6,25 @@ import type { JobsHistogram as JobsHistogramData } from "./types";
 
 export type { TimeFilterState, TimePreset };
 
+export const TIME_PRESET_MS: Record<Exclude<TimePreset, "all" | "custom">, number> = {
+  "5m": 5 * 60_000, "15m": 15 * 60_000, "1h": 60 * 60_000, "6h": 6 * 3_600_000, "24h": 24 * 3_600_000,
+};
+
 export const TIME_PRESETS: Array<{ value: TimePreset; label: string; windowMs: number | null }> = [
   { value: "all", label: "All", windowMs: null },
-  { value: "5m", label: "5m", windowMs: 5 * 60_000 },
-  { value: "15m", label: "15m", windowMs: 15 * 60_000 },
-  { value: "1h", label: "1h", windowMs: 60 * 60_000 },
-  { value: "6h", label: "6h", windowMs: 6 * 3_600_000 },
-  { value: "24h", label: "24h", windowMs: 24 * 3_600_000 },
+  { value: "5m", label: "5m", windowMs: TIME_PRESET_MS["5m"] },
+  { value: "15m", label: "15m", windowMs: TIME_PRESET_MS["15m"] },
+  { value: "1h", label: "1h", windowMs: TIME_PRESET_MS["1h"] },
+  { value: "6h", label: "6h", windowMs: TIME_PRESET_MS["6h"] },
+  { value: "24h", label: "24h", windowMs: TIME_PRESET_MS["24h"] },
   { value: "custom", label: "Custom", windowMs: null },
 ];
-
-export const TIME_PRESET_MS: Record<Exclude<TimePreset, "all" | "custom">, number> = {
-  "5m": 5 * 60_000,
-  "15m": 15 * 60_000,
-  "1h": 60 * 60_000,
-  "6h": 6 * 3_600_000,
-  "24h": 24 * 3_600_000,
-};
 
 const PLACEHOLDER_COUNT = 32;
 
 interface JobsHistogramProps {
-  histogram: JobsHistogramData | null;
-  timeFilter: TimeFilterState;
-  refreshing?: boolean;
-  onZoomRange: (fromMs: number, toMs: number) => void;
-  onResetTime: () => void;
+  histogram: JobsHistogramData | null; timeFilter: TimeFilterState; refreshing?: boolean;
+  onZoomRange: (fromMs: number, toMs: number) => void; onResetTime: () => void;
 }
 
 function summarizeBucketCounts(succeeded: number, errors: number, active: number): string {
@@ -61,20 +54,14 @@ export const JobsHistogram = memo(function JobsHistogram({ histogram, timeFilter
 
   const totals = useMemo(() => {
     if (!histogram) return { maxBucket: 0, succeeded: 0, errors: 0, active: 0, sum: 0, labels: [] as string[] };
-    let maxBucket = 0;
-    let succeeded = 0;
-    let errors = 0;
-    let active = 0;
+    let maxBucket = 0, succeeded = 0, errors = 0, active = 0;
     const spanMs = Math.max(1, histogram.end_ms - histogram.start_ms);
     const labels: string[] = new Array(histogram.buckets.length);
     for (let i = 0; i < histogram.buckets.length; i++) {
       const b = histogram.buckets[i]!;
-      const err = b.failed + b.cancelled;
-      const total = b.succeeded + err + b.active;
+      const err = b.failed + b.cancelled, total = b.succeeded + err + b.active;
       if (total > maxBucket) maxBucket = total;
-      succeeded += b.succeeded;
-      errors += err;
-      active += b.active;
+      succeeded += b.succeeded; errors += err; active += b.active;
       labels[i] = `${formatAxisTime(b.start_ms, spanMs)}–${formatAxisTime(b.end_ms, spanMs)}: ${summarizeBucketCounts(b.succeeded, err, b.active)}`;
     }
     return { maxBucket, succeeded, errors, active, sum: succeeded + errors + active, labels };
@@ -83,24 +70,18 @@ export const JobsHistogram = memo(function JobsHistogram({ histogram, timeFilter
   useEffect(() => {
     if (!brush || !histogram) return undefined;
     const onPointerUp = () => {
-      const activeBrush = brushRef.current;
-      const wasDragged = draggedRef.current;
-      setBrush(null);
-      draggedRef.current = false;
+      const activeBrush = brushRef.current, wasDragged = draggedRef.current;
+      setBrush(null); draggedRef.current = false;
       if (!activeBrush || !wasDragged) return;
-      const lo = Math.min(activeBrush.anchor, activeBrush.current);
-      const hi = Math.max(activeBrush.anchor, activeBrush.current);
+      const lo = Math.min(activeBrush.anchor, activeBrush.current), hi = Math.max(activeBrush.anchor, activeBrush.current);
       if (lo !== hi && histogram.buckets[lo] && histogram.buckets[hi]) {
         suppressClickRef.current = true;
-        onZoomRange(histogram.buckets[lo].start_ms, histogram.buckets[hi].end_ms);
+        onZoomRange(histogram.buckets[lo]!.start_ms, histogram.buckets[hi]!.end_ms);
       }
     };
     window.addEventListener("pointerup", onPointerUp);
     window.addEventListener("pointercancel", onPointerUp);
-    return () => {
-      window.removeEventListener("pointerup", onPointerUp);
-      window.removeEventListener("pointercancel", onPointerUp);
-    };
+    return () => { window.removeEventListener("pointerup", onPointerUp); window.removeEventListener("pointercancel", onPointerUp); };
   }, [brush != null, histogram, onZoomRange]);
 
   if (!histogram || totals.sum === 0) {
@@ -109,16 +90,12 @@ export const JobsHistogram = memo(function JobsHistogram({ histogram, timeFilter
         <div className="histogram__head">
           <div className="histogram__span">
             <span className="mono">{activeTimeSummary(timeFilter)}</span>
-            {timeFilter.preset !== "all" ? (
-              <button type="button" className="link-inline" onClick={onResetTime}>Reset time</button>
-            ) : null}
+            {timeFilter.preset !== "all" ? <button type="button" className="link-inline" onClick={onResetTime}>Reset time</button> : null}
           </div>
           <span className="muted">{histogram === null ? "Loading timeline…" : "No matching jobs in window"}</span>
         </div>
         <div className="histogram__bars histogram__bars--idle" style={{ gridTemplateColumns: `repeat(${PLACEHOLDER_COUNT}, minmax(0, 1fr))` }} aria-hidden="true">
-          {Array.from({ length: PLACEHOLDER_COUNT }, (_, idx) => (
-            <span key={idx} className="histogram__idle-track" />
-          ))}
+          {Array.from({ length: PLACEHOLDER_COUNT }, (_, idx) => <span key={idx} className="histogram__idle-track" />)}
         </div>
         <div className="histogram__axis mono"><span>—</span><span>—</span></div>
       </div>
@@ -129,19 +106,14 @@ export const JobsHistogram = memo(function JobsHistogram({ histogram, timeFilter
   const spanMs = Math.max(1, histogram.end_ms - histogram.start_ms);
   const brushLo = brush ? Math.min(brush.anchor, brush.current) : null;
   const brushHi = brush ? Math.max(brush.anchor, brush.current) : null;
-
   const hoverBucket = hoveredIdx != null ? buckets[hoveredIdx] : undefined;
-  const brushSummary =
-    brushLo != null && brushHi != null && buckets[brushLo] && buckets[brushHi]
-      ? (() => {
-          let count = 0;
-          for (let i = brushLo; i <= brushHi; i += 1) {
-            const b = buckets[i];
-            count += b.succeeded + b.failed + b.cancelled + b.active;
-          }
-          return `${formatAxisTime(buckets[brushLo].start_ms, spanMs)} – ${formatAxisTime(buckets[brushHi].end_ms, spanMs)} · ${formatNumber(count)} jobs`;
-        })()
-      : null;
+
+  let brushSummary: string | null = null;
+  if (brushLo != null && brushHi != null && buckets[brushLo] && buckets[brushHi]) {
+    let count = 0;
+    for (let i = brushLo; i <= brushHi; i++) { const b = buckets[i]!; count += b.succeeded + b.failed + b.cancelled + b.active; }
+    brushSummary = `${formatAxisTime(buckets[brushLo]!.start_ms, spanMs)} – ${formatAxisTime(buckets[brushHi]!.end_ms, spanMs)} · ${formatNumber(count)} jobs`;
+  }
 
   const resolveIndexFromEvent = (target: EventTarget | null, clientX: number): number | null => {
     const col = target instanceof Element ? target.closest<HTMLElement>("[data-bucket-index]") : null;
@@ -150,9 +122,7 @@ export const JobsHistogram = memo(function JobsHistogram({ histogram, timeFilter
       if (Number.isInteger(idx) && idx >= 0 && idx < buckets.length) return idx;
     }
     const rect = barsRef.current?.getBoundingClientRect();
-    if (!rect || rect.width <= 0) return null;
-    const rel = Math.max(0, Math.min(0.999999, (clientX - rect.left) / rect.width));
-    return Math.floor(rel * buckets.length);
+    return rect && rect.width > 0 ? Math.floor(Math.max(0, Math.min(0.999999, (clientX - rect.left) / rect.width)) * buckets.length) : null;
   };
 
   const axisIndices = buckets.length >= 4
@@ -163,29 +133,20 @@ export const JobsHistogram = memo(function JobsHistogram({ histogram, timeFilter
     <div className={`histogram${refreshing ? " histogram--refreshing" : ""}`} aria-label="Jobs time distribution">
       <div className="histogram__head">
         <div className="histogram__span">
-          <span className="mono">
-            {formatAxisTime(histogram.start_ms, spanMs)} — {formatAxisTime(histogram.end_ms, spanMs)}
-          </span>
+          <span className="mono">{formatAxisTime(histogram.start_ms, spanMs)} — {formatAxisTime(histogram.end_ms, spanMs)}</span>
           <span className="muted">· {formatDuration(histogram.bucket_ms)}/bar</span>
-          {timeFilter.preset !== "all" ? (
-            <button type="button" className="link-inline" onClick={onResetTime}>Reset time</button>
-          ) : null}
+          {timeFilter.preset !== "all" ? <button type="button" className="link-inline" onClick={onResetTime}>Reset time</button> : null}
         </div>
         <div className="histogram__readout">
-          {brushSummary ? (
-            <span className="mono histogram__readout-active">Zoom {brushSummary}</span>
-          ) : hoverBucket ? (
-            <span className="mono histogram__readout-active">
-              {formatAxisTime(hoverBucket.start_ms, spanMs)}–{formatAxisTime(hoverBucket.end_ms, spanMs)} ·{" "}
-              {summarizeBucketCounts(hoverBucket.succeeded, hoverBucket.failed + hoverBucket.cancelled, hoverBucket.active)}
-            </span>
-          ) : (
-            <span className="histogram__legend">
-              {totals.succeeded > 0 ? <span><i className="histogram__dot histogram__dot--ok" />{formatNumber(totals.succeeded)} ok</span> : null}
-              {totals.errors > 0 ? <span><i className="histogram__dot histogram__dot--err" />{formatNumber(totals.errors)} err</span> : null}
-              {totals.active > 0 ? <span><i className="histogram__dot histogram__dot--act" />{formatNumber(totals.active)} active</span> : null}
-            </span>
-          )}
+          {brushSummary ? <span className="mono histogram__readout-active">Zoom {brushSummary}</span>
+            : hoverBucket ? <span className="mono histogram__readout-active">{formatAxisTime(hoverBucket.start_ms, spanMs)}–{formatAxisTime(hoverBucket.end_ms, spanMs)} · {summarizeBucketCounts(hoverBucket.succeeded, hoverBucket.failed + hoverBucket.cancelled, hoverBucket.active)}</span>
+              : (
+                <span className="histogram__legend">
+                  {totals.succeeded > 0 ? <span><i className="histogram__dot histogram__dot--ok" />{formatNumber(totals.succeeded)} ok</span> : null}
+                  {totals.errors > 0 ? <span><i className="histogram__dot histogram__dot--err" />{formatNumber(totals.errors)} err</span> : null}
+                  {totals.active > 0 ? <span><i className="histogram__dot histogram__dot--act" />{formatNumber(totals.active)} active</span> : null}
+                </span>
+              )}
         </div>
       </div>
 
@@ -206,33 +167,17 @@ export const JobsHistogram = memo(function JobsHistogram({ histogram, timeFilter
         onPointerLeave={() => setHoveredIdx(null)}
       >
         {buckets.map((bucket, idx) => {
-          const errors = bucket.failed + bucket.cancelled;
-          const total = bucket.succeeded + errors + bucket.active;
+          const errors = bucket.failed + bucket.cancelled, total = bucket.succeeded + errors + bucket.active;
           const heightPct = total === 0 || totals.maxBucket === 0 ? 0 : Math.max(8, Math.round((total / totals.maxBucket) * 100));
           const inBrush = brushLo != null && brushHi != null && idx >= brushLo && idx <= brushHi;
           const label = totals.labels[idx]!;
-
           return (
             <button
-              key={idx}
-              type="button"
-              data-bucket-index={idx}
+              key={idx} type="button" data-bucket-index={idx}
               className={`histogram__col${inBrush ? " is-brushed" : ""}${hoveredIdx === idx ? " is-hovered" : ""}${total === 0 ? " is-empty" : ""}`}
-              aria-label={label}
-              title={label}
-              onPointerDown={(e) => {
-                if (e.button !== 0) return;
-                draggedRef.current = false;
-                suppressClickRef.current = false;
-                setBrush({ anchor: idx, current: idx });
-              }}
-              onClick={() => {
-                if (suppressClickRef.current) {
-                  suppressClickRef.current = false;
-                  return;
-                }
-                onZoomRange(bucket.start_ms, bucket.end_ms);
-              }}
+              aria-label={label} title={label}
+              onPointerDown={(e) => { if (e.button === 0) { draggedRef.current = false; suppressClickRef.current = false; setBrush({ anchor: idx, current: idx }); } }}
+              onClick={() => { if (suppressClickRef.current) { suppressClickRef.current = false; return; } onZoomRange(bucket.start_ms, bucket.end_ms); }}
             >
               {total > 0 ? (
                 <span className="histogram__stack" style={{ height: `${heightPct}%` }}>
@@ -248,9 +193,7 @@ export const JobsHistogram = memo(function JobsHistogram({ histogram, timeFilter
 
       <div className="histogram__axis mono">
         {axisIndices.map((bucketIdx, pos) => (
-          <span key={`${bucketIdx}-${pos}`}>
-            {formatAxisTime(pos === axisIndices.length - 1 ? histogram.end_ms : buckets[bucketIdx].start_ms, spanMs)}
-          </span>
+          <span key={`${bucketIdx}-${pos}`}>{formatAxisTime(pos === axisIndices.length - 1 ? histogram.end_ms : buckets[bucketIdx]!.start_ms, spanMs)}</span>
         ))}
       </div>
     </div>

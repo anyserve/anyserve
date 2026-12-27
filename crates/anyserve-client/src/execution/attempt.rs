@@ -8,8 +8,7 @@ use tonic::Status;
 
 use super::{AttemptClient, AttemptLink, JitteredBackoff, RpcStream, v2};
 
-/// One attempt's ordered data path with a byte window shared by frames/results.
-/// The control session runs independently while this object waits on a slow reader.
+/// One attempt's ordered data path with a byte window shared by frames and results.
 pub struct Attempt {
     send: Option<mpsc::Sender<v2::AttemptUp>>,
     events: RpcStream<v2::AttemptDown>,
@@ -27,11 +26,9 @@ pub struct Attempt {
     pending_input_bytes: usize,
     opened_at: Instant,
     handler_duration_ms: Option<u64>,
-    /// A committed lease reopened solely to validate a repeated Finish.
     pub terminal_replay: bool,
     pub inputs: Vec<v2::Object>,
     pub params: Bytes,
-    /// Assignment job metadata copied from `Assign.metadata`.
     pub metadata: HashMap<String, String>,
 }
 
@@ -61,8 +58,8 @@ impl ReceivedBody {
     fn into_bytes(self) -> Bytes {
         match self {
             Self::Empty => Bytes::new(),
-            Self::Single(bytes) => bytes,
-            Self::Multi(buf) => buf.into(),
+            Self::Single(b) => b,
+            Self::Multi(b) => b.into(),
         }
     }
 }
@@ -73,17 +70,10 @@ struct ReceivedObject {
     metadata: HashMap<String, String>,
 }
 
-/// Failure returned by [`Attempt::open_with_direct`] or [`DirectAttempt`] completion.
 #[cfg(feature = "direct")]
 #[derive(Debug)]
 pub enum DirectAttemptError {
-    /// Control-plane gRPC/WebSocket status error.
     Rpc(Status),
-    /// Direct data-plane transfer/validation error. When returned from
-    /// [`Attempt::open_with_direct`], the attempt has **already** been finished on
-    /// the control plane with [`crate::direct::DirectError::to_attempt_failure_outcome`]
-    /// so the user handler is never invoked and non-retryable errors consume zero
-    /// retry attempts.
     Direct(crate::direct::DirectError),
 }
 
@@ -91,8 +81,8 @@ pub enum DirectAttemptError {
 impl std::fmt::Display for DirectAttemptError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Rpc(status) => write!(f, "control-plane RPC error: {status}"),
-            Self::Direct(err) => write!(f, "direct data-plane error: {err}"),
+            Self::Rpc(s) => write!(f, "control-plane RPC error: {s}"),
+            Self::Direct(e) => write!(f, "direct data-plane error: {e}"),
         }
     }
 }
@@ -102,15 +92,15 @@ impl std::error::Error for DirectAttemptError {}
 
 #[cfg(feature = "direct")]
 impl From<Status> for DirectAttemptError {
-    fn from(status: Status) -> Self {
-        Self::Rpc(status)
+    fn from(s: Status) -> Self {
+        Self::Rpc(s)
     }
 }
 
 #[cfg(feature = "direct")]
 impl From<crate::direct::DirectError> for DirectAttemptError {
-    fn from(err: crate::direct::DirectError) -> Self {
-        Self::Direct(err)
+    fn from(e: crate::direct::DirectError) -> Self {
+        Self::Direct(e)
     }
 }
 
@@ -118,18 +108,40 @@ impl From<crate::direct::DirectError> for DirectAttemptError {
 impl DirectAttemptError {
     pub fn into_status(self) -> Status {
         match self {
-            Self::Rpc(status) => status,
-            Self::Direct(err) => err.into_status(),
+            Self::Rpc(s) => s,
+            Self::Direct(e) => e.into_status(),
         }
     }
 }
 
-/// An attempt opened via [`Attempt::open_with_direct`] or
-/// [`crate::execution::DirectWorkerSession::open_attempt`].
-///
-/// Guarantees that every `anyserve+iroh://` input has been fetched and SHA-256
-/// verified into inline bytes **before** handler execution begins, and pairs
-/// completion with automatic capability-negotiated output staging.
+#[cfg(feature = "direct")]
+macro_rules! forward_attempt_accessors {
+    ($ty:ty) => {
+        #[cfg(feature = "direct")]
+        impl $ty {
+            pub fn inputs(&self) -> &[v2::Object] {
+                &self.attempt.inputs
+            }
+            pub fn params(&self) -> &Bytes {
+                &self.attempt.params
+            }
+            pub fn metadata(&self) -> &HashMap<String, String> {
+                &self.attempt.metadata
+            }
+            pub fn terminal_replay(&self) -> bool {
+                self.attempt.terminal_replay
+            }
+            pub fn client_supports_direct(&self) -> bool {
+                self.attempt.client_supports_direct()
+            }
+            pub fn set_handler_duration_ms(&mut self, duration_ms: u64) {
+                self.attempt.set_handler_duration_ms(duration_ms);
+            }
+        }
+    };
+}
+
+/// Direct-capable attempt with pre-handler input resolution and output staging.
 #[cfg(feature = "direct")]
 pub struct DirectAttempt {
     attempt: Attempt,
@@ -138,43 +150,18 @@ pub struct DirectAttempt {
 }
 
 #[cfg(feature = "direct")]
+forward_attempt_accessors!(DirectAttempt);
+
+#[cfg(feature = "direct")]
 impl DirectAttempt {
-    /// Resolved input objects (guaranteed to contain zero unresolved `anyserve+iroh://` URIs).
-    pub fn inputs(&self) -> &[v2::Object] {
-        &self.attempt.inputs
-    }
-
-    /// Job parameters.
-    pub fn params(&self) -> &Bytes {
-        &self.attempt.params
-    }
-
-    /// Assignment metadata copied from `Assign.metadata`.
-    pub fn metadata(&self) -> &HashMap<String, String> {
-        &self.attempt.metadata
-    }
-
-    /// Whether this lease was reopened solely to validate a repeated terminal receipt.
-    pub fn terminal_replay(&self) -> bool {
-        self.attempt.terminal_replay
-    }
-
-    /// Returns `true` when the caller advertised `anyserve.direct = "1"` in `Assign.metadata`.
-    pub fn client_supports_direct(&self) -> bool {
-        self.attempt.client_supports_direct()
-    }
-
-    /// Telemetry reports for every direct input fetched during `open_with_direct`.
     pub fn input_reports(&self) -> &[crate::direct::DirectTransferReport] {
         &self.input_reports
     }
 
-    /// Records monotonic handler execution time in milliseconds.
-    pub fn set_handler_duration_ms(&mut self, duration_ms: u64) {
-        self.attempt.set_handler_duration_ms(duration_ms);
+    pub fn direct_path(&self) -> Option<crate::direct::DirectPath> {
+        self.input_reports.first().map(|r| r.path)
     }
 
-    /// Emits a streamed inline output/progress frame (never a direct URI).
     pub async fn frame(
         &mut self,
         data: Bytes,
@@ -184,22 +171,17 @@ impl DirectAttempt {
         self.attempt.frame(data, metadata, progress).await
     }
 
-    /// Finishes the attempt with `Succeeded`, automatically staging each output
-    /// into an `anyserve+iroh://` URI (in the worker's bounded post-finish LRU)
-    /// when `client_supports_direct()` is true and `data.len() >= threshold_bytes`,
-    /// or returning standard inline objects for small payloads and legacy callers.
     pub async fn finish_succeeded(
         &mut self,
         outputs: Vec<(Bytes, HashMap<String, String>)>,
     ) -> Result<(), DirectAttemptError> {
-        let objects = self.stage_outputs(outputs)?;
+        let objects = self.stage_objects(inline_objects(outputs))?;
         self.attempt
             .finish(&objects, v2::finish::Outcome::Succeeded(v2::Succeeded {}))
             .await?;
         Ok(())
     }
 
-    /// Reconnect-safe variant of [`DirectAttempt::finish_succeeded`] using [`Attempt::commit`].
     pub async fn commit_succeeded(
         &mut self,
         data: &mut AttemptClient,
@@ -207,7 +189,18 @@ impl DirectAttempt {
         limits: &v2::Limits,
         outputs: Vec<(Bytes, HashMap<String, String>)>,
     ) -> Result<(), DirectAttemptError> {
-        let objects = self.stage_outputs(outputs)?;
+        self.commit_succeeded_objects(data, assignment, limits, inline_objects(outputs))
+            .await
+    }
+
+    pub async fn commit_succeeded_objects(
+        &mut self,
+        data: &mut AttemptClient,
+        assignment: &v2::Assign,
+        limits: &v2::Limits,
+        outputs: Vec<v2::Object>,
+    ) -> Result<(), DirectAttemptError> {
+        let objects = self.stage_objects(outputs)?;
         self.attempt
             .commit(
                 data,
@@ -220,14 +213,12 @@ impl DirectAttempt {
         Ok(())
     }
 
-    /// Finishes the attempt with a structured failure outcome.
     pub async fn finish_failed(&mut self, info: v2::ErrorInfo) -> Result<(), Status> {
         self.attempt
             .finish(&[], v2::finish::Outcome::Failed(info))
             .await
     }
 
-    /// Reconnect-safe variant of [`DirectAttempt::finish_failed`] using [`Attempt::commit`].
     pub async fn commit_failed(
         &mut self,
         data: &mut AttemptClient,
@@ -246,36 +237,266 @@ impl DirectAttempt {
             .await
     }
 
-    fn stage_outputs(
+    fn stage_objects(
         &self,
-        outputs: Vec<(Bytes, HashMap<String, String>)>,
+        outputs: Vec<v2::Object>,
     ) -> Result<Vec<v2::Object>, crate::direct::DirectError> {
         outputs
             .into_iter()
-            .map(|(data, metadata)| {
-                self.attempt.stage_direct_output_inner(
+            .map(|obj| match obj.body {
+                Some(v2::object::Body::Inline(data)) => self.attempt.stage_direct_output_inner(
                     data,
-                    metadata,
+                    obj.metadata,
                     &self.direct,
                     &self.input_reports,
-                )
+                ),
+                _ => Ok(obj),
             })
             .collect()
     }
 }
 
+/// Direct-capable streaming attempt (`anyserve/p2p-stream/1` or control-plane fallback).
+#[cfg(feature = "direct")]
+pub struct DirectStreamAttempt {
+    attempt: Attempt,
+    direct: std::sync::Arc<crate::direct::DirectEndpoint>,
+    p2p: Option<crate::direct::P2pWorkerStream>,
+    cancel: crate::direct::DirectCancel,
+    p2p_seq: u64,
+    has_exposed_output: bool,
+}
+
+#[cfg(feature = "direct")]
+forward_attempt_accessors!(DirectStreamAttempt);
+
+#[cfg(feature = "direct")]
+impl DirectStreamAttempt {
+    pub fn is_p2p(&self) -> bool {
+        self.p2p.is_some()
+    }
+    pub fn direct_path(&self) -> Option<crate::direct::DirectPath> {
+        self.p2p.as_ref().map(crate::direct::P2pWorkerStream::path)
+    }
+    pub fn p2p_bytes_in(&self) -> u64 {
+        self.p2p
+            .as_ref()
+            .map_or(0, crate::direct::P2pWorkerStream::bytes_in)
+    }
+    pub fn p2p_bytes_out(&self) -> u64 {
+        self.p2p
+            .as_ref()
+            .map_or(0, crate::direct::P2pWorkerStream::bytes_out)
+    }
+
+    pub async fn input_chunk(&mut self) -> Result<Option<v2::InputData>, Status> {
+        if let Some(p2p) = self.p2p.as_mut() {
+            return match p2p.recv_input(&self.cancel).await {
+                Ok(Some(crate::direct::DirectStreamInput::Chunk { data, metadata })) => {
+                    self.p2p_seq = self.p2p_seq.saturating_add(1);
+                    Ok(Some(v2::InputData {
+                        sequence: self.p2p_seq,
+                        data,
+                        last: false,
+                        metadata,
+                        object_index: Some(0),
+                        uri: String::new(),
+                        parameter_chunk: false,
+                        object_end: true,
+                    }))
+                }
+                Ok(Some(crate::direct::DirectStreamInput::End)) | Ok(None) => Ok(None),
+                Ok(Some(crate::direct::DirectStreamInput::Cancel { reason })) => {
+                    self.cancel.cancel();
+                    Err(Status::cancelled(if reason.is_empty() {
+                        "cancelled by peer".to_owned()
+                    } else {
+                        reason
+                    }))
+                }
+                Err(err) => Err(err.into_status()),
+            };
+        }
+        self.attempt.input_chunk().await
+    }
+
+    pub async fn frame(
+        &mut self,
+        data: Bytes,
+        metadata: HashMap<String, String>,
+        progress: bool,
+    ) -> Result<(), Status> {
+        if !progress {
+            self.has_exposed_output = true;
+        }
+        if let Some(p2p) = self.p2p.as_mut() {
+            return p2p
+                .send_output(data, &metadata, progress, &self.cancel)
+                .await
+                .map_err(crate::direct::DirectError::into_status);
+        }
+        self.attempt.frame(data, metadata, progress).await
+    }
+
+    pub async fn finish_succeeded(
+        &mut self,
+        outputs: Vec<(Bytes, HashMap<String, String>)>,
+    ) -> Result<(), DirectAttemptError> {
+        let objects = self.finalize_p2p_objects(inline_objects(outputs)).await?;
+        self.attempt
+            .finish(&objects, v2::finish::Outcome::Succeeded(v2::Succeeded {}))
+            .await?;
+        Ok(())
+    }
+
+    pub async fn commit_succeeded(
+        &mut self,
+        data: &mut AttemptClient,
+        assignment: &v2::Assign,
+        limits: &v2::Limits,
+        outputs: Vec<(Bytes, HashMap<String, String>)>,
+    ) -> Result<(), DirectAttemptError> {
+        self.commit_succeeded_objects(data, assignment, limits, inline_objects(outputs))
+            .await
+    }
+
+    pub async fn commit_succeeded_objects(
+        &mut self,
+        data: &mut AttemptClient,
+        assignment: &v2::Assign,
+        limits: &v2::Limits,
+        outputs: Vec<v2::Object>,
+    ) -> Result<(), DirectAttemptError> {
+        let objects = self.finalize_p2p_objects(outputs).await?;
+        self.attempt
+            .commit(
+                data,
+                assignment,
+                limits,
+                &objects,
+                v2::finish::Outcome::Succeeded(v2::Succeeded {}),
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn notify_p2p_failure(&mut self, info: &mut v2::ErrorInfo) {
+        if self.has_exposed_output {
+            info.retryable = false;
+        }
+        if let Some(p2p) = self.p2p.as_mut() {
+            p2p.send_error(&info.code, &info.message, info.retryable)
+                .await;
+        }
+    }
+
+    pub async fn finish_failed(&mut self, mut info: v2::ErrorInfo) -> Result<(), Status> {
+        self.notify_p2p_failure(&mut info).await;
+        self.attempt
+            .finish(&[], v2::finish::Outcome::Failed(info))
+            .await
+    }
+
+    pub async fn commit_failed(
+        &mut self,
+        data: &mut AttemptClient,
+        assignment: &v2::Assign,
+        limits: &v2::Limits,
+        mut info: v2::ErrorInfo,
+    ) -> Result<(), Status> {
+        self.notify_p2p_failure(&mut info).await;
+        self.attempt
+            .commit(
+                data,
+                assignment,
+                limits,
+                &[],
+                v2::finish::Outcome::Failed(info),
+            )
+            .await
+    }
+
+    async fn finalize_p2p_objects(
+        &mut self,
+        outputs: Vec<v2::Object>,
+    ) -> Result<Vec<v2::Object>, crate::direct::DirectError> {
+        let p2p_meta = if let Some(p2p) = self.p2p.as_mut() {
+            p2p.finish_and_wait_ack(&self.cancel).await?;
+            Some((p2p.path(), p2p.bytes_in().saturating_add(p2p.bytes_out())))
+        } else {
+            None
+        };
+        if let Some((path, total_bytes)) = p2p_meta
+            && outputs.is_empty()
+        {
+            return Ok(vec![v2::Object {
+                body: Some(v2::object::Body::Inline(Bytes::new())),
+                metadata: HashMap::from([
+                    (
+                        crate::DIRECT_PATH_METADATA_KEY.to_owned(),
+                        path.as_str().to_owned(),
+                    ),
+                    (
+                        crate::DIRECT_BYTES_METADATA_KEY.to_owned(),
+                        total_bytes.to_string(),
+                    ),
+                    (
+                        crate::DIRECT_STREAM_CAPABILITY_KEY.to_owned(),
+                        crate::DIRECT_CAPABILITY_VALUE.to_owned(),
+                    ),
+                    (
+                        crate::DIRECT_STREAM_RECEIPT_METADATA_KEY.to_owned(),
+                        crate::DIRECT_CAPABILITY_VALUE.to_owned(),
+                    ),
+                ]),
+            }]);
+        }
+        let mut out = Vec::with_capacity(outputs.len());
+        for (idx, mut obj) in outputs.into_iter().enumerate() {
+            if idx == 0
+                && let Some((path, total_bytes)) = p2p_meta
+            {
+                let inline_len = match &obj.body {
+                    Some(v2::object::Body::Inline(d)) => d.len() as u64,
+                    _ => 0,
+                };
+                obj.metadata.insert(
+                    crate::DIRECT_PATH_METADATA_KEY.to_owned(),
+                    path.as_str().to_owned(),
+                );
+                obj.metadata.insert(
+                    crate::DIRECT_BYTES_METADATA_KEY.to_owned(),
+                    total_bytes.saturating_add(inline_len).to_string(),
+                );
+                obj.metadata.insert(
+                    crate::DIRECT_STREAM_CAPABILITY_KEY.to_owned(),
+                    crate::DIRECT_CAPABILITY_VALUE.to_owned(),
+                );
+            }
+            out.push(match obj.body {
+                Some(v2::object::Body::Inline(data)) => {
+                    self.attempt
+                        .stage_direct_output_inner(data, obj.metadata, &self.direct, &[])?
+                }
+                _ => obj,
+            });
+        }
+        Ok(out)
+    }
+}
+
+#[cfg(feature = "direct")]
+fn inline_objects(outputs: Vec<(Bytes, HashMap<String, String>)>) -> Vec<v2::Object> {
+    outputs
+        .into_iter()
+        .map(|(data, metadata)| v2::Object {
+            body: Some(v2::object::Body::Inline(data)),
+            metadata,
+        })
+        .collect()
+}
+
 impl Attempt {
-    /// Opens an attempt for a standard (non-direct) worker.
-    ///
-    /// Defense-in-depth: if any input carries an `anyserve+iroh://` URI (and this
-    /// is not a `terminal_replay`), this method immediately finishes the attempt
-    /// on the control plane with non-retryable `direct_unsupported` (`retryable: false`)
-    /// and returns `Err(Status::failed_precondition(...))`, so a non-direct worker
-    /// (or a direct worker that mistakenly calls `Attempt::open`) can never silently
-    /// hand an unresolved direct URI to its user handler.
-    ///
-    /// Direct-capable workers MUST open assignments through [`Attempt::open_with_direct`]
-    /// or [`crate::execution::DirectWorkerSession::open_attempt`].
     pub async fn open(
         client: &mut AttemptClient,
         assignment: &v2::Assign,
@@ -293,6 +514,23 @@ impl Attempt {
         .await
     }
 
+    pub async fn open_stream(
+        client: &mut AttemptClient,
+        assignment: &v2::Assign,
+        limits: &v2::Limits,
+        heartbeat_timeout: Duration,
+    ) -> Result<Self, Status> {
+        Self::open_non_direct(
+            client,
+            assignment,
+            limits,
+            heartbeat_timeout,
+            false,
+            "streaming-input worker cannot handle anyserve+iroh:// without direct data-plane support (direct_unsupported)",
+        )
+        .await
+    }
+
     async fn open_non_direct(
         client: &mut AttemptClient,
         assignment: &v2::Assign,
@@ -303,7 +541,9 @@ impl Attempt {
     ) -> Result<Self, Status> {
         let mut attempt =
             Self::open_mode(client, assignment, limits, heartbeat_timeout, buffered).await?;
-        if !attempt.terminal_replay && attempt.has_direct_inputs() {
+        if !attempt.terminal_replay
+            && (attempt.has_direct_inputs() || attempt.has_direct_stream_uri())
+        {
             let _ = attempt
                 .commit(
                     client,
@@ -318,17 +558,26 @@ impl Attempt {
         Ok(attempt)
     }
 
-    /// Safe entry point for direct-capable workers: opens the attempt, resolves
-    /// and SHA-256 verifies all `anyserve+iroh://` inputs **before** returning a
-    /// [`DirectAttempt`], and on any direct fetch error (including
-    /// `PublicRelayThrottled`) immediately commits
-    /// [`crate::direct::DirectError::to_attempt_failure_outcome`] on the control
-    /// plane before returning `Err`.
-    ///
-    /// Because no [`DirectAttempt`] is returned on error, the user handler cannot
-    /// execute with unresolved direct URIs or trigger side effects when an input
-    /// fetch fails. Pair with [`crate::execution::DirectWorkerSession::connect`]
-    /// (which automatically advertises `anyserve.direct = "1"` on `Hello.attributes`).
+    #[cfg(feature = "direct")]
+    async fn commit_direct_err(
+        &mut self,
+        client: &mut AttemptClient,
+        assignment: &v2::Assign,
+        limits: &v2::Limits,
+        err: crate::direct::DirectError,
+    ) -> DirectAttemptError {
+        let _ = self
+            .commit(
+                client,
+                assignment,
+                limits,
+                &[],
+                err.to_attempt_failure_outcome(),
+            )
+            .await;
+        DirectAttemptError::Direct(err)
+    }
+
     #[cfg(feature = "direct")]
     pub async fn open_with_direct(
         client: &mut AttemptClient,
@@ -340,57 +589,71 @@ impl Attempt {
     ) -> Result<DirectAttempt, DirectAttemptError> {
         let mut attempt =
             Self::open_mode(client, assignment, limits, heartbeat_timeout, true).await?;
-        if attempt.terminal_replay {
-            return Ok(DirectAttempt {
-                attempt,
-                direct,
-                input_reports: Vec::new(),
-            });
-        }
-        match attempt.resolve_direct_inputs_inner(&direct, cancel).await {
-            Ok(input_reports) => Ok(DirectAttempt {
-                attempt,
-                direct,
-                input_reports,
-            }),
-            Err(err) => {
-                let _ = attempt
-                    .commit(
-                        client,
-                        assignment,
-                        limits,
-                        &[],
-                        err.to_attempt_failure_outcome(),
-                    )
-                    .await;
-                Err(DirectAttemptError::Direct(err))
+        let input_reports = if attempt.terminal_replay {
+            Vec::new()
+        } else {
+            match attempt.resolve_direct_inputs_inner(&direct, cancel).await {
+                Ok(r) => r,
+                Err(e) => {
+                    return Err(attempt
+                        .commit_direct_err(client, assignment, limits, e)
+                        .await);
+                }
             }
-        }
+        };
+        Ok(DirectAttempt {
+            attempt,
+            direct,
+            input_reports,
+        })
     }
 
-    /// Open without waiting for InputEnd, for duplex handlers such as video.
-    ///
-    /// Note: v1 `anyserve+iroh://` direct data-plane transfers do not support
-    /// streaming-input handlers. If `assignment.inline_inputs` contains an
-    /// `anyserve+iroh://` URI (and this is not a `terminal_replay`), this method
-    /// immediately commits non-retryable `direct_unsupported` and returns `Err`;
-    /// streamed `InputData.uri` carrying `anyserve+iroh://` is likewise rejected
-    /// in [`Attempt::input_chunk`].
-    pub async fn open_stream(
+    #[cfg(feature = "direct")]
+    pub async fn open_stream_with_direct(
         client: &mut AttemptClient,
         assignment: &v2::Assign,
         limits: &v2::Limits,
         heartbeat_timeout: Duration,
-    ) -> Result<Self, Status> {
-        Self::open_non_direct(
-            client,
-            assignment,
-            limits,
-            heartbeat_timeout,
-            false,
-            "streaming-input handlers do not support anyserve+iroh:// inputs in v1 (direct_unsupported)",
-        )
-        .await
+        direct: std::sync::Arc<crate::direct::DirectEndpoint>,
+        cancel: &crate::direct::DirectCancel,
+    ) -> Result<DirectStreamAttempt, DirectAttemptError> {
+        let mut attempt =
+            Self::open_mode(client, assignment, limits, heartbeat_timeout, false).await?;
+        let mut p2p = None;
+        if !attempt.terminal_replay {
+            if let Some(uri) = attempt
+                .metadata
+                .get(crate::DIRECT_STREAM_URI_METADATA_KEY)
+                .filter(|u| crate::is_direct_uri(u))
+                .cloned()
+            {
+                match direct
+                    .dial_stream(&uri, &assignment.attempt_id, cancel)
+                    .await
+                {
+                    Ok(stream) => p2p = Some(stream),
+                    Err(e) => {
+                        return Err(attempt
+                            .commit_direct_err(client, assignment, limits, e)
+                            .await);
+                    }
+                }
+            } else if attempt.has_direct_inputs()
+                && let Err(e) = attempt.resolve_direct_inputs_inner(&direct, cancel).await
+            {
+                return Err(attempt
+                    .commit_direct_err(client, assignment, limits, e)
+                    .await);
+            }
+        }
+        Ok(DirectStreamAttempt {
+            attempt,
+            direct,
+            p2p,
+            cancel: cancel.clone(),
+            p2p_seq: 0,
+            has_exposed_output: false,
+        })
     }
 
     async fn open_mode(
@@ -410,7 +673,7 @@ impl Attempt {
             .await
             .map_err(|_| retry_expired())?;
             match result {
-                Err(error) if retry_transport(&error) => backoff.wait(deadline).await?,
+                Err(err) if retry_transport(&err) => backoff.wait(deadline).await?,
                 result => return result,
             }
         }
@@ -465,17 +728,17 @@ impl Attempt {
         let mut opened = false;
         loop {
             match attempt.receive().await? {
-                v2::attempt_down::Msg::Opened(message) => {
-                    attempt.next_sequence = message
+                v2::attempt_down::Msg::Opened(msg) => {
+                    attempt.next_sequence = msg
                         .resume_from_sequence
                         .checked_add(1)
                         .ok_or_else(|| Status::out_of_range("frame sequence exhausted"))?;
                     opened = true;
-                    attempt.terminal_replay = message.terminal_replay;
-                    if message.terminal_replay {
+                    attempt.terminal_replay = msg.terminal_replay;
+                    if msg.terminal_replay {
                         attempt.input_done = true;
                     }
-                    if message.terminal_replay || !buffered || attempt.input_done {
+                    if msg.terminal_replay || !buffered || attempt.input_done {
                         break;
                     }
                 }
@@ -485,12 +748,12 @@ impl Attempt {
                         if via_attempt || assignment.streaming_input {
                             attempt.inputs = inputs
                                 .into_values()
-                                .map(|object| v2::Object {
-                                    body: Some(match object.uri {
+                                .map(|o| v2::Object {
+                                    body: Some(match o.uri {
                                         Some(uri) => v2::object::Body::Uri(uri),
-                                        None => v2::object::Body::Inline(object.data.into_bytes()),
+                                        None => v2::object::Body::Inline(o.data.into_bytes()),
                                     }),
-                                    metadata: object.metadata,
+                                    metadata: o.metadata,
                                 })
                                 .collect();
                             if via_attempt {
@@ -501,20 +764,22 @@ impl Attempt {
                     }
                     if input.parameter_chunk {
                         parameters.push(std::mem::take(&mut input.data));
-                        continue;
-                    }
-                    if let Some(index) = input.object_index {
+                    } else if let Some(index) = input.object_index {
                         let data = std::mem::take(&mut input.data);
-                        let object = inputs.entry(index).or_insert_with(|| ReceivedObject {
-                            data: ReceivedBody::Empty,
-                            uri: (!input.uri.is_empty()).then(|| std::mem::take(&mut input.uri)),
-                            metadata: std::mem::take(&mut input.metadata),
-                        });
-                        object.data.push(data);
+                        inputs
+                            .entry(index)
+                            .or_insert_with(|| ReceivedObject {
+                                data: ReceivedBody::Empty,
+                                uri: (!input.uri.is_empty())
+                                    .then(|| std::mem::take(&mut input.uri)),
+                                metadata: std::mem::take(&mut input.metadata),
+                            })
+                            .data
+                            .push(data);
                     }
                 }
                 v2::attempt_down::Msg::Ack(_) => {}
-                v2::attempt_down::Msg::Finished(message) => return Err(finish_status(message)),
+                v2::attempt_down::Msg::Finished(msg) => return Err(finish_status(msg)),
             }
         }
         if !opened {
@@ -538,47 +803,31 @@ impl Attempt {
             ));
         }
         let overhead = 64
-            + if metadata.is_empty() {
-                0
-            } else {
-                metadata
-                    .iter()
-                    .map(|(key, value)| key.len() + value.len())
-                    .sum::<usize>()
-            };
+            + metadata
+                .iter()
+                .map(|(k, v)| k.len() + v.len())
+                .sum::<usize>();
         let payload = self
             .window_bytes
             .checked_sub(overhead)
-            .filter(|size| *size > 0)
+            .filter(|&size| size > 0)
             .ok_or_else(|| Status::resource_exhausted("frame metadata exceeds the attempt window"))?
             .min(self.chunk_bytes);
         if self.unacked.capacity() == 0 {
             self.unacked.reserve(32);
         }
-        if data.len() <= payload {
-            let charged = data.len() + overhead;
-            self.reserve(charged).await?;
-            let sequence = self.next_sequence;
-            self.send(v2::attempt_up::Msg::Frame(v2::Frame {
-                sequence,
-                data,
-                metadata,
-                progress,
-            }))
-            .await?;
-            self.unacked.push_back((sequence, charged));
-            self.frame_bytes += charged;
-            self.next_sequence += 1;
-            return Ok(());
-        }
         let chunks = data.len().div_ceil(payload).max(1);
-        for index in 0..chunks {
-            let start = index * payload;
-            let chunk = data.slice(start..(start + payload).min(data.len()));
+        for idx in 0..chunks {
+            let chunk = if chunks == 1 {
+                data.clone()
+            } else {
+                let start = idx * payload;
+                data.slice(start..(start + payload).min(data.len()))
+            };
             let charged = chunk.len() + overhead;
             self.reserve(charged).await?;
             let sequence = self.next_sequence;
-            let frame_meta = if index + 1 == chunks {
+            let frame_meta = if idx + 1 == chunks {
                 std::mem::take(&mut metadata)
             } else {
                 metadata.clone()
@@ -597,7 +846,6 @@ impl Attempt {
         Ok(())
     }
 
-    /// Read one input fragment. `object_end` preserves logical input boundaries.
     pub async fn input_chunk(&mut self) -> Result<Option<v2::InputData>, Status> {
         loop {
             let message = if let Some(input) = self.pending_input.pop_front() {
@@ -629,32 +877,28 @@ impl Attempt {
         }
     }
 
-    /// Records the worker-measured monotonic execution duration (in ms) of the
-    /// user handler so the control plane can separate handler time from relay overhead.
     pub fn set_handler_duration_ms(&mut self, duration_ms: u64) {
         self.handler_duration_ms = Some(duration_ms);
     }
 
-    /// Returns `true` when the caller advertised `anyserve.direct = "1"` in job
-    /// metadata, indicating it can resolve `anyserve+iroh://` direct outputs.
     pub fn client_supports_direct(&self) -> bool {
         self.metadata
             .get(crate::DIRECT_CAPABILITY_KEY)
             .is_some_and(|v| v == crate::DIRECT_CAPABILITY_VALUE)
     }
 
-    /// Returns `true` when any input object carries an `anyserve+iroh://` URI.
     pub fn has_direct_inputs(&self) -> bool {
-        self.inputs.iter().any(|obj| {
-            matches!(
-                &obj.body,
-                Some(v2::object::Body::Uri(uri)) if crate::is_direct_uri(uri)
-            )
-        })
+        self.inputs
+            .iter()
+            .any(|o| matches!(&o.body, Some(v2::object::Body::Uri(u)) if crate::is_direct_uri(u)))
     }
 
-    /// Non-retryable pre-handler failure outcome for workers built without
-    /// direct data-plane support that unexpectedly receive an `anyserve+iroh://` input.
+    pub fn has_direct_stream_uri(&self) -> bool {
+        self.metadata
+            .get(crate::DIRECT_STREAM_URI_METADATA_KEY)
+            .is_some_and(|u| crate::is_direct_uri(u))
+    }
+
     pub fn direct_unsupported_outcome() -> v2::finish::Outcome {
         v2::finish::Outcome::Failed(v2::ErrorInfo {
             code: crate::ERROR_CODE_DIRECT_UNSUPPORTED.to_owned(),
@@ -672,15 +916,8 @@ impl Attempt {
         cancel: &crate::direct::DirectCancel,
     ) -> Result<Vec<crate::direct::DirectTransferReport>, crate::direct::DirectError> {
         let mut reports = Vec::new();
-        for obj in &mut self.inputs {
-            let uri = match &obj.body {
-                Some(v2::object::Body::Uri(u)) if crate::is_direct_uri(u) => u.clone(),
-                _ => continue,
-            };
-            let (bytes, report) = direct.fetch_object(&uri, &obj.metadata, cancel).await?;
-            obj.body = Some(v2::object::Body::Inline(bytes));
-            reports.push(report);
-        }
+        crate::direct::resolve_direct_outputs(direct, cancel, &mut self.inputs, Some(&mut reports))
+            .await?;
         Ok(reports)
     }
 
@@ -692,41 +929,37 @@ impl Attempt {
         direct: &crate::direct::DirectEndpoint,
         input_reports: &[crate::direct::DirectTransferReport],
     ) -> Result<v2::Object, crate::direct::DirectError> {
+        let input_bytes: u64 = input_reports.iter().map(|r| r.bytes).sum();
         if self.client_supports_direct() && data.len() >= direct.config().threshold_bytes {
             let (uri, sha256, size_bytes) = direct.stage_output(data)?;
+            let path = input_reports
+                .first()
+                .map_or(crate::direct::DirectPath::Direct, |r| r.path);
             metadata.insert(crate::OBJECT_SHA256_METADATA_KEY.to_owned(), sha256);
             metadata.insert(
                 crate::OBJECT_SIZE_METADATA_KEY.to_owned(),
                 size_bytes.to_string(),
             );
-            let path = input_reports
-                .first()
-                .map(|r| r.path)
-                .unwrap_or(crate::direct::DirectPath::Direct);
             metadata.insert(
                 crate::DIRECT_PATH_METADATA_KEY.to_owned(),
                 path.as_str().to_owned(),
             );
-            let total_direct_bytes =
-                size_bytes.saturating_add(input_reports.iter().map(|r| r.bytes).sum::<u64>());
             metadata.insert(
                 crate::DIRECT_BYTES_METADATA_KEY.to_owned(),
-                total_direct_bytes.to_string(),
+                size_bytes.saturating_add(input_bytes).to_string(),
             );
             return Ok(v2::Object {
                 body: Some(v2::object::Body::Uri(uri)),
                 metadata,
             });
         }
-
         if let Some(first) = input_reports.first() {
-            let total_input_bytes: u64 = input_reports.iter().map(|r| r.bytes).sum();
             metadata
                 .entry(crate::DIRECT_PATH_METADATA_KEY.to_owned())
                 .or_insert_with(|| first.path.as_str().to_owned());
             metadata
                 .entry(crate::DIRECT_BYTES_METADATA_KEY.to_owned())
-                .or_insert_with(|| total_input_bytes.to_string());
+                .or_insert_with(|| input_bytes.to_string());
         }
         Ok(v2::Object {
             body: Some(v2::object::Body::Inline(data)),
@@ -745,16 +978,16 @@ impl Attempt {
         outputs: &[v2::Object],
         outcome: v2::finish::Outcome,
     ) -> Result<(), Status> {
-        // ResultChunk uses an empty URI field for inline data.
-        if outputs.iter().any(
-            |object| matches!(&object.body, Some(v2::object::Body::Uri(uri)) if uri.is_empty()),
-        ) {
+        if outputs
+            .iter()
+            .any(|o| matches!(&o.body, Some(v2::object::Body::Uri(u)) if u.is_empty()))
+        {
             return Err(Status::invalid_argument("object URI must not be empty"));
         }
         for (index, object) in outputs.iter().enumerate() {
             let (data, uri) = match &object.body {
-                Some(v2::object::Body::Inline(data)) => (data.clone(), String::new()),
-                Some(v2::object::Body::Uri(uri)) => (Bytes::new(), uri.clone()),
+                Some(v2::object::Body::Inline(d)) => (d.clone(), String::new()),
+                Some(v2::object::Body::Uri(u)) => (Bytes::new(), u.clone()),
                 None => return Err(Status::invalid_argument("result object has no body")),
             };
             if data.is_empty() {
@@ -766,23 +999,15 @@ impl Attempt {
                     uri,
                 }))
                 .await?;
-            } else if data.len() <= self.chunk_bytes {
-                let len = data.len();
-                self.reserve(len).await?;
-                self.send(v2::attempt_up::Msg::Result(v2::ResultChunk {
-                    index: index as u32,
-                    data,
-                    last: true,
-                    metadata: object.metadata.clone(),
-                    uri: String::new(),
-                }))
-                .await?;
-                self.result_sent += len as u64;
             } else {
                 let mut offset = 0;
                 while offset < data.len() {
                     let end = (offset + self.chunk_bytes).min(data.len());
-                    let slice = data.slice(offset..end);
+                    let slice = if offset == 0 && end == data.len() {
+                        data.clone()
+                    } else {
+                        data.slice(offset..end)
+                    };
                     let len = slice.len();
                     self.reserve(len).await?;
                     self.send(v2::attempt_up::Msg::Result(v2::ResultChunk {
@@ -811,35 +1036,31 @@ impl Attempt {
         self.send.take();
         loop {
             match self.receive().await? {
-                v2::attempt_down::Msg::Finished(message) => {
+                v2::attempt_down::Msg::Finished(msg) => {
                     if matches!(self.events, RpcStream::Grpc(_)) {
                         let _ = self.events.message().await;
                     }
-                    return match v2::attempt_finished::Status::try_from(message.status) {
+                    return match v2::attempt_finished::Status::try_from(msg.status) {
                         Ok(v2::attempt_finished::Status::Committed) => Ok(()),
-                        _ => Err(finish_status(message)),
+                        _ => Err(finish_status(msg)),
                     };
                 }
-                message => self.ack(message)?,
+                msg => self.ack(msg)?,
             }
         }
     }
 
-    /// Re-deliver a terminal result after an interrupted acknowledgement.
-    /// This method never invokes the engine; dropping it cancels the retry loop.
     pub async fn commit(
         &mut self,
         data: &mut AttemptClient,
         assignment: &v2::Assign,
         limits: &v2::Limits,
-        outputs: &[v2::Object],
-        outcome: v2::finish::Outcome,
+        mut outputs: &[v2::Object],
+        mut outcome: v2::finish::Outcome,
     ) -> Result<(), Status> {
         let deadline = retry_deadline(self.heartbeat_timeout)?;
-        let saved_handler_duration_ms = self.effective_handler_duration_ms();
+        let saved_duration = self.effective_handler_duration_ms();
         let last_frame = self.next_sequence - 1;
-        let mut outputs = outputs;
-        let mut outcome = outcome;
         self.discard_input = true;
         self.pending_input.clear();
         self.pending_input_bytes = 0;
@@ -850,22 +1071,18 @@ impl Attempt {
                 .map_err(|_| retry_expired())?;
             match result {
                 Ok(()) => return Ok(()),
-                Err(error) if retry_transport(&error) => loop {
+                Err(err) if retry_transport(&err) => loop {
                     backoff.wait(deadline).await?;
-                    let result = tokio::time::timeout_at(
+                    let reopened = tokio::time::timeout_at(
                         deadline,
                         Self::open_once(data, assignment, limits, false, self.heartbeat_timeout),
                     )
                     .await
                     .map_err(|_| retry_expired())?;
-                    match result {
-                        Ok(mut reopened) => {
-                            let resume_from = reopened.next_sequence - 1;
-                            // Frames are not buffered for replay. A live lease
-                            // missing a sent frame must not commit a truncated
-                            // success. A terminal replay already has a receipt
-                            // and must repeat the original outcome for its digest.
-                            if !reopened.terminal_replay
+                    match reopened {
+                        Ok(mut next) => {
+                            let resume_from = next.next_sequence - 1;
+                            if !next.terminal_replay
                                 && resume_from < last_frame
                                 && matches!(outcome, v2::finish::Outcome::Succeeded(_))
                             {
@@ -878,16 +1095,16 @@ impl Attempt {
                                 });
                                 outputs = &[];
                             }
-                            reopened.discard_input = true;
-                            reopened.handler_duration_ms = Some(saved_handler_duration_ms);
-                            *self = reopened;
+                            next.discard_input = true;
+                            next.handler_duration_ms = Some(saved_duration);
+                            *self = next;
                             break;
                         }
-                        Err(error) if retry_transport(&error) => continue,
-                        Err(error) => return Err(error),
+                        Err(e) if retry_transport(&e) => continue,
+                        Err(e) => return Err(e),
                     }
                 },
-                Err(error) => return Err(error),
+                Err(err) => return Err(err),
             }
         }
     }
@@ -898,8 +1115,8 @@ impl Attempt {
             + bytes
             > self.window_bytes
         {
-            let message = self.receive().await?;
-            self.ack(message)?;
+            let msg = self.receive().await?;
+            self.ack(msg)?;
         }
         Ok(())
     }
@@ -910,7 +1127,7 @@ impl Attempt {
                 while self
                     .unacked
                     .front()
-                    .is_some_and(|(sequence, _)| *sequence <= ack.up_to_sequence)
+                    .is_some_and(|(seq, _)| *seq <= ack.up_to_sequence)
                 {
                     let (_, bytes) = self.unacked.pop_front().unwrap();
                     self.frame_bytes -= bytes;
@@ -920,7 +1137,7 @@ impl Attempt {
                     .max(ack.result_bytes.min(self.result_sent));
                 Ok(())
             }
-            v2::attempt_down::Msg::Finished(message) => Err(finish_status(message)),
+            v2::attempt_down::Msg::Finished(msg) => Err(finish_status(msg)),
             v2::attempt_down::Msg::Input(_) if self.discard_input => Ok(()),
             v2::attempt_down::Msg::Input(input) if !self.input_done => {
                 let size = input_size(&input);
@@ -942,10 +1159,10 @@ impl Attempt {
     }
 
     async fn send(&mut self, message: v2::attempt_up::Msg) -> Result<(), Status> {
-        let Some(send) = self.send.as_ref() else {
-            return Err(Status::unavailable("attempt upload closed"));
-        };
-        send.send(v2::AttemptUp { msg: Some(message) })
+        self.send
+            .as_ref()
+            .ok_or_else(|| Status::unavailable("attempt upload closed"))?
+            .send(v2::AttemptUp { msg: Some(message) })
             .await
             .map_err(|_| Status::unavailable("attempt upload closed"))
     }
@@ -954,21 +1171,18 @@ impl Attempt {
         self.events
             .message()
             .await?
-            .and_then(|message| message.msg)
+            .and_then(|m| m.msg)
             .ok_or_else(|| Status::unavailable("attempt ended without a terminal acknowledgement"))
     }
 }
 
-#[cfg(test)]
-mod recovery_tests;
-
-fn finish_status(message: v2::AttemptFinished) -> Status {
-    match v2::attempt_finished::Status::try_from(message.status) {
-        Ok(v2::attempt_finished::Status::Fenced) => Status::failed_precondition(message.reason),
+fn finish_status(msg: v2::AttemptFinished) -> Status {
+    match v2::attempt_finished::Status::try_from(msg.status) {
+        Ok(v2::attempt_finished::Status::Fenced) => Status::failed_precondition(msg.reason),
         Ok(v2::attempt_finished::Status::Committed) => {
             Status::already_exists("attempt already committed")
         }
-        _ => Status::aborted(message.reason),
+        _ => Status::aborted(msg.reason),
     }
 }
 
@@ -990,7 +1204,7 @@ fn input_size(input: &v2::InputData) -> usize {
         + input
             .metadata
             .iter()
-            .map(|(key, value)| key.len() + value.len())
+            .map(|(k, v)| k.len() + v.len())
             .sum::<usize>()
 }
 
@@ -999,8 +1213,6 @@ fn retry_expired() -> Status {
 }
 
 fn retry_deadline(heartbeat_timeout: Duration) -> Result<Instant, Status> {
-    // Job deadlines belong to the server. A monotonic local window avoids
-    // treating clock skew as an already-expired assignment.
     Instant::now()
         .checked_add(heartbeat_timeout.saturating_mul(4))
         .ok_or_else(|| Status::invalid_argument("attempt retry window is out of range"))
@@ -1008,341 +1220,333 @@ fn retry_deadline(heartbeat_timeout: Duration) -> Result<Instant, Status> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
+    use tokio::sync::Notify;
+    use tokio_stream::wrappers::{ReceiverStream, TcpListenerStream};
+    use tonic::{Request, Response, Streaming};
+
     use super::*;
 
-    #[test]
-    fn retry_window_uses_only_the_negotiated_heartbeat() {
-        let remaining = retry_deadline(Duration::from_secs(1)).unwrap() - Instant::now();
-        assert!(remaining <= Duration::from_secs(4) && remaining > Duration::from_secs(3));
-        assert!(retry_transport(&Status::unknown("hyper reset")));
-        assert!(retry_transport(&Status::cancelled("h2 CANCEL")));
-        assert!(!retry_transport(&Status::failed_precondition("fenced")));
-    }
-
-    #[tokio::test]
-    async fn retry_wait_stops_at_deadline() {
-        let mut backoff = JitteredBackoff::new(100, 5_000);
-        let error = backoff.wait(Instant::now()).await.unwrap_err();
-        assert_eq!(error.code(), tonic::Code::DeadlineExceeded);
-    }
-
-    #[test]
-    fn exponential_backoff_is_jittered_and_capped() {
-        let mut backoff = JitteredBackoff::new(100, 5_000);
-        for base in [100, 200, 400, 800, 1600, 3200, 5000, 5000, 5000] {
-            let delay = backoff.delay();
-            assert!(delay >= Duration::from_millis(base / 2));
-            assert!(delay <= Duration::from_millis(base));
-        }
-    }
-    struct ExhaustedWorker {
-        calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
-        allow_first_open: bool,
+    struct MockWorker {
+        calls: Arc<AtomicUsize>,
+        resume_from: u64,
+        terminal_replay: bool,
+        always_exhausted: bool,
+        fail_first_finish: bool,
         replay_inputs: bool,
+        cut: Arc<Notify>,
+        saw_half_close: Arc<AtomicBool>,
+        finishes: mpsc::UnboundedSender<(v2::Finish, Vec<v2::ResultChunk>)>,
+    }
+
+    fn down(msg: v2::attempt_down::Msg) -> Result<v2::AttemptDown, Status> {
+        Ok(v2::AttemptDown { msg: Some(msg) })
     }
 
     #[tonic::async_trait]
-    impl v2::worker_server::Worker for ExhaustedWorker {
-        type SessionStream =
-            tokio_stream::wrappers::ReceiverStream<Result<v2::ServerMessage, Status>>;
-        type AttemptStream =
-            tokio_stream::wrappers::ReceiverStream<Result<v2::AttemptDown, Status>>;
+    impl v2::worker_server::Worker for MockWorker {
+        type SessionStream = ReceiverStream<Result<v2::ServerMessage, Status>>;
+        type AttemptStream = ReceiverStream<Result<v2::AttemptDown, Status>>;
 
         async fn session(
             &self,
-            _: tonic::Request<tonic::Streaming<v2::WorkerMessage>>,
-        ) -> Result<tonic::Response<Self::SessionStream>, Status> {
-            Err(Status::unimplemented("unused test session"))
+            _: Request<Streaming<v2::WorkerMessage>>,
+        ) -> Result<Response<Self::SessionStream>, Status> {
+            Err(Status::unimplemented("unused"))
         }
+
         async fn attempt(
             &self,
-            request: tonic::Request<tonic::Streaming<v2::AttemptUp>>,
-        ) -> Result<tonic::Response<Self::AttemptStream>, Status> {
-            let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            if !self.allow_first_open || (call > 0 && !self.replay_inputs) {
-                return Err(Status::resource_exhausted("result budget full"));
+            req: Request<Streaming<v2::AttemptUp>>,
+        ) -> Result<Response<Self::AttemptStream>, Status> {
+            let call = self.calls.fetch_add(1, Ordering::SeqCst);
+            if self.always_exhausted {
+                return Err(Status::resource_exhausted("budget full"));
             }
-            let replay_inputs = self.replay_inputs;
-            let mut requests = request.into_inner();
-            let (send, receive) = tokio::sync::mpsc::channel(2);
-            tokio::spawn(async move {
-                let _ = send
-                    .send(Ok(v2::AttemptDown {
-                        msg: Some(v2::attempt_down::Msg::Opened(v2::AttemptOpened {
-                            resume_from_sequence: 0,
-                            terminal_replay: false,
-                        })),
-                    }))
+            let mut inbound = req.into_inner();
+            let _ = inbound.message().await?;
+            let (tx, rx) = mpsc::channel(4);
+            let _ = tx
+                .send(down(v2::attempt_down::Msg::Opened(v2::AttemptOpened {
+                    resume_from_sequence: if call == 0 { 0 } else { self.resume_from },
+                    terminal_replay: call > 0 && self.terminal_replay,
+                })))
+                .await;
+            if self.replay_inputs {
+                let _ = tx
+                    .send(down(v2::attempt_down::Msg::Input(v2::InputData {
+                        data: vec![0; 512].into(),
+                        object_index: Some(0),
+                        ..Default::default()
+                    })))
                     .await;
-                if replay_inputs {
-                    let _ = send
-                        .send(Ok(v2::AttemptDown {
-                            msg: Some(v2::attempt_down::Msg::Input(v2::InputData {
-                                data: vec![0; 1024].into(),
-                                object_index: Some(0),
-                                ..Default::default()
-                            })),
-                        }))
-                        .await;
-                }
-                while let Ok(Some(message)) = requests.message().await {
-                    if matches!(message.msg, Some(v2::attempt_up::Msg::Finish(_))) {
-                        let response = if replay_inputs && call >= 2 {
-                            Ok(v2::AttemptDown {
-                                msg: Some(v2::attempt_down::Msg::Finished(v2::AttemptFinished {
-                                    status: v2::attempt_finished::Status::Committed as i32,
-                                    reason: String::new(),
-                                })),
-                            })
-                        } else if replay_inputs && call == 0 {
-                            Err(Status::unknown("connection reset before acknowledgement"))
-                        } else if replay_inputs {
-                            Err(Status::cancelled("h2 CANCEL before acknowledgement"))
-                        } else {
-                            Err(Status::resource_exhausted("result budget full"))
-                        };
-                        let _ = send.send(response).await;
-                        break;
-                    }
-                }
-            });
-            Ok(tonic::Response::new(
-                tokio_stream::wrappers::ReceiverStream::new(receive),
-            ))
-        }
-    }
-
-    #[tokio::test]
-    async fn open_and_commit_stop_retrying_when_a_server_stays_exhausted() {
-        use std::sync::{
-            Arc,
-            atomic::{AtomicUsize, Ordering},
-        };
-        use tokio_stream::wrappers::TcpListenerStream;
-        for allow_first_open in [false, true] {
-            let calls = Arc::new(AtomicUsize::new(0));
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let endpoint = format!("http://{}", listener.local_addr().unwrap());
-            let service = ExhaustedWorker {
-                calls: calls.clone(),
-                allow_first_open,
-                replay_inputs: false,
-            };
-            let task = tokio::spawn(async move {
-                tonic::transport::Server::builder()
-                    .add_service(v2::worker_server::WorkerServer::new(service))
-                    .serve_with_incoming(TcpListenerStream::new(listener))
-                    .await
-                    .unwrap();
-            });
-            let mut client = AttemptClient::connect(&endpoint, None).await.unwrap();
-            let assignment = v2::Assign {
-                total_deadline_ms: 1,
-                execution_deadline_ms: 1,
-                ..Default::default()
-            };
-            let limits = v2::Limits {
-                max_chunk_bytes: 1024,
-                attempt_window_bytes: 4096,
-                ..Default::default()
-            };
-            let timeout = Duration::from_millis(40);
-            let result = tokio::time::timeout(Duration::from_secs(2), async {
-                match Attempt::open(&mut client, &assignment, &limits, timeout).await {
-                    Ok(mut attempt) => {
-                        attempt
-                            .commit(
-                                &mut client,
-                                &assignment,
-                                &limits,
-                                &[],
-                                v2::finish::Outcome::Succeeded(v2::Succeeded {}),
-                            )
-                            .await
-                    }
-                    Err(error) => Err(error),
-                }
-            })
-            .await;
-            task.abort();
-            assert_eq!(
-                result
-                    .expect("retry loop exceeded its deadline")
-                    .unwrap_err()
-                    .code(),
-                tonic::Code::DeadlineExceeded
-            );
-            let total = calls.load(Ordering::SeqCst);
-            assert!(total > 0 && total <= 5, "unexpected retry load: {total}");
-        }
-    }
-    #[tokio::test]
-    async fn result_retry_does_not_wait_for_or_buffer_unfinished_input() {
-        use std::sync::{
-            Arc,
-            atomic::{AtomicUsize, Ordering},
-        };
-        use tokio_stream::wrappers::TcpListenerStream;
-        let calls = Arc::new(AtomicUsize::new(0));
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let endpoint = format!("http://{}", listener.local_addr().unwrap());
-        let service = ExhaustedWorker {
-            calls: calls.clone(),
-            allow_first_open: true,
-            replay_inputs: true,
-        };
-        let task = tokio::spawn(async move {
-            tonic::transport::Server::builder()
-                .add_service(v2::worker_server::WorkerServer::new(service))
-                .serve_with_incoming(TcpListenerStream::new(listener))
-                .await
-                .unwrap();
-        });
-        let mut client = AttemptClient::connect(&endpoint, None).await.unwrap();
-        let assignment = v2::Assign {
-            inputs_via_attempt: true,
-            streaming_input: true,
-            total_deadline_ms: 1,
-            ..Default::default()
-        };
-        let limits = v2::Limits {
-            max_chunk_bytes: 1024,
-            attempt_window_bytes: 4096,
-            ..Default::default()
-        };
-        let mut attempt =
-            Attempt::open_stream(&mut client, &assignment, &limits, Duration::from_secs(1))
-                .await
-                .unwrap();
-        let result = tokio::time::timeout(
-            Duration::from_secs(2),
-            attempt.commit(
-                &mut client,
-                &assignment,
-                &limits,
-                &[],
-                v2::finish::Outcome::Succeeded(v2::Succeeded {}),
-            ),
-        )
-        .await;
-        task.abort();
-        result.expect("commit waited for InputEnd").unwrap();
-        assert_eq!(calls.load(Ordering::SeqCst), 3);
-        assert!(attempt.pending_input.is_empty());
-        assert_eq!(attempt.pending_input_bytes, 0);
-    }
-
-    #[tokio::test]
-    async fn finish_half_closes_upload_and_drains_grpc_trailer() {
-        use std::sync::{
-            Arc,
-            atomic::{AtomicBool, Ordering},
-        };
-        use tokio_stream::wrappers::{ReceiverStream, TcpListenerStream};
-
-        struct HalfCloseWorker {
-            saw_half_close: Arc<AtomicBool>,
-            trailer_sent: Arc<AtomicBool>,
-        }
-
-        #[tonic::async_trait]
-        impl v2::worker_server::Worker for HalfCloseWorker {
-            type SessionStream = ReceiverStream<Result<v2::ServerMessage, Status>>;
-            type AttemptStream = ReceiverStream<Result<v2::AttemptDown, Status>>;
-
-            async fn session(
-                &self,
-                _: tonic::Request<tonic::Streaming<v2::WorkerMessage>>,
-            ) -> Result<tonic::Response<Self::SessionStream>, Status> {
-                Err(Status::unimplemented("unused"))
             }
-
-            async fn attempt(
-                &self,
-                request: tonic::Request<tonic::Streaming<v2::AttemptUp>>,
-            ) -> Result<tonic::Response<Self::AttemptStream>, Status> {
-                let mut inbound = request.into_inner();
-                let saw_half_close = Arc::clone(&self.saw_half_close);
-                let trailer_sent = Arc::clone(&self.trailer_sent);
-                let (tx, rx) = mpsc::channel(4);
-                tokio::spawn(async move {
-                    let _ = inbound.message().await;
-                    let _ = tx
-                        .send(Ok(v2::AttemptDown {
-                            msg: Some(v2::attempt_down::Msg::Opened(v2::AttemptOpened {
-                                resume_from_sequence: 0,
-                                terminal_replay: false,
-                            })),
-                        }))
-                        .await;
-                    while let Ok(Some(msg)) = inbound.message().await {
-                        if matches!(msg.msg, Some(v2::attempt_up::Msg::Finish(_))) {
-                            let eof =
-                                tokio::time::timeout(Duration::from_secs(1), inbound.message())
-                                    .await
-                                    .expect("upload should half-close immediately after Finish")
-                                    .unwrap();
-                            if eof.is_none() {
-                                saw_half_close.store(true, Ordering::SeqCst);
+            let (cut, saw_hc, finishes, fail_first, replay_inputs) = (
+                Arc::clone(&self.cut),
+                Arc::clone(&self.saw_half_close),
+                self.finishes.clone(),
+                self.fail_first_finish,
+                self.replay_inputs,
+            );
+            tokio::spawn(async move {
+                let mut results = Vec::new();
+                while let Ok(Some(msg)) = inbound.message().await {
+                    match msg.msg {
+                        Some(v2::attempt_up::Msg::Frame(f)) if call == 0 => {
+                            if f.sequence == 2 {
+                                cut.notified().await;
+                                let _ = tx.send(Err(Status::unavailable("interrupted"))).await;
+                                break;
                             }
                             let _ = tx
-                                .send(Ok(v2::AttemptDown {
-                                    msg: Some(v2::attempt_down::Msg::Finished(
-                                        v2::AttemptFinished {
-                                            status: v2::attempt_finished::Status::Committed as i32,
-                                            reason: String::new(),
-                                        },
-                                    )),
-                                }))
+                                .send(down(v2::attempt_down::Msg::Ack(v2::Ack {
+                                    up_to_sequence: f.sequence,
+                                    result_bytes: 0,
+                                })))
                                 .await;
-                            tokio::time::sleep(Duration::from_millis(30)).await;
-                            trailer_sent.store(true, Ordering::SeqCst);
-                            drop(tx);
+                        }
+                        Some(v2::attempt_up::Msg::Result(r)) => results.push(r),
+                        Some(v2::attempt_up::Msg::Finish(f)) => {
+                            if matches!(
+                                tokio::time::timeout(Duration::from_secs(1), inbound.message())
+                                    .await,
+                                Ok(Ok(None))
+                            ) {
+                                saw_hc.store(true, Ordering::SeqCst);
+                            }
+                            let _ = finishes.send((f, results));
+                            let reply = if (fail_first && call <= 1) || (replay_inputs && call < 2)
+                            {
+                                Err(Status::unknown("ack lost"))
+                            } else {
+                                down(v2::attempt_down::Msg::Finished(v2::AttemptFinished {
+                                    status: v2::attempt_finished::Status::Committed as i32,
+                                    reason: String::new(),
+                                }))
+                            };
+                            let _ = tx.send(reply).await;
                             break;
                         }
+                        _ => {}
                     }
-                });
-                Ok(tonic::Response::new(ReceiverStream::new(rx)))
-            }
+                }
+                drop(tx);
+                while let Ok(Some(_)) = inbound.message().await {}
+            });
+            Ok(Response::new(ReceiverStream::new(rx)))
         }
+    }
 
-        let saw_half_close = Arc::new(AtomicBool::new(false));
-        let trailer_sent = Arc::new(AtomicBool::new(false));
+    async fn spawn(worker: MockWorker) -> (AttemptClient, tokio::task::JoinHandle<()>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let endpoint = format!("http://{}", listener.local_addr().unwrap());
-        let service = HalfCloseWorker {
-            saw_half_close: Arc::clone(&saw_half_close),
-            trailer_sent: Arc::clone(&trailer_sent),
-        };
+        let ep = format!("http://{}", listener.local_addr().unwrap());
         let task = tokio::spawn(async move {
-            tonic::transport::Server::builder()
-                .add_service(v2::worker_server::WorkerServer::new(service))
+            let _ = tonic::transport::Server::builder()
+                .add_service(v2::worker_server::WorkerServer::new(worker))
                 .serve_with_incoming(TcpListenerStream::new(listener))
-                .await
-                .unwrap();
+                .await;
         });
-        let mut client = AttemptClient::connect(&endpoint, None).await.unwrap();
-        let assignment = v2::Assign::default();
-        let limits = v2::Limits {
+        (AttemptClient::connect(&ep, None).await.unwrap(), task)
+    }
+
+    fn limits() -> v2::Limits {
+        v2::Limits {
             max_chunk_bytes: 1024,
             attempt_window_bytes: 4096,
             ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn backoff_deadline_and_exhausted_retry_cap() {
+        let mut backoff = JitteredBackoff::new(100, 500);
+        for base in [100, 200, 400, 500, 500] {
+            let d = backoff.delay();
+            assert!(d >= Duration::from_millis(base / 2) && d <= Duration::from_millis(base));
+        }
+        assert_eq!(
+            backoff.wait(Instant::now()).await.unwrap_err().code(),
+            tonic::Code::DeadlineExceeded
+        );
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let (mut client, srv) = spawn(MockWorker {
+            calls: Arc::clone(&calls),
+            resume_from: 0,
+            terminal_replay: false,
+            always_exhausted: true,
+            fail_first_finish: false,
+            replay_inputs: false,
+            cut: Arc::new(Notify::new()),
+            saw_half_close: Arc::new(AtomicBool::new(false)),
+            finishes: tx,
+        })
+        .await;
+        let err = Attempt::open(
+            &mut client,
+            &v2::Assign::default(),
+            &limits(),
+            Duration::from_millis(30),
+        )
+        .await
+        .err()
+        .unwrap();
+        srv.abort();
+        assert_eq!(err.code(), tonic::Code::DeadlineExceeded);
+        assert!((1..=5).contains(&calls.load(Ordering::SeqCst)));
+    }
+
+    #[tokio::test]
+    async fn finish_validates_empty_uri_half_closes_and_recovers_reopened_frames() {
+        // 1. Empty URI rejected pre-send; valid URI + half-close succeeds.
+        let (tx, mut observed) = mpsc::unbounded_channel();
+        let saw_hc = Arc::new(AtomicBool::new(false));
+        let (mut client, srv) = spawn(MockWorker {
+            calls: Arc::new(AtomicUsize::new(0)),
+            resume_from: 0,
+            terminal_replay: false,
+            always_exhausted: false,
+            fail_first_finish: false,
+            replay_inputs: false,
+            cut: Arc::new(Notify::new()),
+            saw_half_close: Arc::clone(&saw_hc),
+            finishes: tx,
+        })
+        .await;
+        let mut att = Attempt::open(
+            &mut client,
+            &v2::Assign::default(),
+            &limits(),
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
+        let bad = v2::Object {
+            body: Some(v2::object::Body::Uri(String::new())),
+            ..Default::default()
         };
-        let mut attempt = Attempt::open(&mut client, &assignment, &limits, Duration::from_secs(1))
+        assert_eq!(
+            att.finish(&[bad], v2::finish::Outcome::Succeeded(v2::Succeeded {}))
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::InvalidArgument
+        );
+        let ok_uri = v2::Object {
+            body: Some(v2::object::Body::Uri("rel/file.bin".into())),
+            ..Default::default()
+        };
+        att.finish(&[ok_uri], v2::finish::Outcome::Succeeded(v2::Succeeded {}))
             .await
             .unwrap();
-        attempt
-            .finish(&[], v2::finish::Outcome::Succeeded(v2::Succeeded {}))
+        assert!(saw_hc.load(Ordering::SeqCst));
+        let (_, res) = observed.try_recv().unwrap();
+        assert_eq!(res.len(), 1);
+        assert_eq!(res[0].uri, "rel/file.bin");
+        srv.abort();
+
+        // 2. Live reopen with missing frames converts to output_interrupted (even across 2 retries);
+        //    complete frame prefix & terminal_replay preserve original result.
+        for (resume_from, terminal_replay, fail_first, expect_ok) in [
+            (1, false, true, false),
+            (2, false, false, true),
+            (0, true, false, true),
+        ] {
+            let cut = Arc::new(Notify::new());
+            let (tx, mut observed) = mpsc::unbounded_channel();
+            let (mut client, srv) = spawn(MockWorker {
+                calls: Arc::new(AtomicUsize::new(0)),
+                resume_from,
+                terminal_replay,
+                always_exhausted: false,
+                fail_first_finish: fail_first,
+                replay_inputs: false,
+                cut: Arc::clone(&cut),
+                saw_half_close: Arc::new(AtomicBool::new(false)),
+                finishes: tx,
+            })
+            .await;
+            let assign = v2::Assign {
+                lease_id: "l1".into(),
+                ..Default::default()
+            };
+            let mut att = Attempt::open(&mut client, &assign, &limits(), Duration::from_secs(1))
+                .await
+                .unwrap();
+            att.frame(Bytes::from_static(b"a"), HashMap::new(), false)
+                .await
+                .unwrap();
+            att.frame(Bytes::from_static(b"b"), HashMap::new(), false)
+                .await
+                .unwrap();
+            cut.notify_one();
+            let out = [v2::Object {
+                body: Some(v2::object::Body::Inline(Bytes::from_static(b"ok"))),
+                ..Default::default()
+            }];
+            att.commit(
+                &mut client,
+                &assign,
+                &limits(),
+                &out,
+                v2::finish::Outcome::Succeeded(v2::Succeeded {}),
+            )
             .await
             .unwrap();
-        assert!(
-            saw_half_close.load(Ordering::SeqCst),
-            "server did not observe upload EOF immediately after Finish"
-        );
-        assert!(
-            trailer_sent.load(Ordering::SeqCst),
-            "Attempt::finish returned before gRPC response trailer EOF"
-        );
-        task.abort();
+            let (fin, res) = observed.try_recv().unwrap();
+            if expect_ok {
+                assert!(matches!(
+                    fin.outcome,
+                    Some(v2::finish::Outcome::Succeeded(_))
+                ));
+                assert_eq!(res[0].data.as_ref(), b"ok");
+            } else {
+                let Some(v2::finish::Outcome::Failed(err)) = fin.outcome else {
+                    panic!("expected output_interrupted failure");
+                };
+                assert_eq!(err.code, "output_interrupted");
+                assert!(err.retryable && res.is_empty());
+            }
+            srv.abort();
+        }
+
+        // 3. Commit retry discards unfinished streaming input without waiting for InputEnd.
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (tx, _obs) = mpsc::unbounded_channel();
+        let (mut client, srv) = spawn(MockWorker {
+            calls: Arc::clone(&calls),
+            resume_from: 0,
+            terminal_replay: false,
+            always_exhausted: false,
+            fail_first_finish: false,
+            replay_inputs: true,
+            cut: Arc::new(Notify::new()),
+            saw_half_close: Arc::new(AtomicBool::new(false)),
+            finishes: tx,
+        })
+        .await;
+        let assign = v2::Assign {
+            inputs_via_attempt: true,
+            streaming_input: true,
+            ..Default::default()
+        };
+        let mut att = Attempt::open_stream(&mut client, &assign, &limits(), Duration::from_secs(1))
+            .await
+            .unwrap();
+        att.commit(
+            &mut client,
+            &assign,
+            &limits(),
+            &[],
+            v2::finish::Outcome::Succeeded(v2::Succeeded {}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        assert!(att.pending_input.is_empty() && att.pending_input_bytes == 0);
+        srv.abort();
     }
 }

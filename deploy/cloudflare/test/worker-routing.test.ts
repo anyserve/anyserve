@@ -191,6 +191,9 @@ describe("Worker routing, JournalGateway, and AnyserveControlPlaneDO", () => {
     } = await import("../src/index");
     expect(ContainerProxy).toBeDefined();
     expect(AnyserveNativeDO).toBeDefined();
+    for (const method of ["fetch", "webSocketMessage", "webSocketClose", "webSocketError", "alarm"] as const) {
+      expect(typeof AnyserveNativeDO.prototype[method]).toBe("function");
+    }
 
     const db = new DatabaseSync(":memory:");
     const { storage: sqlStorage } = createNodeSqliteStorage(db, {

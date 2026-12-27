@@ -414,11 +414,6 @@ pub(super) async fn run(
         .map(|row| row.latency_ms)
         .collect();
     latencies.sort_by(f64::total_cmp);
-    let percentile = |q: f64| {
-        latencies
-            .get(((q * latencies.len() as f64).ceil() as usize).saturating_sub(1))
-            .copied()
-    };
     let errors = attempts
         .iter()
         .filter(|row| row.measured && row.error.is_some())
@@ -465,7 +460,10 @@ pub(super) async fn run(
     let serde_json::Value::Object(results) = json!({
         "requests": latencies.len(), "errors": errors, "warmup_errors": warmup_errors, "first_error": first_error,
         "submit_ack_rps": if measured_seconds > 0.0 { latencies.len() as f64 / measured_seconds } else { 0.0 },
-        "p50_ms": percentile(0.5), "p95_ms": percentile(0.95), "p99_ms": percentile(0.99), "max_ms": latencies.last(),
+        "p50_ms": client::percentile(&latencies, 0.5),
+        "p95_ms": client::percentile(&latencies, 0.95),
+        "p99_ms": client::percentile(&latencies, 0.99),
+        "max_ms": latencies.last(),
         "latency_samples_ms": latencies, "submit_attempts": attempts.len(), "submit_acks": submit_acks,
         "warmup_requests": submit_acks - latencies.len(), "submit_errors_by_code": errors_by_code,
         "drain_started_unix_s": unix(submitted), "drain_finished_unix_s": unix(finished),

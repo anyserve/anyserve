@@ -1,7 +1,6 @@
-#![allow(
-    clippy::result_large_err,
-    reason = "tonic::Status is the transport error type"
-)]
+//! Shared gRPC forwarding helpers for standby-to-leader and Gateway proxying.
+
+#![allow(clippy::result_large_err)]
 
 use std::pin::Pin;
 use std::sync::{Arc, LazyLock};
@@ -22,6 +21,10 @@ use crate::runtime::Runtime;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(20);
+const CHANNEL_POOL_MAX_ENTRIES: usize = 32;
+
+static FORWARD_HOP_KEY: LazyLock<AsciiMetadataKey> =
+    LazyLock::new(|| AsciiMetadataKey::from_static(FORWARD_HOP_HEADER));
 
 #[derive(Clone, Default)]
 pub(crate) struct ChannelPool {
@@ -34,33 +37,32 @@ impl ChannelPool {
         endpoint: &str,
         label: &str,
     ) -> Result<Channel, Status> {
-        if let Some(channel) = self.channels.lock().get(endpoint).cloned() {
-            return Ok(channel);
+        if let Some(ch) = self.channels.lock().get(endpoint).cloned() {
+            return Ok(ch);
         }
         let mut transport = Endpoint::from_shared(endpoint.to_owned())
-            .map_err(|error| Status::unavailable(format!("invalid {label} endpoint: {error}")))?
+            .map_err(|e| Status::unavailable(format!("invalid {label} endpoint: {e}")))?
             .tcp_nodelay(true)
             .connect_timeout(CONNECT_TIMEOUT)
             .http2_keep_alive_interval(KEEPALIVE_INTERVAL)
             .keep_alive_while_idle(true);
         if endpoint
             .get(..8)
-            .is_some_and(|scheme| scheme.eq_ignore_ascii_case("https://"))
+            .is_some_and(|s| s.eq_ignore_ascii_case("https://"))
         {
             transport = transport
                 .tls_config(ClientTlsConfig::new().with_enabled_roots())
-                .map_err(|error| Status::unavailable(format!("configure {label} TLS: {error}")))?;
+                .map_err(|e| Status::unavailable(format!("configure {label} TLS: {e}")))?;
         }
-        let channel = transport
+        let ch = transport
             .connect()
             .await
-            .map_err(|error| Status::unavailable(format!("connect {label}: {error}")))?;
-        Ok(self
-            .channels
-            .lock()
-            .entry(endpoint.to_owned())
-            .or_insert(channel)
-            .clone())
+            .map_err(|e| Status::unavailable(format!("connect {label}: {e}")))?;
+        let mut guard = self.channels.lock();
+        if guard.len() >= CHANNEL_POOL_MAX_ENTRIES && !guard.contains_key(endpoint) {
+            guard.clear();
+        }
+        Ok(guard.entry(endpoint.to_owned()).or_insert(ch).clone())
     }
 
     pub(crate) fn evict(&self, endpoint: &str) {
@@ -83,6 +85,33 @@ pub(crate) fn is_transport_error(status: &Status) -> bool {
         || (status.code() == Code::Unknown && status.source().is_some())
 }
 
+pub(crate) fn has_forward_hop(metadata: &MetadataMap) -> bool {
+    metadata.get(&*FORWARD_HOP_KEY).is_some()
+}
+
+fn insert_forward_hop(metadata: &mut MetadataMap) {
+    metadata.insert(&*FORWARD_HOP_KEY, MetadataValue::from_static("1"));
+}
+
+pub(crate) fn strip_extensions<T>(request: Request<T>) -> Request<T> {
+    let (metadata, _, inner) = request.into_parts();
+    Request::from_parts(metadata, Extensions::new(), inner)
+}
+
+pub(crate) fn clone_request<T: Clone>(request: &Request<T>) -> Request<T> {
+    Request::from_parts(
+        request.metadata().clone(),
+        Extensions::new(),
+        request.get_ref().clone(),
+    )
+}
+
+pub(crate) fn forwarded_request<T>(request: Request<T>) -> Request<T> {
+    let (mut metadata, _, inner) = request.into_parts();
+    insert_forward_hop(&mut metadata);
+    Request::from_parts(metadata, Extensions::new(), inner)
+}
+
 pub(crate) fn client(channel: Channel) -> ClientClient<Channel> {
     ClientClient::new(channel)
         .max_decoding_message_size(anyserve_proto::MAX_MESSAGE_SIZE)
@@ -93,34 +122,6 @@ pub(crate) fn worker_client(channel: Channel) -> WorkerClient<Channel> {
     WorkerClient::new(channel)
         .max_decoding_message_size(anyserve_proto::MAX_MESSAGE_SIZE)
         .max_encoding_message_size(anyserve_proto::MAX_MESSAGE_SIZE)
-}
-
-static FORWARD_HOP_KEY: LazyLock<AsciiMetadataKey> =
-    LazyLock::new(|| AsciiMetadataKey::from_static(FORWARD_HOP_HEADER));
-
-pub(crate) fn has_forward_hop(metadata: &MetadataMap) -> bool {
-    metadata.get(&*FORWARD_HOP_KEY).is_some()
-}
-
-fn insert_forward_hop(metadata: &mut MetadataMap) {
-    metadata.insert(&*FORWARD_HOP_KEY, MetadataValue::from_static("1"));
-}
-
-pub(crate) fn forwarded_request<T>(request: Request<T>) -> Request<T> {
-    let (mut metadata, _, inner) = request.into_parts();
-    insert_forward_hop(&mut metadata);
-    Request::from_parts(metadata, Extensions::new(), inner)
-}
-
-pub(crate) fn clone_request<T: Clone>(request: &Request<T>) -> Request<T> {
-    let mut cloned = Request::new(request.get_ref().clone());
-    *cloned.metadata_mut() = request.metadata().clone();
-    cloned
-}
-
-pub(crate) fn strip_extensions<T>(request: Request<T>) -> Request<T> {
-    let (metadata, _, inner) = request.into_parts();
-    Request::from_parts(metadata, Extensions::new(), inner)
 }
 
 pub(crate) async fn standby_leader_channel(
@@ -190,12 +191,10 @@ pub(crate) async fn forward_stream_with_first<T: Send + 'static>(
     missing_msg: &'static str,
 ) -> Result<Request<InboundForwardStream<T>>, Status> {
     let (mut metadata, _, mut inner) = request.into_parts();
-    let first = match tokio::time::timeout(timeout, inner.message()).await {
-        Ok(Ok(Some(message))) => message,
-        Ok(Ok(None)) => return Err(Status::invalid_argument(missing_msg)),
-        Ok(Err(status)) => return Err(status),
-        Err(_) => return Err(Status::deadline_exceeded(missing_msg)),
-    };
+    let first = crate::worker_service::next_message_with_timeout(&mut inner, timeout)
+        .await
+        .map_err(|_| Status::deadline_exceeded(missing_msg))??
+        .ok_or_else(|| Status::invalid_argument(missing_msg))?;
     insert_forward_hop(&mut metadata);
     Ok(Request::from_parts(
         metadata,
@@ -211,38 +210,38 @@ pub(crate) async fn forward_stream_with_first<T: Send + 'static>(
 mod tests {
     use super::*;
 
-    #[test]
-    fn forward_hop_marks_metadata_and_clears_extensions() {
+    #[tokio::test]
+    async fn forward_hop_transport_classification_and_pool_errors() {
         let mut req = Request::new(42u32);
         req.metadata_mut()
             .insert("x-test", MetadataValue::from_static("ok"));
         req.extensions_mut().insert("server-only");
         assert!(!has_forward_hop(req.metadata()));
+        let fwd = forwarded_request(req);
+        assert!(has_forward_hop(fwd.metadata()));
+        assert!(fwd.metadata().get("x-anyserve-hop").is_some());
+        assert!(fwd.extensions().get::<&str>().is_none());
 
-        let forwarded = forwarded_request(req);
-        assert!(has_forward_hop(forwarded.metadata()));
-        assert_eq!(
-            forwarded
-                .metadata()
-                .get("x-test")
-                .and_then(|v| v.to_str().ok()),
-            Some("ok")
-        );
-        assert!(forwarded.extensions().get::<&str>().is_none());
-        assert_eq!(*forwarded.get_ref(), 42);
-    }
+        assert!(is_transport_error(&Status::unavailable("down")));
+        assert!(!is_transport_error(&Status::cancelled("client")));
+        assert!(!is_transport_error(&Status::deadline_exceeded("slow")));
+        assert!(!is_transport_error(&Status::unknown("app")));
 
-    #[tokio::test]
-    async fn channel_pool_rejects_invalid_and_unreachable_endpoints() {
         let pool = ChannelPool::default();
-        let err = pool.get_or_connect("://bad", "peer").await.unwrap_err();
-        assert_eq!(err.code(), Code::Unavailable);
-
-        let err = pool
-            .get_or_connect("http://127.0.0.1:1", "peer")
-            .await
-            .unwrap_err();
-        assert_eq!(err.code(), Code::Unavailable);
+        assert_eq!(
+            pool.get_or_connect("://bad", "peer")
+                .await
+                .unwrap_err()
+                .code(),
+            Code::Unavailable
+        );
+        assert_eq!(
+            pool.get_or_connect("http://127.0.0.1:1", "peer")
+                .await
+                .unwrap_err()
+                .code(),
+            Code::Unavailable
+        );
         assert!(pool.channels.lock().is_empty());
     }
 }

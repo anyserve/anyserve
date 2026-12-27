@@ -1,4 +1,3 @@
-mod api;
 #[cfg(any(feature = "embed-console", test))]
 mod embedded_ui;
 mod handlers;
@@ -8,27 +7,20 @@ mod snapshot;
 #[cfg(test)]
 mod tests;
 
-#[cfg(test)]
-use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use anyhow::{Context, Result};
+use anyserve_core::auth::AuthPolicy;
+use anyserve_core::router::RuntimeRouter;
 use axum::serve;
 use tokio::sync::watch;
 
-use anyserve_core::auth::AuthPolicy;
-use anyserve_core::router::RuntimeRouter;
-#[cfg(test)]
-use anyserve_core::runtime::Runtime;
-
 use crate::serve_config::{RuntimeMode, ServeConsoleConfig};
+use snapshot::{AppState, ControlPlaneStatic, runtime_mode_summary};
 
-use api::{AppState, ControlPlaneStatic, runtime_mode_summary};
-use handlers::router as console_router;
-
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct ControlPlaneMetadata {
     pub grpc_enabled: bool,
     pub grpc_listen: String,
@@ -36,6 +28,10 @@ pub struct ControlPlaneMetadata {
     pub public_endpoint: Option<String>,
     pub auth_portal_url: Option<String>,
     pub public_demo_namespace: Option<String>,
+    pub p2p_relay_enabled: bool,
+    pub p2p_relay_url: Option<String>,
+    #[cfg(feature = "direct")]
+    pub p2p_relay: Option<crate::p2p_relay::EmbeddedP2pRelay>,
     pub revocation_sync_ok: Option<Arc<AtomicBool>>,
     pub settings_path: Option<PathBuf>,
 }
@@ -47,31 +43,6 @@ pub(crate) fn format_host_port(host: &str, port: u16) -> String {
     } else {
         format!("{host}:{port}")
     }
-}
-
-#[cfg(test)]
-pub async fn run_server(
-    addr: SocketAddr,
-    runtime: Runtime,
-    config: ServeConsoleConfig,
-    control_plane: ControlPlaneMetadata,
-    runtime_mode: RuntimeMode,
-    auth: Arc<AuthPolicy>,
-    shutdown: watch::Receiver<bool>,
-) -> Result<()> {
-    let listener = tokio::net::TcpListener::bind(addr)
-        .await
-        .with_context(|| format!("bind console listener {addr}"))?;
-    run_server_with_router(
-        listener,
-        RuntimeRouter::single(runtime),
-        config,
-        control_plane,
-        runtime_mode,
-        auth,
-        shutdown,
-    )
-    .await
 }
 
 pub async fn run_server_with_router(
@@ -88,6 +59,8 @@ pub async fn run_server_with_router(
         .map(|local| local.to_string())
         .unwrap_or(config.listen);
 
+    #[cfg(feature = "direct")]
+    let relay_for_shutdown = control_plane.p2p_relay.clone();
     let state = AppState {
         router,
         auth,
@@ -96,8 +69,8 @@ pub async fn run_server_with_router(
             config
                 .allowed_origins
                 .into_iter()
-                .map(|origin| origin.trim().to_string())
-                .filter(|origin| !origin.is_empty())
+                .map(|o| o.trim().to_owned())
+                .filter(|o| !o.is_empty())
                 .collect(),
         ),
         mode: runtime_mode_summary(runtime_mode),
@@ -109,13 +82,21 @@ pub async fn run_server_with_router(
             public_endpoint: control_plane.public_endpoint,
             auth_portal_url: control_plane.auth_portal_url,
             public_demo_namespace: control_plane.public_demo_namespace,
+            p2p_relay_enabled: control_plane.p2p_relay_enabled,
+            p2p_relay_url: control_plane.p2p_relay_url,
         }),
+        #[cfg(feature = "direct")]
+        p2p_relay: control_plane.p2p_relay,
         settings: settings::SettingsStore::new(control_plane.settings_path),
     };
 
-    serve(listener, console_router(state))
+    serve(listener, handlers::router(state))
         .with_graceful_shutdown(async move {
             let _ = shutdown.changed().await;
+            #[cfg(feature = "direct")]
+            if let Some(relay) = relay_for_shutdown {
+                relay.shutdown().await;
+            }
         })
         .await
         .context("run console http server")

@@ -30,6 +30,12 @@ pub(super) fn parse_scenario(value: &str) -> std::result::Result<u8, String> {
         .ok_or_else(|| "expected S1..S6 or a scenario name".into())
 }
 
+pub(super) fn percentile(sorted: &[f64], q: f64) -> Option<f64> {
+    sorted
+        .get(((q * sorted.len() as f64).ceil() as usize).saturating_sub(1))
+        .copied()
+}
+
 #[derive(Default)]
 struct Samples {
     latencies: Vec<f64>,
@@ -137,28 +143,17 @@ pub(super) async fn run(args: ClientArgs) -> Result {
     }
     let actual = Instant::now().duration_since(measure_start).as_secs_f64();
     combined.latencies.sort_by(f64::total_cmp);
-    let percentile = |quantile: f64| -> Option<f64> {
-        if combined.latencies.is_empty() {
-            None
-        } else {
-            let index = (quantile * combined.latencies.len() as f64).ceil() as usize;
-            Some(combined.latencies[index.saturating_sub(1)])
-        }
-    };
     let by_path = if args.scenario == 5 {
         let mut by_path = serde_json::Map::new();
         for (name, samples) in ["S1", "S3"].into_iter().zip(&mut combined.mixed_paths) {
             samples.sort_by(f64::total_cmp);
-            let percentile = |quantile: f64| {
-                samples
-                    .get(((quantile * samples.len() as f64).ceil() as usize).saturating_sub(1))
-                    .copied()
-            };
             by_path.insert(
                 name.into(),
                 json!({
-                    "requests": samples.len(), "p50_ms": percentile(0.5),
-                    "p95_ms": percentile(0.95), "p99_ms": percentile(0.99),
+                    "requests": samples.len(),
+                    "p50_ms": percentile(samples, 0.5),
+                    "p95_ms": percentile(samples, 0.95),
+                    "p99_ms": percentile(samples, 0.99),
                     "max_ms": samples.last(),
                 }),
             );
@@ -188,9 +183,9 @@ pub(super) async fn run(args: ClientArgs) -> Result {
         "warmup_errors": combined.warmup_errors,
         "first_error": combined.first_error,
         "throughput_rps": combined.latencies.len() as f64 / actual,
-        "p50_ms": percentile(0.50),
-        "p95_ms": percentile(0.95),
-        "p99_ms": percentile(0.99),
+        "p50_ms": percentile(&combined.latencies, 0.50),
+        "p95_ms": percentile(&combined.latencies, 0.95),
+        "p99_ms": percentile(&combined.latencies, 0.99),
         "max_ms": combined.latencies.last(),
         "latency_samples_ms": combined.latencies,
     });

@@ -21,7 +21,8 @@
 	}
 
 	# Route embedded Console UI, management API (/api/*), HTTP/WS transport
-	# (/rpc/v2/*, /ws/v2/*), and probes (/healthz, /readyz) to the HTTP listener.
+	# (/rpc/v2/*, /ws/v2/*), embedded iroh P2P relay (/p2p/*), and probes
+	# (/healthz, /readyz) to the HTTP listener.
 	handle {
 		reverse_proxy anyserve:3001
 	}

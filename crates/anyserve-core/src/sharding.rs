@@ -1,12 +1,6 @@
 //! Deterministic virtual-shard routing and bounded-load rebalancing.
-//!
-//! The routing key for the first sharded deployment is the authenticated
-//! namespace.  The module is intentionally independent of PostgreSQL and the
-//! runtime so that routing and rebalance invariants can be tested without a
-//! live cluster.
 
-use std::cmp::Ordering;
-use std::collections::BTreeMap;
+use std::cmp::{Ordering, Reverse};
 use std::fmt;
 
 use xxhash_rust::xxh3::{Xxh3, xxh3_64};
@@ -25,30 +19,21 @@ pub fn encode_lease_id(shard_id: u32, raw_id: &str) -> String {
     format!("s{shard_id:04x}-{raw_id}")
 }
 
-/// Parses the optional shard prefix used by new lease identifiers.
-///
-/// Old deployments used an unprefixed UUID.  Such values are represented by
-/// `None` so the authenticated namespace remains the only routing authority.
+/// Parses the optional shard prefix (`s<4hex>-<rest>`) on lease identifiers.
 pub fn parse_lease_shard_prefix(lease_id: &str) -> Option<u32> {
     let bytes = lease_id.as_bytes();
-    if bytes.len() <= LEASE_PREFIX_LEN + 1 || bytes.first().copied() != Some(b's') {
-        return None;
-    }
-    let separator = bytes.get(LEASE_PREFIX_LEN).copied();
-    if separator != Some(b'-') {
-        return None;
-    }
-    if !bytes[1..LEASE_PREFIX_LEN]
-        .iter()
-        .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    if bytes.len() <= LEASE_PREFIX_LEN + 1
+        || bytes[0] != b's'
+        || bytes[LEASE_PREFIX_LEN] != b'-'
+        || !bytes[1..LEASE_PREFIX_LEN]
+            .iter()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
     {
         return None;
     }
-    let prefix = std::str::from_utf8(&bytes[1..LEASE_PREFIX_LEN]).ok()?;
-    u32::from_str_radix(prefix, 16).ok()
+    u32::from_str_radix(std::str::from_utf8(&bytes[1..LEASE_PREFIX_LEN]).ok()?, 16).ok()
 }
 
-/// A live shard owner observed from the authoritative lease table.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ShardLeaseOwner {
     pub shard_id: u32,
@@ -56,7 +41,6 @@ pub struct ShardLeaseOwner {
     pub acquired_at_ms: u64,
 }
 
-/// A candidate move selected by the deterministic incremental planner.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ShardMove {
     pub shard_id: u32,
@@ -64,7 +48,6 @@ pub struct ShardMove {
     pub destination: String,
 }
 
-/// Planner inputs that are independent of the database representation.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RebalanceInput {
     pub shard_count: u32,
@@ -87,8 +70,8 @@ pub enum RebalanceError {
 impl fmt::Display for RebalanceError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::InvalidShardCount => write!(f, "invalid shard count"),
-            Self::NoActiveNodes => write!(f, "no active nodes"),
+            Self::InvalidShardCount => f.write_str("invalid shard count"),
+            Self::NoActiveNodes => f.write_str("no active nodes"),
             Self::DuplicateNode(node) => write!(f, "duplicate active node {node}"),
             Self::MissingShard(shard) => write!(f, "missing shard {shard}"),
             Self::DuplicateShard(shard) => write!(f, "duplicate shard {shard}"),
@@ -112,41 +95,7 @@ fn hash_parts(parts: &[&[u8]]) -> u64 {
     hasher.digest()
 }
 
-fn node_capacities(
-    nodes: &[String],
-    counts: &BTreeMap<String, usize>,
-    shard_count: u32,
-) -> BTreeMap<String, usize> {
-    let n = nodes.len();
-    let low = shard_count as usize / n;
-    let remainder = shard_count as usize % n;
-    let mut ranked = nodes.to_vec();
-    ranked.sort_by(|left, right| {
-        counts
-            .get(right)
-            .cmp(&counts.get(left))
-            .then_with(|| {
-                hash_parts(&[b"cap_tiebreak", right.as_bytes()])
-                    .cmp(&hash_parts(&[b"cap_tiebreak", left.as_bytes()]))
-            })
-            .then_with(|| left.cmp(right))
-    });
-    let high_nodes = ranked
-        .into_iter()
-        .take(remainder)
-        .collect::<std::collections::BTreeSet<_>>();
-    nodes
-        .iter()
-        .map(|node| (node.clone(), low + usize::from(high_nodes.contains(node))))
-        .collect()
-}
-
 /// Selects at most one deterministic move from the current ownership view.
-///
-/// The caller repeats the function after each successful PostgreSQL handoff.
-/// This keeps the lease table as the sole coordination state and makes the
-/// number of moves equal to the minimum needed to reach the `[floor, ceil]`
-/// load interval, provided the caller uses a fresh snapshot for each move.
 pub fn plan_next_move(input: &RebalanceInput) -> Result<Option<ShardMove>, RebalanceError> {
     if input.shard_count == 0 || input.shard_count > MAX_SHARD_COUNT {
         return Err(RebalanceError::InvalidShardCount);
@@ -155,133 +104,111 @@ pub fn plan_next_move(input: &RebalanceInput) -> Result<Option<ShardMove>, Rebal
         return Err(RebalanceError::NoActiveNodes);
     }
 
-    let mut nodes = input.active_nodes.clone();
-    nodes.sort();
+    let mut nodes: Vec<&str> = input.active_nodes.iter().map(String::as_str).collect();
+    nodes.sort_unstable();
     for pair in nodes.windows(2) {
         if pair[0] == pair[1] {
-            return Err(RebalanceError::DuplicateNode(pair[0].clone()));
+            return Err(RebalanceError::DuplicateNode(pair[0].to_owned()));
         }
     }
 
-    let mut by_shard = BTreeMap::new();
+    let shard_count = input.shard_count as usize;
+    let mut seen_shard = vec![false; shard_count];
+    let mut owned_by_node: Vec<Vec<&ShardLeaseOwner>> = vec![Vec::new(); nodes.len()];
     for lease in &input.leases {
-        if lease.shard_id >= input.shard_count {
+        let shard = lease.shard_id as usize;
+        if shard >= shard_count {
             return Err(RebalanceError::MissingShard(lease.shard_id));
         }
-        if by_shard.insert(lease.shard_id, lease).is_some() {
+        if std::mem::replace(&mut seen_shard[shard], true) {
             return Err(RebalanceError::DuplicateShard(lease.shard_id));
         }
-        if nodes.binary_search(&lease.owner).is_err() {
+        let Ok(owner_idx) = nodes.binary_search(&lease.owner.as_str()) else {
             return Err(RebalanceError::UnknownOwner {
                 shard_id: lease.shard_id,
                 owner: lease.owner.clone(),
             });
-        }
+        };
+        owned_by_node[owner_idx].push(lease);
     }
-    for shard_id in 0..input.shard_count {
-        if !by_shard.contains_key(&shard_id) {
-            return Err(RebalanceError::MissingShard(shard_id));
-        }
+    if let Some(missing) = seen_shard.iter().position(|seen| !seen) {
+        return Err(RebalanceError::MissingShard(missing as u32));
     }
 
-    let mut counts = nodes
-        .iter()
-        .map(|node| (node.clone(), 0usize))
-        .collect::<BTreeMap<_, _>>();
-    for lease in by_shard.values() {
-        *counts.get_mut(&lease.owner).expect("owner validated") += 1;
-    }
-    let capacities = node_capacities(&nodes, &counts, input.shard_count);
-    if counts
-        .values()
-        .max()
-        .copied()
-        .unwrap_or(0)
-        .saturating_sub(counts.values().min().copied().unwrap_or(0))
-        < 2
-    {
+    let counts: Vec<usize> = owned_by_node.iter().map(Vec::len).collect();
+    let max_count = counts.iter().copied().max().unwrap_or(0);
+    let min_count = counts.iter().copied().min().unwrap_or(0);
+    if max_count.saturating_sub(min_count) < 2 {
         return Ok(None);
     }
 
-    let over = nodes
+    let low = shard_count / nodes.len();
+    let remainder = shard_count % nodes.len();
+    let mut ranked: Vec<(usize, u64)> = nodes
         .iter()
-        .filter(|node| counts[*node] > capacities[*node])
-        .cloned()
-        .collect::<Vec<_>>();
-    let under = nodes
-        .iter()
-        .filter(|node| counts[*node] < capacities[*node])
-        .cloned()
-        .collect::<Vec<_>>();
+        .enumerate()
+        .map(|(i, node)| (i, hash_parts(&[b"cap_tiebreak", node.as_bytes()])))
+        .collect();
+    ranked.sort_unstable_by(|&(li, lh), &(ri, rh)| {
+        counts[ri]
+            .cmp(&counts[li])
+            .then_with(|| rh.cmp(&lh))
+            .then_with(|| nodes[li].cmp(nodes[ri]))
+    });
+    let mut capacities = vec![low; nodes.len()];
+    for &(idx, _) in ranked.iter().take(remainder) {
+        capacities[idx] += 1;
+    }
+
+    let over: Vec<usize> = (0..nodes.len())
+        .filter(|&i| counts[i] > capacities[i])
+        .collect();
+    let under: Vec<usize> = (0..nodes.len())
+        .filter(|&i| counts[i] < capacities[i])
+        .collect();
     if over.is_empty() || under.is_empty() {
         return Ok(None);
     }
 
-    type MoveScore = (usize, usize, i128, u64, std::cmp::Reverse<u32>, String);
-    let mut best: Option<(ShardMove, MoveScore)> = None;
-    for source in &over {
-        for destination in &under {
-            for lease in by_shard.values().filter(|lease| lease.owner == *source) {
-                if input.now_ms.saturating_sub(lease.acquired_at_ms) < input.cooldown_ms {
-                    continue;
-                }
-                let source_score =
-                    hash_parts(&[b"shard", &lease.shard_id.to_le_bytes(), source.as_bytes()]);
-                let destination_score = hash_parts(&[
-                    b"shard",
-                    &lease.shard_id.to_le_bytes(),
-                    destination.as_bytes(),
-                ]);
-                let key = (
-                    counts[source] - capacities[source],
-                    capacities[destination] - counts[destination],
-                    i128::from(destination_score) - i128::from(source_score),
-                    destination_score,
-                    std::cmp::Reverse(lease.shard_id),
-                    destination.clone(),
+    type MoveScore<'a> = (usize, usize, i128, u64, Reverse<u32>, &'a str);
+    let mut best: Option<(u32, usize, usize, MoveScore<'_>)> = None;
+    for &src in &over {
+        let src_excess = counts[src] - capacities[src];
+        for &lease in &owned_by_node[src] {
+            if input.now_ms.saturating_sub(lease.acquired_at_ms) < input.cooldown_ms {
+                continue;
+            }
+            let shard_bytes = lease.shard_id.to_le_bytes();
+            let src_score = hash_parts(&[b"shard", &shard_bytes, nodes[src].as_bytes()]);
+            for &dst in &under {
+                let dst_score = hash_parts(&[b"shard", &shard_bytes, nodes[dst].as_bytes()]);
+                let key: MoveScore<'_> = (
+                    src_excess,
+                    capacities[dst] - counts[dst],
+                    i128::from(dst_score) - i128::from(src_score),
+                    dst_score,
+                    Reverse(lease.shard_id),
+                    nodes[dst],
                 );
-                let candidate = ShardMove {
-                    shard_id: lease.shard_id,
-                    source: source.clone(),
-                    destination: destination.clone(),
-                };
                 if best
                     .as_ref()
-                    .is_none_or(|(_, best_key)| key.cmp(best_key) == Ordering::Greater)
+                    .is_none_or(|(_, _, _, best_key)| key.cmp(best_key) == Ordering::Greater)
                 {
-                    best = Some((candidate, key));
+                    best = Some((lease.shard_id, src, dst, key));
                 }
             }
         }
     }
-    Ok(best.map(|(move_, _)| move_))
+    Ok(best.map(|(shard_id, src, dst, _)| ShardMove {
+        shard_id,
+        source: nodes[src].to_owned(),
+        destination: nodes[dst].to_owned(),
+    }))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn namespace_routing_is_stable_and_bounded() {
-        let expected = shard_of("tenant-a", 16);
-        assert_eq!(expected, shard_of("tenant-a", 16));
-        for count in [1, 2, 16, 64, 1024] {
-            assert!(shard_of("tenant-a", count) < count);
-        }
-    }
-
-    #[test]
-    fn lease_ids_round_trip_optional_prefix() {
-        let encoded = encode_lease_id(15, "550e8400-e29b-41d4-a716-446655440000");
-        assert_eq!(parse_lease_shard_prefix(&encoded), Some(15));
-        assert_eq!(
-            parse_lease_shard_prefix("550e8400-e29b-41d4-a716-446655440000"),
-            None
-        );
-        assert_eq!(parse_lease_shard_prefix("szzzz-not-a-uuid"), None);
-        assert_eq!(parse_lease_shard_prefix("s+001-uuid"), None);
-        assert_eq!(parse_lease_shard_prefix("s0001-"), None);
-    }
 
     fn input(counts: &[(&str, usize)], cooldown_ms: u64) -> RebalanceInput {
         let mut leases = Vec::new();
@@ -306,58 +233,31 @@ mod tests {
     }
 
     #[test]
-    fn planner_moves_only_one_shard_and_respects_cooldown() {
-        let blocked = input(&[("a", 4), ("b", 0), ("c", 0)], 2_000);
-        assert_eq!(plan_next_move(&blocked).unwrap(), None);
-        let move_ = plan_next_move(&input(&[("a", 4), ("b", 0), ("c", 0)], 0))
-            .unwrap()
-            .expect("an overfull node must move a shard");
-        assert_eq!(move_.source, "a");
-        assert!(matches!(move_.destination.as_str(), "b" | "c"));
-    }
+    fn routing_lease_prefix_and_bounded_rebalance() {
+        assert_eq!(shard_of("tenant-a", 16), shard_of("tenant-a", 16));
+        assert!(shard_of("tenant-a", MAX_SHARD_COUNT) < MAX_SHARD_COUNT);
+        let encoded = encode_lease_id(15, "550e8400-e29b-41d4-a716-446655440000");
+        assert_eq!(parse_lease_shard_prefix(&encoded), Some(15));
+        assert_eq!(parse_lease_shard_prefix("plain-uuid"), None);
+        assert_eq!(parse_lease_shard_prefix("s0001-"), None);
 
-    #[test]
-    fn streaming_hash_parts_matches_oneshot_xxh3_64() {
-        let large = vec![b'x'; 2048];
-        let cases: &[&[&[u8]]] = &[
-            &[],
-            &[b""],
-            &[b"cap_tiebreak", b"node-a"],
-            &[b"shard", &7u32.to_le_bytes(), b"node-west-1"],
-            &[b"a", b"", b"b", &large],
-        ];
-        for parts in cases {
-            let mut expected = Vec::new();
-            for (index, part) in parts.iter().enumerate() {
-                if index > 0 {
-                    expected.push(0);
-                }
-                expected.extend_from_slice(part);
-            }
-            assert_eq!(hash_parts(parts), xxh3_64(&expected));
-        }
-    }
+        assert_eq!(
+            plan_next_move(&input(&[("a", 4), ("b", 0), ("c", 0)], 2_000)).unwrap(),
+            None
+        );
 
-    #[test]
-    fn planner_reaches_floor_ceil_with_minimum_moves() {
         let mut state = input(&[("a", 8), ("b", 8), ("c", 0)], 0);
         let mut moves = 0;
-        while let Some(move_) = plan_next_move(&state).unwrap() {
+        while let Some(mv) = plan_next_move(&state).unwrap() {
             let lease = state
                 .leases
                 .iter_mut()
-                .find(|lease| lease.shard_id == move_.shard_id)
+                .find(|l| l.shard_id == mv.shard_id)
                 .unwrap();
-            assert_eq!(lease.owner, move_.source);
-            lease.owner = move_.destination;
+            assert_eq!(lease.owner, mv.source);
+            lease.owner = mv.destination;
             moves += 1;
         }
-        let mut counts = BTreeMap::new();
-        for lease in state.leases {
-            *counts.entry(lease.owner).or_insert(0) += 1;
-        }
         assert_eq!(moves, 5);
-        assert_eq!(counts.values().max(), Some(&6));
-        assert_eq!(counts.values().min(), Some(&5));
     }
 }

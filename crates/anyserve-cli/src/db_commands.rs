@@ -1,11 +1,9 @@
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
-use clap::{Args, Subcommand};
-use sqlx::PgPool;
-use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
-
 use anyserve_core::sharding::{MAX_SHARD_COUNT, shard_of};
+use clap::{Args, Subcommand};
+use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 
 #[derive(Subcommand, Debug)]
 pub(crate) enum DbCommands {
@@ -33,65 +31,15 @@ fn validate_schema(schema: &str) -> Result<()> {
     let valid = !schema.is_empty()
         && schema.len() <= 63
         && !schema.starts_with("pg_")
-        && schema.bytes().enumerate().all(|(index, byte)| {
-            byte == b'_' || byte.is_ascii_alphabetic() || (index > 0 && byte.is_ascii_digit())
-        });
+        && schema
+            .bytes()
+            .enumerate()
+            .all(|(i, b)| b == b'_' || b.is_ascii_alphabetic() || (i > 0 && b.is_ascii_digit()));
     ensure!(
         valid,
         "PostgreSQL schema must be a non-reserved SQL identifier of 1..63 bytes"
     );
     Ok(())
-}
-
-async fn open_pool(url: &str, schema: &str) -> Result<PgPool> {
-    let options: PgConnectOptions = url
-        .parse::<PgConnectOptions>()
-        .map_err(|_| anyhow::anyhow!("invalid PostgreSQL connection URL"))?
-        .options([
-            ("search_path", format!("\"{schema}\",pg_catalog")),
-            ("statement_timeout", "600000".to_string()),
-            ("lock_timeout", "30000".to_string()),
-            ("synchronous_commit", "on".to_string()),
-        ]);
-    PgPoolOptions::new()
-        .max_connections(4)
-        .acquire_timeout(Duration::from_secs(30))
-        .connect_with(options)
-        .await
-        .context("connect PostgreSQL for reshard")
-}
-
-async fn update_table_shards(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    table: &str,
-    shards: u32,
-) -> Result<()> {
-    let select_sql = format!("SELECT DISTINCT namespace FROM {table} ORDER BY namespace");
-    let update_sql = format!("UPDATE {table} SET shard_id = $1 WHERE namespace = ANY($2)");
-    let namespaces: Vec<String> = sqlx::query_scalar(&select_sql).fetch_all(&mut **tx).await?;
-    let mut by_shard = vec![Vec::<String>::new(); shards as usize];
-    for namespace in namespaces {
-        by_shard[shard_of(&namespace, shards) as usize].push(namespace);
-    }
-    for (shard_id, namespaces) in by_shard.into_iter().enumerate() {
-        if namespaces.is_empty() {
-            continue;
-        }
-        sqlx::query(&update_sql)
-            .bind(shard_id as i32)
-            .bind(&namespaces)
-            .execute(&mut **tx)
-            .await?;
-    }
-    Ok(())
-}
-
-async fn update_namespaces(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    shards: u32,
-) -> Result<()> {
-    update_table_shards(tx, "jobs", shards).await?;
-    update_table_shards(tx, "workers", shards).await
 }
 
 pub(crate) async fn run_db_command(command: DbCommands) -> Result<()> {
@@ -108,7 +56,22 @@ async fn run_reshard(args: ReshardArgs) -> Result<()> {
     validate_schema(&args.schema)?;
     let url = crate::arg_or_env(args.url, "ANYSERVE_DATABASE_URL", crate::process_env)
         .context("PostgreSQL URL requires --url or ANYSERVE_DATABASE_URL")?;
-    let pool = open_pool(&url, &args.schema).await?;
+    let options = url
+        .parse::<PgConnectOptions>()
+        .map_err(|_| anyhow::anyhow!("invalid PostgreSQL connection URL"))?
+        .options([
+            ("search_path", format!("\"{}\",pg_catalog", args.schema)),
+            ("statement_timeout", "600000".into()),
+            ("lock_timeout", "30000".into()),
+            ("synchronous_commit", "on".into()),
+        ]);
+    let pool = PgPoolOptions::new()
+        .max_connections(4)
+        .acquire_timeout(Duration::from_secs(30))
+        .connect_with(options)
+        .await
+        .context("connect PostgreSQL for reshard")?;
+
     let mut tx = pool.begin().await?;
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 42517))")
         .bind(format!("anyserve-reshard:{}", args.schema))
@@ -142,12 +105,12 @@ async fn run_reshard(args: ReshardArgs) -> Result<()> {
     if active && !args.force_fence {
         bail!("an active scheduler lease exists; stop all control planes or pass --force-fence");
     }
-    sqlx::query(
-        "UPDATE cluster_config SET resharding_state = 'resharding', updated_at_ms = $1 WHERE id = 1",
-    )
-    .bind(anyserve_core::now_ms().min(i64::MAX as u64) as i64)
-    .execute(&mut *tx)
-    .await?;
+
+    let now_i64 = anyserve_core::now_ms().min(i64::MAX as u64) as i64;
+    sqlx::query("UPDATE cluster_config SET resharding_state = 'resharding', updated_at_ms = $1 WHERE id = 1")
+        .bind(now_i64)
+        .execute(&mut *tx)
+        .await?;
     sqlx::query(
         "UPDATE scheduler_lease
          SET holder_id = '__resharding__', generation = generation + 1,
@@ -157,7 +120,28 @@ async fn run_reshard(args: ReshardArgs) -> Result<()> {
     .execute(&mut *tx)
     .await?;
 
-    update_namespaces(&mut tx, args.shards).await?;
+    for table in ["jobs", "workers"] {
+        let namespaces: Vec<String> = sqlx::query_scalar(&format!(
+            "SELECT DISTINCT namespace FROM {table} ORDER BY namespace"
+        ))
+        .fetch_all(&mut *tx)
+        .await?;
+        let mut by_shard = vec![Vec::<String>::new(); args.shards as usize];
+        for ns in namespaces {
+            by_shard[shard_of(&ns, args.shards) as usize].push(ns);
+        }
+        let update_sql = format!("UPDATE {table} SET shard_id = $1 WHERE namespace = ANY($2)");
+        for (shard_id, batch) in by_shard.into_iter().enumerate() {
+            if !batch.is_empty() {
+                sqlx::query(&update_sql)
+                    .bind(shard_id as i32)
+                    .bind(&batch)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+        }
+    }
+
     let max_generation: i64 =
         sqlx::query_scalar("SELECT COALESCE(MAX(generation), 1) FROM scheduler_lease")
             .fetch_one(&mut *tx)
@@ -178,9 +162,7 @@ async fn run_reshard(args: ReshardArgs) -> Result<()> {
         .execute(&mut *tx)
         .await?;
     sqlx::query(
-        "UPDATE cluster_config
-         SET shard_count = $1, resharding_state = 'ready', updated_at_ms = $2
-         WHERE id = 1",
+        "UPDATE cluster_config SET shard_count = $1, resharding_state = 'ready', updated_at_ms = $2 WHERE id = 1",
     )
     .bind(args.shards as i32)
     .bind(anyserve_core::now_ms().min(i64::MAX as u64) as i64)

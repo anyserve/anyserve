@@ -50,6 +50,14 @@ allowed_origins = []
 # Optional auth portal URL shown on the Console login gate and Sidebar (or ANYSERVE_CONSOLE_AUTH_PORTAL_URL):
 # auth_portal_url = "https://relay.example.com/tokens"
 
+# Optional embedded authenticated iroh-relay (/p2p/relay, /p2p/ping, /p2p/generate_204).
+# Requires [console].enabled = true. Enable via --p2p-relay or ANYSERVE_P2P_RELAY_ENABLED=true.
+# [p2p]
+# relay_enabled = true
+# relay_url = "https://relay.example.com/p2p"
+# relay_auth_token_env = "ANYSERVE_P2P_RELAY_AUTH_TOKEN"
+# max_relay_clients = 1024
+
 [journal]
 enabled = true
 backend = "sqlite"
@@ -175,99 +183,88 @@ the control plane must persist and replay durable outputs.
   WebRTC P2P's value is zero control-plane relayed payload bytes and end-to-end
   direct transport, not higher raw throughput.
 
-**Optional Native `iroh` Direct Data Plane (`anyserve+iroh://`, v1 — Rust SDK only)**:
-off by default via the `direct` Cargo feature on `anyserve-client` (zero changes
-to the Rust control plane, protobuf schema, Cloudflare Durable Object engine,
-default `anyserve` server binary, or Python SDK — v1 `direct` is **Rust SDK
-only**, not supported in the Python SDK). Static large objects are passed
-opaquely through existing `Object::Uri` (inputs) and terminal `ResultChunk::uri`
-(outputs) with `anyserve.sha256` and `anyserve.size_bytes` metadata; live
-streaming URIs, streaming-input handlers, and `iroh-blobs` are intentionally
-excluded from v1.
-- *Scope, safe worker path, & lifecycle*: auto-enabled only on live ephemeral
-  `ExecutionClient::invoke_direct` (`Submit` / durable jobs stay off by default
-  because direct object availability is tied to the holding process lifetime).
-  Direct Rust workers **must** connect with `DirectWorkerSession::connect`
-  (auto-advertising `Hello.attributes["anyserve.direct"] = "1"`) and open
-  assignments through `DirectWorkerSession::open_attempt` /
-  `Attempt::open_with_direct` → `DirectAttempt::finish_succeeded` (which resolves
-  and SHA-256 verifies all `anyserve+iroh://` inputs before returning a handle
-  and auto-commits a non-retryable failure on error so the handler can never
-  execute). Plain `Attempt::open`, `Attempt::open_stream`, and
-  `Attempt::input_chunk` automatically commit non-retryable `direct_unsupported`
-  and return `Err` on `anyserve+iroh://` inputs — **v1 direct does not support
-  streaming-input handlers**, and feature-OFF workers (both Rust and default
-  Python `serve()` via PyO3) cannot accidentally pass an unresolved direct URI
-  to user handlers (`attempt_count = 1`, zero retries, zero handler calls).
-  Input tokens are 128-bit CSPRNG, multi-fetchable across retries up to
-  `max_attempts.clamp(3, 20)`, and revoked immediately on terminal event,
-  cancellation, drop, or TTL (`300 s`). Worker outputs live in a bounded
-  post-finish LRU cache (`512 MiB` / `60 s` TTL) evicted immediately upon
-  client `1 B ACK` after SHA-256 verification.
+**Native `iroh` P2P Direct Data Plane (`anyserve+iroh://`)**:
+enabled by default via the `direct` Cargo feature on `anyserve-client`, `anyserve`
+CLI, and `anyserve-python` (opt out with `--no-default-features` for minimal builds
+with zero `iroh` crates). Zero changes are required to the protobuf wire schema or
+Cloudflare Durable Object engine: static large objects pass opaquely through
+`Object::Uri` (inputs) and terminal `ResultChunk::uri` (outputs) with
+`anyserve.sha256` and `anyserve.size_bytes` metadata (`anyserve/direct/1`), while
+full-duplex live streams rendezvous via `JobSpec.metadata["anyserve.direct_stream_uri"]`
+and transfer 100% of input chunks and output/progress frames peer-to-peer over `iroh`
+QUIC (`anyserve/p2p-stream/1`).
+- *Scope, safe worker path, & lifecycle*: strictly limited to live ephemeral
+  `Invoke` and `InvokeStream` (`ExecutionClient::invoke_direct` /
+  `invoke_stream_direct`, Python `AnyserveClient(..., direct=...)` /
+  `AsyncAnyserveClient(..., direct=...)`, and `anyserve invoke --direct [--stream]`).
+  `Submit` / durable jobs stay on the control plane so journaled payloads survive
+  process restarts. Direct workers connect with `DirectWorkerSession::connect` in
+  Rust or `serve(..., direct=...)` in Python (auto-advertising
+  `Hello.attributes["anyserve.direct"] = "1"` and `"anyserve.direct_stream" = "1"`)
+  and open assignments through `Attempt::open_with_direct` /
+  `Attempt::open_stream_with_direct` (which resolve and SHA-256 verify direct inputs
+  or establish the QUIC P2P stream before returning a handle and auto-commit a
+  non-retryable failure on error so user handlers never run on broken transfers).
+  Non-direct workers automatically commit non-retryable `direct_unsupported`
+  (`attempt_count = 1`, zero retries, zero handler calls) if handed an
+  `anyserve+iroh://` URI. Connections are reused in a bounded per-peer pool
+  (`max_pooled_connections`, default `64`), static file transfers support streaming
+  I/O with offset-based resume (`stage_input_file`, `stage_output_file`,
+  `fetch_object_to_writer`), input tokens are 128-bit CSPRNG (multi-fetchable up to
+  `max_attempts.clamp(3, 20)` and revoked immediately on terminal/cancel/drop/TTL
+  `300 s`), and worker outputs live in a bounded post-finish LRU cache (`512 MiB` /
+  `60 s` TTL, evicted early on client `1 B ACK`).
+- *Embedded self-hosted `iroh-relay` (`/p2p/*`)*: enable with `[p2p].relay_enabled = true`,
+  `anyserve serve --p2p-relay`, or `ANYSERVE_P2P_RELAY_ENABLED=true` (requires the
+  HTTP console listener `--console-listen` / `[console].enabled = true`; standalone
+  mode is also available via `anyserve p2p relay`). Mounts `/p2p/relay`,
+  `/p2p/ping`, and `/p2p/generate_204` on the existing HTTP/HTTPS reverse-proxy port
+  (zero extra ports behind Caddy). Every `/p2p/relay` connection is authenticated via
+  a dedicated `[p2p].relay_auth_token` / `ANYSERVE_P2P_RELAY_AUTH_TOKEN` or, when
+  unset, the server's active `AuthPolicy` (client, worker, scoped, or signed `asv1.`
+  tokens), bounded by `max_relay_clients` (default `1024`), advertised in `/api/info`
+  and `/api/overview` (`p2p_relay_enabled`, `p2p_relay_url`), and exported as
+  `anyserve_p2p_relay_*` Prometheus series on `/metrics`.
 - *Trust boundary & identity*:
   - Without `DirectConfig::allowed_peers`: payload bytes **bypass control-plane
     forwarding/egress**, but any party holding the capability URI during its TTL
-    (including the control-plane operator) can dial and fetch the object — do
-    not treat this mode as confidential against the control plane.
+    (including the control-plane operator) can dial the endpoint — do not treat this
+    mode as confidential against the control plane.
   - With `DirectConfig::allowed_peers` + persistent Ed25519 identity
-    (`DirectConfig::secret_key_path` / `ANYSERVE_DIRECT_SECRET_KEY_PATH`,
-    created with `0600` permissions on Unix; logs only the public `EndpointId`,
-    never key bytes): `iroh`'s Ed25519 TLS handshake cryptographically rejects
-    any peer outside the allowlist, including the control-plane operator.
+    (`DirectConfig::secret_key_path` / `ANYSERVE_DIRECT_SECRET_KEY_PATH`, generated
+    with `anyserve p2p keygen` or `DirectEndpoint.keygen(...)`, `0600` on Unix):
+    `iroh`'s Ed25519 TLS `EndpointHooks` cryptographically reject any peer outside
+    the allowlist (both inbound and outbound), including the control-plane operator.
 - *Redaction, journal retention, & IP privacy*: Rust SDK logging/debug
-  formatting (`redact_direct_uri`) and the Console UI display layer
-  (`redactDirectUri`) both redact `<token>` and `addr=` values
-  (`anyserve+iroh://<endpoint-id>/[redacted]?relay=...&addr=[redacted]`).
-  Console redaction is **display-layer only** — raw `/api/jobs` management API
-  responses still return the full URI (do not treat Console UI redaction as an
-  API-level confidentiality boundary).
-  Ephemeral `Invoke` URIs are never written to the journal (retained only in
-  memory up to `terminal_retention`); if explicitly opted into durable `Submit`,
-  the URI persists in the journal until `journal.retention` (default `24 h`) and
-  relies on short token TTL and `allowed_peers`. Setting
-  `DirectConfig::advertise_direct_addrs = false` omits `addr=` IP candidates
-  from the URI (hole-punching still works via `relay=`).
-- *Capability negotiation*: direct workers advertise `anyserve.direct = "1"` in
-  `Hello.attributes`; `invoke_direct` sets `metadata["anyserve.direct"] = "1"`
-  (telling workers direct outputs are supported; callers without it always
-  receive inline outputs) and sets `required_attributes["anyserve.direct"] = "1"`
-  whenever staging direct inputs (if no direct worker is online, the job queues
-  until `queue_timeout` rather than silently downgrading). Non-direct workers
-  (and streaming-input handlers) that unexpectedly receive an `anyserve+iroh://`
-  input fail pre-handler with non-retryable `direct_unsupported` (`attempt_count = 1`).
-- *Public n0 relay protection, fallback stream semantics, & trade-offs*: n0's
-  free public relay (`*.relay.n0.iroh.link`) is rate-limited (~0.12 MB/s
-  measured). When a connection remains on a public n0 relay past
-  `upgrade_window` (`1.5 s`), `Attempt::open_with_direct` fails **pre-handler**
-  (zero handler side effects) with non-retryable `direct_public_relay_throttled`
-  (v1 intentionally trades away trying another worker so `max_attempts` is not
-  wasted). `invoke_direct` clones the original spec for fallback **only** when
-  staged input bytes `<= inline_fallback_limit_bytes` (default `8 MiB`, avoiding
-  extra retention for large non-fallbackable payloads): on
-  `direct_public_relay_throttled`, `DirectExecutionEvents::message` strips
-  `anyserve.direct` and transparently opens one new inline `Invoke` (callers may
-  have already observed `Accepted`/`Assigned` events for the initial throttled
-  `job_id` before subsequent events switch to the fallback `job_id`; inspect
-  `fell_back_inline()` / `fallback_from_job_id()`, and any server `max_inline_*`
-  rejection is propagated verbatim); larger inputs fail fast. Output-side
-  public-relay-only transfers fail fast (no retroactive inline fallback after
-  `Finish`). For symmetric-NAT production deployments, configure a self-hosted
-  `iroh-relay` via `ANYSERVE_DIRECT_RELAY_URL`.
-- *Observability, dependency impact, & WAN status*: `anyserve.direct_path`
-  (`direct | relay`) and `anyserve.direct_bytes` on `ResultChunk.metadata` are
-  **SDK-reported** (not server-audited). Enabling `direct` on `anyserve-client`
-  pulls `iroh 1.5` (`tls-ring`, `presets::Minimal`, no n0 DNS/Pkarr discovery;
-  ~117 compiled Linux crates, ~+68 s cold release build, optional-only dual
-  `reqwest 0.13`, `sha2 0.11`, `noq 1.5`). In workspace `Cargo.lock`, `iroh 1.5`
-  strictly requires 4 semver-compatible bumps to shared crates (verified
-  non-revertible via `cargo update --precise`): `zeroize 1.8.2 → 1.9.2`
-  (`iroh-base 1.5.0`), `indexmap 2.13.1 → 2.14.2` (`plist 1.10.4 ← netdev ←
-  netwatch ← iroh`), `hashbrown 0.16.1 → 0.17.2` (`indexmap 2.14.2`), and
-  `webpki-roots 1.0.6 → 1.0.12` (`n0-dns-resolver 0.1.1 ← iroh-dns ← iroh`);
-  `tokio` remains `1.51.0` and default `anyserve` / `anyserve-client` /
-  `anyserve-python` dependency trees contain `0` `iroh` crates. Cross-WAN
-  two-host transfer is **untested** in the current CI/sandbox environment; local
-  loopback measurements do not represent WAN throughput.
+  formatting (`redact_direct_uri`), server-side Console HTTP APIs (`/api/jobs`,
+  `/api/analytics/jobs`, `/api/jobs/:id`, and `/api/jobs/:id/cancel` on both Rust
+  and Cloudflare Native DO), and the Console UI / DuckDB Explore layer
+  (`redactDirectUri` across `ObjectRefList`, `KeyValueGrid`, and Explore
+  `jobs`/`job_metadata` tables) redact `<token>` and `addr=` values on
+  `anyserve+iroh://` URIs
+  (`anyserve+iroh://<endpoint-id>/[redacted]?relay=...&addr=[redacted]`) while
+  leaving non-`anyserve+iroh://` URIs intact. Ephemeral `Invoke` URIs are never
+  written to the durable journal. Setting `advertise_direct_addrs = false` omits
+  `addr=` IP candidates from generated URIs (hole-punching and relay traversal
+  still work via `relay=`).
+- *Public n0 relay protection & fallback semantics*: n0's free public relay
+  (`*.relay.n0.iroh.link`) is rate-limited (~0.12 MB/s measured). When a connection
+  remains on a public n0 relay past `upgrade_window` (`1.5 s`), `open_with_direct` /
+  `open_stream_with_direct` fail **pre-handler** (zero handler side effects) with
+  non-retryable `direct_public_relay_throttled`. For buffered inputs within
+  `inline_fallback_limit_bytes` (default `8 MiB`) and for streams when
+  `fallback_to_relay = true`, the client transparently falls back once to the control
+  plane (`fell_back_inline` / `fallback_from_job_id`); larger payloads and post-output
+  failures fail fast (`output_interrupted` for mid-stream drops). For symmetric-NAT
+  production deployments, enable `--p2p-relay` on `anyserve serve` and point clients
+  and workers to `ANYSERVE_DIRECT_RELAY_URL` (accepts comma-separated relay URLs).
+- *Observability & WAN verification status*: `anyserve.direct_path` (`direct | relay`),
+  `anyserve.direct_bytes`, and `anyserve.direct_stream` on terminal `ResultChunk.metadata`
+  are **SDK-reported** (not server-audited) and rendered in the Console trace waterfall
+  (`iroh direct`, `iroh direct · stream`, `iroh relay`, `iroh relay · stream`).
+  Hermetic loopback QUIC and local embedded authenticated `/p2p/` relay paths are
+  verified end-to-end across Rust and Python CI suites; live two-host cross-WAN NAT
+  traversal is **not continuously tested** in CI.
 
 TLS clients use an `https://` endpoint. The supplied Rust/Python clients trust
 their built-in public CA roots; they do not expose a custom CA option. Use a
@@ -379,14 +376,15 @@ discovery), `--log-level LEVEL` (default `info`), `--log-format text|json`
 
 | Command | Flags / arguments |
 |---|---|
-| `serve` | `--config PATH`, `--grpc-host HOST`, `--grpc-port PORT`, `--no-grpc`, `--grpc-tls-enabled[=true\|false]`, `--grpc-cert-file PATH`, `--grpc-key-file PATH`, `--journal PATH`, `--journal-max-bytes BYTES`, `--memory-limit MB`, `--ephemeral`, `--console-listen ADDR`, `--public-endpoint URL`, `--client-token TOKEN`, `--worker-token TOKEN`, `--auto-token` |
+| `serve` | `--config PATH`, `--grpc-host HOST`, `--grpc-port PORT`, `--no-grpc`, `--grpc-tls-enabled[=true\|false]`, `--grpc-cert-file PATH`, `--grpc-key-file PATH`, `--journal PATH`, `--journal-max-bytes BYTES`, `--memory-limit MB`, `--ephemeral`, `--console-listen ADDR`, `--public-endpoint URL`, `--p2p-relay`, `--p2p-relay-url URL`, `--client-token TOKEN`, `--worker-token TOKEN`, `--auto-token` |
 | `job ls` (alias `list`) | Repeatable `--state queued\|running\|succeeded\|failed\|cancelled`, `--limit N` (100), `--page-token TOKEN` |
 | `job inspect` | `JOB_ID` |
 | `job cancel` | One or more `JOB_ID` arguments, or `--stdin` for IDs from standard input |
 | `token mint` | `--namespace NS`, `--role client\|worker`, `--subject SUB`, `--ttl-secs SECS`, `--forced-pool POOL`, `--jti ID`, `--signing-key KEY`, `--json` |
 | `token inspect` | `TOKEN`, optional `--signing-key KEY` (`ANYSERVE_TOKEN_SIGNING_KEY`) |
-| `invoke` | `INTERFACE`, `--input TEXT\|-\|@PATH`, `--json`, `--token TOKEN`, `--namespace NS`, `--stream`, `--timeout-secs SECS` |
-| `doctor` | Optional `--token TOKEN`, `--json` (probes `/healthz`, `/readyz`, `/api/info`, and `/api/overview`) |
+| `invoke` | `INTERFACE`, `--input TEXT\|-\|@PATH`, `--json`, `--token TOKEN`, `--namespace NS`, `--stream`, `--timeout-secs SECS`, `--direct`, `--direct-relay-url URL`, `--direct-relay-token TOKEN`, `--direct-secret-key PATH`, `--direct-allow-peer ID`, `--direct-threshold-bytes N`, `--direct-no-relay`, `--direct-no-addrs` |
+| `p2p keygen\|id\|relay\|ping` | `keygen [--output PATH] [--force] [--json]`, `id [--secret-key PATH] [--json]`, `relay [--listen ADDR] [--auth-token TOKEN] [--max-clients N]`, `ping ENDPOINT_ID [--addr IP:PORT] [--relay-url URL] [--relay-token TOKEN] [--no-relay] [--timeout-secs SECS] [--json]` |
+| `doctor` | Optional `--token TOKEN`, `--p2p` (also probes advertised `<p2p_relay_url>/ping` and local `iroh` UDP endpoint bind), `--json` |
 
 All `job` commands accept `-o/--output text|json` (default `text`) and read
 `ANYSERVE_TOKEN` / `ANYSERVE_NAMESPACE`. `--journal` and `--ephemeral` are
@@ -403,6 +401,9 @@ mutually exclusive. Use each command's `--help` for accepted values.
 | — | `ANYSERVE_AUTH_REVOCATION_URL` | Optional internal revocation snapshot URL polled when signing keys are configured; falls back when `[auth].revocation_url` is unset. |
 | `--console-listen ADDR` | — | Enables the management HTTP, WebSocket (`/ws/v2/*`), and embedded Console listener (e.g. `127.0.0.1:3001` or `0.0.0.0:3001`) without a TOML file; overrides `[console].listen`. |
 | `--public-endpoint URL` | `ANYSERVE_PUBLIC_ENDPOINT` | Advertised endpoint for `/api/overview` and the Console "Connect worker" dialog. Precedence: `--public-endpoint` > `ANYSERVE_PUBLIC_ENDPOINT` > `[console].public_endpoint`. |
+| `--p2p-relay` | `ANYSERVE_P2P_RELAY_ENABLED` | Enables the embedded authenticated `iroh-relay` on `/p2p/relay`, `/p2p/ping`, and `/p2p/generate_204` (requires `--console-listen` / `[console].enabled = true`). |
+| `--p2p-relay-url URL` | `ANYSERVE_P2P_RELAY_URL` | Public base URL advertised in `/api/info` and `/api/overview` for the embedded P2P relay (e.g. `https://relay.example.com/p2p`). |
+| — | `ANYSERVE_P2P_RELAY_AUTH_TOKEN` | Optional dedicated bearer token for `/p2p/relay` (when unset, `/p2p/relay` authenticates peers against the server's active `AuthPolicy`). |
 | — | `ANYSERVE_CONSOLE_AUTH_PORTAL_URL` | Optional portal URL exposed via unauthenticated `/api/info` and Console links ("Sign in with GitHub" / "Manage Tokens"); overrides `[console].auth_portal_url`. |
 | — | `ANYSERVE_AUTH_GUEST_ENABLED` | Opt-in toggle on `anyserve-auth-github` (default `false`). When `true`, enables `POST /auth/api/guest` to mint stateless 30-minute `asv1.` client+worker pairs in isolated `guest-<12hex>` namespaces with zero SQLite writes, bounded by per-client (`ANYSERVE_AUTH_GUEST_RATE_LIMIT_PER_IP`, default `10`/10m; IPv6 bucketed by `/64`, IPv4-mapped IPv6 normalized to IPv4), global burst (`ANYSERVE_AUTH_GUEST_RATE_LIMIT_GLOBAL`, default `30`/m), and total active-TTL ceiling (`ANYSERVE_AUTH_GUEST_MAX_ACTIVE`, default `200` concurrent unexpired sandboxes). TTL via `ANYSERVE_AUTH_GUEST_TTL_SECS` (default `1800`, clamped `60..=86400`). Set `ANYSERVE_AUTH_TRUST_PROXY=true` only behind a trusted reverse proxy (e.g. Caddy) so client IP extraction uses the rightmost non-empty entry of the last `X-Forwarded-For` header line; when `false` (default), forwarding headers are ignored and peer socket IP is used directly. Note: `guest-*` sandboxes share global `[runtime]` limits (`max_sessions`, `max_pending_jobs`, `max_terminal_jobs`) with authenticated tenants, so keep `ANYSERVE_AUTH_GUEST_MAX_ACTIVE` and `[runtime.tenant_quotas]` with a `[[runtime.tenant_quotas.prefix_overrides]]` rule for `prefix = "guest-"` (Rust control plane only) configured before enabling guests in production. |
 | `--memory-limit MB` | `ANYSERVE_MEMORY_LIMIT_MB` | Scales unspecified `max_pending_bytes` (25%), `max_result_bytes` (25%), and `max_event_bytes` (10%) from a total RAM budget while preserving explicit TOML limits. |

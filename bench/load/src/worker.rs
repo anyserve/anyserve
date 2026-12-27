@@ -199,12 +199,15 @@ async fn execute(
 #[cfg(test)]
 mod tests;
 
-async fn send(control: &mpsc::Sender<v2::WorkerMessage>, msg: v2::worker_message::Msg) -> Result {
+pub(super) async fn send(
+    control: &mpsc::Sender<v2::WorkerMessage>,
+    msg: v2::worker_message::Msg,
+) -> Result {
     control.send(v2::WorkerMessage { msg: Some(msg) }).await?;
     Ok(())
 }
 
-async fn credit(
+pub(super) async fn credit(
     control: &mpsc::Sender<v2::WorkerMessage>,
     concurrency: u32,
     active: usize,

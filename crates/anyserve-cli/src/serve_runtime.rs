@@ -8,7 +8,8 @@ use anyserve_core::auth::{AuthLayer, AuthPolicy};
 use anyserve_core::client_service::ClientGrpcService;
 use anyserve_core::router::RuntimeRouter;
 use anyserve_core::runtime::Runtime;
-use anyserve_core::sharding::{RebalanceInput, ShardLeaseOwner, plan_next_move};
+use anyserve_core::runtime::api::RuntimeConfig;
+use anyserve_core::sharding::{MAX_SHARD_COUNT, RebalanceInput, ShardLeaseOwner, plan_next_move};
 use anyserve_core::worker_service::WorkerGrpcService;
 use anyserve_proto::v2::{client_server::ClientServer, worker_server::WorkerServer};
 use clap::Args;
@@ -18,6 +19,7 @@ use tonic::transport::server::TcpIncoming;
 use tonic::transport::{Identity, Server, ServerTlsConfig};
 use tracing::{info, warn};
 
+use crate::normalize_http_base;
 use crate::serve_config::{
     AuthRevocationConfig, AutoTokens, GrpcConfig, ResolvedServeConfig, ServeOverrides,
     nonempty_trimmed, sqlite_sibling_path,
@@ -47,11 +49,12 @@ pub(crate) struct StartupSummary<'a> {
     pub console_addr: Option<SocketAddr>,
     pub embedded_console_ui: bool,
     pub public_endpoint: Option<&'a str>,
+    pub p2p_relay_url: Option<&'a str>,
     pub auth_enabled: bool,
     pub auto_tokens: Option<&'a AutoTokens>,
 }
 
-fn connectable_socket_addr(addr: SocketAddr) -> SocketAddr {
+fn connectable_addr(addr: SocketAddr) -> SocketAddr {
     match addr {
         SocketAddr::V4(v4) if v4.ip().is_unspecified() => {
             SocketAddr::from(([127, 0, 0, 1], v4.port()))
@@ -63,225 +66,201 @@ fn connectable_socket_addr(addr: SocketAddr) -> SocketAddr {
     }
 }
 
-fn percent_encode_uri_component(input: &str) -> String {
+fn percent_encode(input: &str) -> String {
     use std::fmt::Write;
-
-    let mut encoded = String::with_capacity(input.len());
-    for byte in input.bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
-            encoded.push(char::from(byte));
+    let mut out = String::with_capacity(input.len());
+    for b in input.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(char::from(b));
         } else {
-            let _ = write!(encoded, "%{byte:02X}");
+            let _ = write!(out, "%{b:02X}");
         }
     }
-    encoded
+    out
 }
 
-fn console_http_base_url(console_addr: SocketAddr, public_endpoint: Option<&str>) -> String {
+fn console_http_base(console_addr: SocketAddr, public_endpoint: Option<&str>) -> String {
     if let Some(raw) = public_endpoint {
-        let trimmed = raw.trim();
-        let without_fragment = trimmed.split('#').next().unwrap_or(trimmed).trim();
-        let base = without_fragment.trim_end_matches('/');
-        if let Some((scheme, rest)) = base.split_once("://")
-            && !rest.is_empty()
-        {
-            if scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("wss") {
-                return format!("https://{rest}");
-            }
-            if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("ws") {
-                return format!("http://{rest}");
-            }
+        let base = normalize_http_base(raw);
+        if base.starts_with("http://") || base.starts_with("https://") {
+            return base;
         }
     }
-    format!("http://{}", connectable_socket_addr(console_addr))
+    format!("http://{}", connectable_addr(console_addr))
 }
 
-fn console_login_url(summary: &StartupSummary<'_>) -> Option<String> {
-    let console_addr = summary.console_addr?;
-    let auto = summary.auto_tokens?;
-    let token = auto.client_token.trim();
-    if token.is_empty() {
-        return None;
-    }
-    let base = console_http_base_url(console_addr, summary.public_endpoint);
-    Some(format!(
-        "{base}/#token={}",
-        percent_encode_uri_component(token)
-    ))
-}
-
-pub(crate) fn format_startup_summary(summary: &StartupSummary<'_>) -> String {
+pub(crate) fn format_startup_summary(s: &StartupSummary<'_>) -> String {
     use std::fmt::Write;
-
-    let scheme = if summary.grpc_tls_enabled {
-        "https"
-    } else {
-        "http"
-    };
+    let scheme = if s.grpc_tls_enabled { "https" } else { "http" };
     let mut out = String::from("AnyServe relay ready\n");
-    match summary.grpc_addr {
-        Some(addr) => {
-            let _ = writeln!(out, "  gRPC:     {scheme}://{addr}");
+    match s.grpc_addr {
+        Some(a) => {
+            let _ = writeln!(out, "  gRPC:     {scheme}://{a}");
         }
         None => {
             let _ = writeln!(out, "  gRPC:     disabled");
         }
     }
-    match summary.console_addr {
-        Some(addr) => {
-            let ui = if summary.embedded_console_ui {
+    match s.console_addr {
+        Some(a) => {
+            let ui = if s.embedded_console_ui {
                 " (embedded UI enabled)"
             } else {
                 ""
             };
-            let _ = writeln!(out, "  Console:  http://{addr}{ui}");
+            let _ = writeln!(out, "  Console:  http://{a}{ui}");
         }
         None => {
             let _ = writeln!(out, "  Console:  disabled");
         }
     }
-    if let Some(public_endpoint) = summary.public_endpoint {
-        let _ = writeln!(out, "  Public:   {public_endpoint}");
+    if let Some(ep) = s.public_endpoint {
+        let _ = writeln!(out, "  Public:   {ep}");
     }
-
-    if let Some(auto) = summary.auto_tokens {
+    if let Some(url) = s.p2p_relay_url {
+        let _ = writeln!(out, "  P2P relay: {url}");
+    }
+    if let Some(auto) = s.auto_tokens {
         let detail = match (&auto.persisted_path, auto.reused_existing) {
-            (Some(path), true) => format!("auto-token loaded from {}", path.display()),
-            (Some(path), false) => format!("auto-generated, saved to {}", path.display()),
-            (None, _) => "auto-generated, ephemeral".to_string(),
+            (Some(p), true) => format!("auto-token loaded from {}", p.display()),
+            (Some(p), false) => format!("auto-generated, saved to {}", p.display()),
+            (None, _) => "auto-generated, ephemeral".into(),
         };
-        let _ = writeln!(out, "  Auth:     enabled ({detail})");
-        let _ = writeln!(out, "  Client token: {}", auto.client_token);
-        let _ = writeln!(out, "  Worker token: {}", auto.worker_token);
+        let _ = writeln!(
+            out,
+            "  Auth:     enabled ({detail})\n  Client token: {}\n  Worker token: {}",
+            auto.client_token, auto.worker_token
+        );
     } else {
-        let state = if summary.auth_enabled {
-            "enabled"
-        } else {
-            "disabled (anonymous)"
-        };
-        let _ = writeln!(out, "  Auth:     {state}");
+        let _ = writeln!(
+            out,
+            "  Auth:     {}",
+            if s.auth_enabled {
+                "enabled"
+            } else {
+                "disabled (anonymous)"
+            }
+        );
     }
-    if let Some(login_url) = console_login_url(summary) {
-        let _ = writeln!(out, "  Console login: {login_url}");
+    if let (Some(addr), Some(auto)) = (s.console_addr, s.auto_tokens)
+        && !auto.client_token.trim().is_empty()
+    {
+        let _ = writeln!(
+            out,
+            "  Console login: {}/#token={}",
+            console_http_base(addr, s.public_endpoint),
+            percent_encode(auto.client_token.trim())
+        );
     }
-
-    let endpoint = summary
+    let endpoint = s
         .public_endpoint
         .map(str::to_owned)
         .or_else(|| {
-            summary
-                .grpc_addr
-                .map(|a| format!("{scheme}://{}", connectable_socket_addr(a)))
+            s.grpc_addr
+                .map(|a| format!("{scheme}://{}", connectable_addr(a)))
         })
         .or_else(|| {
-            summary
-                .console_addr
-                .map(|a| format!("ws://{}", connectable_socket_addr(a)))
+            s.console_addr
+                .map(|a| format!("ws://{}", connectable_addr(a)))
         });
-    if let Some(endpoint) = endpoint {
-        let token = match (summary.auto_tokens, summary.auth_enabled) {
+    if let Some(ep) = endpoint {
+        let tok = match (s.auto_tokens, s.auth_enabled) {
             (Some(auto), _) => auto.client_token.as_str(),
             (None, true) => "<client-or-worker-token>",
             (None, false) => "\"\"",
         };
         let _ = writeln!(
             out,
-            "  Quickstart:\n    export ANYSERVE_ENDPOINT={endpoint}\n    export ANYSERVE_TOKEN={token}"
+            "  Quickstart:\n    export ANYSERVE_ENDPOINT={ep}\n    export ANYSERVE_TOKEN={tok}"
         );
     }
-
     out.trim_end_matches('\n').to_owned()
 }
 
-fn emit_startup_ready(summary: &StartupSummary<'_>, json_logs: bool) {
+fn emit_startup_ready(s: &StartupSummary<'_>, json_logs: bool) {
     if json_logs {
-        let grpc_str = summary.grpc_addr.map(|a| a.to_string());
-        let console_str = summary.console_addr.map(|a| a.to_string());
+        let grpc = s.grpc_addr.map(|a| a.to_string());
+        let console = s.console_addr.map(|a| a.to_string());
         let auto_token_source =
-            summary
-                .auto_tokens
-                .map(|auto| match (&auto.persisted_path, auto.reused_existing) {
+            s.auto_tokens
+                .map(|a| match (&a.persisted_path, a.reused_existing) {
                     (Some(_), true) => "reloaded",
                     (Some(_), false) => "persisted",
                     (None, _) => "ephemeral",
                 });
-        let auto_token_path = summary
+        let auto_token_path = s
             .auto_tokens
-            .and_then(|auto| auto.persisted_path.as_ref())
+            .and_then(|a| a.persisted_path.as_ref())
             .map(|p| p.display().to_string());
         info!(
-            grpc = grpc_str.as_deref(),
-            grpc_tls = summary.grpc_tls_enabled,
-            console = console_str.as_deref(),
-            embedded_ui = summary.embedded_console_ui,
-            public_endpoint = summary.public_endpoint,
-            auth_enabled = summary.auth_enabled,
+            grpc = grpc.as_deref(),
+            grpc_tls = s.grpc_tls_enabled,
+            console = console.as_deref(),
+            embedded_ui = s.embedded_console_ui,
+            public_endpoint = s.public_endpoint,
+            p2p_relay_url = s.p2p_relay_url,
+            auth_enabled = s.auth_enabled,
             auto_token_source,
             auto_token_path = auto_token_path.as_deref(),
             "anyserve relay ready"
         );
     } else {
-        eprintln!("{}", format_startup_summary(summary));
+        eprintln!("{}", format_startup_summary(s));
     }
 }
 
 pub(crate) fn validate_listeners(config: &ResolvedServeConfig) -> Result<()> {
-    if !config.grpc.enabled && config.console.is_none() {
-        anyhow::bail!("cannot disable gRPC server when console server is also disabled");
+    anyhow::ensure!(
+        config.grpc.enabled || config.console.is_some(),
+        "cannot disable gRPC server when console server is also disabled"
+    );
+    if config.p2p.relay_enabled {
+        #[cfg(not(feature = "direct"))]
+        anyhow::bail!(
+            "embedded P2P relay requires building anyserve with the 'direct' feature enabled"
+        );
+        #[cfg(feature = "direct")]
+        anyhow::ensure!(
+            config.console.is_some(),
+            "embedded P2P relay requires the HTTP console listener (--console-listen or [console])"
+        );
     }
     Ok(())
 }
 
-async fn load_grpc_tls_config(config: &GrpcConfig) -> Result<Option<ServerTlsConfig>> {
+async fn load_grpc_tls(config: &GrpcConfig) -> Result<Option<ServerTlsConfig>> {
     if !config.tls_enabled {
         return Ok(None);
     }
-    let cert_file = config
+    let cert = config
         .cert_file
         .as_deref()
-        .ok_or_else(|| anyhow::anyhow!("--grpc-cert-file is required when TLS is enabled"))?;
-    let key_file = config
+        .context("--grpc-cert-file is required when TLS is enabled")?;
+    let key = config
         .key_file
         .as_deref()
-        .ok_or_else(|| anyhow::anyhow!("--grpc-key-file is required when TLS is enabled"))?;
-    let identity = Identity::from_pem(
-        tokio::fs::read(cert_file)
+        .context("--grpc-key-file is required when TLS is enabled")?;
+    let id = Identity::from_pem(
+        tokio::fs::read(cert)
             .await
             .context("read tls certificate")?,
-        tokio::fs::read(key_file)
-            .await
-            .context("read tls private key")?,
+        tokio::fs::read(key).await.context("read tls private key")?,
     );
-    Ok(Some(ServerTlsConfig::new().identity(identity)))
+    Ok(Some(ServerTlsConfig::new().identity(id)))
 }
 
-async fn bind_listener(
+async fn bind_opt(
     addr: Option<SocketAddr>,
     label: &str,
 ) -> Result<Option<(tokio::net::TcpListener, SocketAddr)>> {
-    let Some(addr) = addr else {
-        return Ok(None);
-    };
-    let listener = tokio::net::TcpListener::bind(addr)
+    let Some(addr) = addr else { return Ok(None) };
+    let l = tokio::net::TcpListener::bind(addr)
         .await
         .with_context(|| format!("bind {label} listener {addr}"))?;
-    let bound = listener
+    let bound = l
         .local_addr()
         .with_context(|| format!("read bound {label} address"))?;
-    Ok(Some((listener, bound)))
-}
-
-async fn bind_listeners(
-    grpc_addr: Option<SocketAddr>,
-    console_addr: Option<SocketAddr>,
-) -> Result<(
-    Option<(tokio::net::TcpListener, SocketAddr)>,
-    Option<(tokio::net::TcpListener, SocketAddr)>,
-)> {
-    Ok((
-        bind_listener(grpc_addr, "gRPC").await?,
-        bind_listener(console_addr, "console").await?,
-    ))
+    Ok(Some((l, bound)))
 }
 
 pub(crate) async fn run(args: ServeArgs, json_logs: bool) -> Result<()> {
@@ -297,225 +276,219 @@ pub(crate) async fn run(args: ServeArgs, json_logs: bool) -> Result<()> {
     let console_addr = config
         .console
         .as_ref()
-        .map(|console| resolve_socket_addr(&console.listen))
+        .map(|c| resolve_socket_addr(&c.listen))
         .transpose()?;
     let grpc_tls = if config.grpc.enabled {
-        load_grpc_tls_config(&config.grpc).await?
+        load_grpc_tls(&config.grpc).await?
     } else {
         None
     };
-
+    let runtime_mode = config.runtime_mode();
     let settings_path =
         sqlite_sibling_path(config.runtime.journal.as_ref(), "runtime-settings.json");
 
-    let mut runtime_config = config.runtime.clone();
-    if let Some(pg) = runtime_config
-        .journal
-        .as_mut()
-        .and_then(|j| j.postgres.as_mut())
+    let ResolvedServeConfig {
+        config_path,
+        grpc,
+        mut runtime,
+        console: console_config,
+        public_endpoint,
+        auth,
+        auth_revocation,
+        auto_tokens,
+        p2p,
+    } = config;
+
+    if let Some(pg) = runtime.journal.as_mut().and_then(|j| j.postgres.as_mut())
         && pg.advertise_endpoint.is_none()
     {
         pg.advertise_endpoint = nonempty_trimmed(std::env::var("ANYSERVE_ADVERTISE_ENDPOINT").ok())
             .or_else(|| {
-                config
-                    .console
+                console_config
                     .as_ref()
                     .and_then(|c| c.public_endpoint.clone())
             })
             .or_else(|| {
-                config.console.as_ref().and_then(|c| {
-                    let listen = c.listen.trim();
-                    (!listen.starts_with("0.0.0.0:")
-                        && !listen.starts_with("[::]:")
-                        && !listen.ends_with(":0"))
-                    .then(|| format!("http://{listen}"))
+                console_config.as_ref().and_then(|c| {
+                    let l = c.listen.trim();
+                    (!l.starts_with("0.0.0.0:") && !l.starts_with("[::]:") && !l.ends_with(":0"))
+                        .then(|| format!("http://{l}"))
                 })
             });
     }
-    let configured_shards = runtime_config
+
+    let has_pg = runtime
         .journal
         .as_ref()
-        .and_then(|journal| journal.postgres.as_ref())
-        .map(|postgres| postgres.shard_count)
-        .unwrap_or(1);
+        .and_then(|j| j.postgres.as_ref())
+        .is_some();
+    let configured_shards = runtime
+        .journal
+        .as_ref()
+        .and_then(|j| j.postgres.as_ref())
+        .map_or(1, |p| p.shard_count);
     let shard_count = requested_shards.unwrap_or(configured_shards);
     anyhow::ensure!(
-        (1..=anyserve_core::sharding::MAX_SHARD_COUNT).contains(&shard_count),
-        "--shards must be between 1 and {}",
-        anyserve_core::sharding::MAX_SHARD_COUNT
+        (1..=MAX_SHARD_COUNT).contains(&shard_count),
+        "--shards must be between 1 and {MAX_SHARD_COUNT}"
     );
-    if shard_count > 1
-        && runtime_config
-            .journal
-            .as_ref()
-            .and_then(|journal| journal.postgres.as_ref())
-            .is_none()
-    {
-        anyhow::bail!("--shards requires the PostgreSQL journal backend");
-    }
-    if let Some(postgres) = runtime_config
-        .journal
-        .as_mut()
-        .and_then(|journal| journal.postgres.as_mut())
-    {
-        if shard_count > 1 && postgres.shard_id != 0 {
+    anyhow::ensure!(
+        shard_count == 1 || has_pg,
+        "--shards requires the PostgreSQL journal backend"
+    );
+    if let Some(pg) = runtime.journal.as_mut().and_then(|j| j.postgres.as_mut()) {
+        if shard_count > 1 && pg.shard_id != 0 {
             warn!(
-                configured_shard_id = postgres.shard_id,
-                "ignoring journal.shard_id because this process hosts every configured shard"
+                configured_shard_id = pg.shard_id,
+                "ignoring journal.shard_id because this process hosts every shard"
             );
         }
-        postgres.shard_count = shard_count;
-        postgres.shard_id = 0;
-    }
-    let mut runtimes = Vec::with_capacity(shard_count as usize);
-    for shard_id in 0..shard_count {
-        let mut shard_config = runtime_config.clone();
-        if let Some(postgres) = shard_config
-            .journal
-            .as_mut()
-            .and_then(|journal| journal.postgres.as_mut())
-        {
-            postgres.shard_count = shard_count;
-            postgres.shard_id = shard_id;
-        }
-        runtimes.push(
-            Runtime::start(shard_config)
-                .await
-                .with_context(|| format!("start execution runtime for shard {shard_id}"))?,
-        );
-    }
-    let router = RuntimeRouter::new(runtimes, shard_count)
-        .context("build namespace shard runtime router")?;
-    let runtime = router.primary();
-    if let Some(ref path) = settings_path {
-        match crate::serve_console::settings::SettingsStore::load_file(path) {
-            Ok(Some(saved)) => match runtime.update_live_settings(saved) {
-                Ok(_) => {
-                    info!(path = %path.display(), "loaded persisted runtime settings overrides")
-                }
-                Err(error) => warn!(
-                    path = %path.display(),
-                    error = %error,
-                    "ignoring invalid persisted runtime settings overrides"
-                ),
-            },
-            Ok(None) => {}
-            Err(error) => warn!(
-                path = %path.display(),
-                error = %error,
-                "failed to read persisted runtime settings overrides; using startup config"
-            ),
-        }
-    }
-    let auth = Arc::new(config.auth.clone());
-    if !auth.is_enabled() {
-        warn!(
-            "auth is disabled; any client can reach the control plane (set [auth] tokens before exposing it beyond a trusted network)"
-        );
+        pg.shard_count = shard_count;
+        pg.shard_id = 0;
     }
 
-    let (grpc_bound, console_bound) = match bind_listeners(grpc_addr, console_addr).await {
-        Ok(bound) => bound,
-        Err(err) => {
-            router.shutdown().await;
-            return Err(err);
-        }
-    };
-    let grpc_bound_addr = grpc_bound.as_ref().map(|(_, addr)| *addr);
-    let console_bound_addr = console_bound.as_ref().map(|(_, addr)| *addr);
-
-    let tls = config.grpc.tls_enabled;
-    let grpc_listen_display = match grpc_bound_addr {
-        Some(bound) if config.grpc.port == 0 => format_host_port(&config.grpc.host, bound.port()),
-        _ => format_host_port(&config.grpc.host, config.grpc.port),
-    };
-    let runtime_mode = config.runtime_mode();
-    let config_path = config.config_path;
-    let console_config = config.console;
-    let public_endpoint = config.public_endpoint;
-    let auth_revocation = config.auth_revocation;
-    let auto_tokens = config.auto_tokens;
-
-    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-
-    let has_leased_journal = runtime_config
+    let has_leased_journal = runtime
         .journal
         .as_ref()
         .is_some_and(|j| j.postgres.is_some() || j.cloudflare.is_some());
-    let supervisor_task = has_leased_journal.then(|| {
+    let pg_rebalance_info = runtime
+        .journal
+        .as_ref()
+        .and_then(|j| j.postgres.as_ref())
+        .filter(|_| shard_count > 1)
+        .and_then(|pg| {
+            Some((
+                pg.url.clone(),
+                pg.schema.clone(),
+                pg.advertise_endpoint.clone()?,
+            ))
+        });
+    let supervisor_config = has_leased_journal.then(|| runtime.clone());
+
+    let mut runtimes = Vec::with_capacity(shard_count as usize);
+    if shard_count == 1 {
+        runtimes.push(
+            Runtime::start(runtime)
+                .await
+                .context("start execution runtime for shard 0")?,
+        );
+    } else {
+        for shard_id in 0..shard_count {
+            let mut shard_cfg = runtime.clone();
+            if let Some(pg) = shard_cfg.journal.as_mut().and_then(|j| j.postgres.as_mut()) {
+                pg.shard_count = shard_count;
+                pg.shard_id = shard_id;
+            }
+            runtimes.push(
+                Runtime::start(shard_cfg)
+                    .await
+                    .with_context(|| format!("start execution runtime for shard {shard_id}"))?,
+            );
+        }
+    }
+    let router = RuntimeRouter::new(runtimes, shard_count)
+        .context("build namespace shard runtime router")?;
+    if let Some(ref path) = settings_path {
+        match crate::serve_console::settings::SettingsStore::load_file(path) {
+            Ok(Some(saved)) => match router.primary().update_live_settings(saved) {
+                Ok(_) => {
+                    info!(path = %path.display(), "loaded persisted runtime settings overrides")
+                }
+                Err(error) => {
+                    warn!(path = %path.display(), %error, "ignoring invalid persisted settings")
+                }
+            },
+            Ok(None) => {}
+            Err(error) => {
+                warn!(path = %path.display(), %error, "failed reading persisted settings")
+            }
+        }
+    }
+
+    let auth = Arc::new(auth);
+    if !auth.is_enabled() {
+        warn!("auth is disabled; configure [auth] tokens before exposing beyond a trusted network");
+    }
+
+    let (grpc_bound, console_bound) = match async {
+        anyhow::Ok((
+            bind_opt(grpc_addr, "gRPC").await?,
+            bind_opt(console_addr, "console").await?,
+        ))
+    }
+    .await
+    {
+        Ok(bound) => bound,
+        Err(e) => {
+            router.shutdown().await;
+            return Err(e);
+        }
+    };
+    let grpc_bound_addr = grpc_bound.as_ref().map(|(_, a)| *a);
+    let console_bound_addr = console_bound.as_ref().map(|(_, a)| *a);
+
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let supervisor_task = supervisor_config.map(|cfg| {
         tokio::spawn(supervise_shards(
             router.clone(),
-            runtime_config.clone(),
+            cfg,
             shard_count,
             shutdown_tx.subscribe(),
         ))
     });
-    let rebalance_task = runtime_config
-        .journal
-        .as_ref()
-        .and_then(|journal| journal.postgres.as_ref())
-        .filter(|_| shard_count > 1)
-        .and_then(|postgres| {
-            let endpoint = postgres.advertise_endpoint.clone()?;
-            Some(tokio::spawn(run_rebalance_loop(
-                postgres.url.clone(),
-                postgres.schema.clone(),
-                endpoint,
-                router.clone(),
-                shutdown_tx.subscribe(),
-            )))
-        });
+    let rebalance_task = pg_rebalance_info.map(|(url, schema, ep)| {
+        tokio::spawn(run_rebalance_loop(
+            url,
+            schema,
+            ep,
+            router.clone(),
+            shutdown_tx.subscribe(),
+        ))
+    });
     let settings_sync_task = router.primary().supports_cluster_settings().then(|| {
-        let settings_sync_router = router.clone();
-        let mut settings_sync_shutdown = shutdown_tx.subscribe();
+        let sync_router = router.clone();
+        let mut sync_shutdown = shutdown_tx.subscribe();
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_secs(2));
             loop {
                 tokio::select! {
                     _ = interval.tick() => {
-                        for runtime in settings_sync_router.runtimes().iter() {
-                            if let Err(error) = runtime.refresh_persisted_live_settings().await {
-                                warn!(error = %error, "persisted settings refresh failed");
+                        for rt in sync_router.runtimes().iter() {
+                            if let Err(error) = rt.refresh_persisted_live_settings().await {
+                                warn!(%error, "persisted settings refresh failed");
                             }
                         }
                     }
-                    changed = settings_sync_shutdown.changed() => {
-                        if changed.is_err() || *settings_sync_shutdown.borrow() {
-                            break;
-                        }
-                    }
+                    r = sync_shutdown.changed() => if r.is_err() || *sync_shutdown.borrow() { break },
                 }
             }
         })
     });
 
-    // Run one bounded startup revocation sync before serving traffic to close
-    // the restart window when the auth service is reachable.
-    let mut revocation_sync_ok: Option<Arc<AtomicBool>> = None;
+    let mut revocation_sync_ok = None;
     if let Some(rev_cfg) = auth_revocation {
         let sync_ok = Arc::new(AtomicBool::new(false));
         revocation_sync_ok = Some(Arc::clone(&sync_ok));
-        match build_revocation_http_client() {
+        match reqwest::Client::builder()
+            .timeout(Duration::from_secs(5))
+            .build()
+        {
             Ok(client) => {
-                let (initial_failures, initial_error) = match tokio::time::timeout(
+                let (init_fails, init_err) = match tokio::time::timeout(
                     REVOCATION_STARTUP_TIMEOUT,
                     poll_revocations_once_all(&client, &rev_cfg, &auth, &router, &sync_ok),
                 )
                 .await
                 {
-                    Ok(Ok(())) => (0u32, None),
-                    Ok(Err(error)) => {
-                        warn!(
-                            url = %rev_cfg.url,
-                            error = %error,
-                            "initial auth revocation sync failed; continuing with background polling"
-                        );
-                        (1u32, Some(error))
+                    Ok(Ok(())) => (0, None),
+                    Ok(Err(e)) => {
+                        warn!(url = %rev_cfg.url, error = %e, "initial auth revocation sync failed");
+                        (1, Some(e))
                     }
                     Err(_) => {
                         let msg = "initial auth revocation sync timed out".to_owned();
-                        warn!(url = %rev_cfg.url, "{msg}; continuing with background polling");
-                        (1u32, Some(msg))
+                        warn!(url = %rev_cfg.url, "{msg}");
+                        (1, Some(msg))
                     }
                 };
                 tokio::spawn(run_revocation_poller(
@@ -524,21 +497,42 @@ pub(crate) async fn run(args: ServeArgs, json_logs: bool) -> Result<()> {
                     Arc::clone(&auth),
                     router.clone(),
                     sync_ok,
-                    initial_failures,
-                    initial_error,
+                    init_fails,
+                    init_err,
                     shutdown_tx.subscribe(),
                 ));
             }
-            Err(error) => {
-                warn!(%error, "build HTTP client for auth revocation poller");
-            }
+            Err(error) => warn!(%error, "build HTTP client for auth revocation poller"),
         }
     }
 
+    let p2p_relay_url = p2p
+        .relay_url
+        .as_deref()
+        .map(|u| u.trim_end_matches('/').to_owned())
+        .or_else(|| {
+            p2p.relay_enabled
+                .then_some(console_bound_addr)
+                .flatten()
+                .map(|a| format!("{}/p2p", console_http_base(a, public_endpoint.as_deref())))
+        });
+    #[cfg(feature = "direct")]
+    let p2p_relay = p2p.relay_enabled.then(|| {
+        crate::p2p_relay::EmbeddedP2pRelay::new(
+            Arc::clone(&auth),
+            p2p.relay_auth_token.clone(),
+            p2p.max_relay_clients,
+        )
+    });
+
+    let grpc_listen = match grpc_bound_addr {
+        Some(b) if grpc.port == 0 => format_host_port(&grpc.host, b.port()),
+        _ => format_host_port(&grpc.host, grpc.port),
+    };
     let console_meta = ControlPlaneMetadata {
-        grpc_enabled: config.grpc.enabled,
-        grpc_listen: grpc_listen_display,
-        grpc_tls_enabled: tls,
+        grpc_enabled: grpc.enabled,
+        grpc_listen,
+        grpc_tls_enabled: grpc.tls_enabled,
         public_endpoint: console_config
             .as_ref()
             .and_then(|c| c.public_endpoint.clone()),
@@ -548,13 +542,17 @@ pub(crate) async fn run(args: ServeArgs, json_logs: bool) -> Result<()> {
         public_demo_namespace: console_config
             .as_ref()
             .and_then(|c| c.public_demo_namespace.clone()),
+        p2p_relay_enabled: p2p.relay_enabled,
+        p2p_relay_url: p2p_relay_url.clone(),
+        #[cfg(feature = "direct")]
+        p2p_relay,
         revocation_sync_ok,
         settings_path,
     };
 
     let mut servers = tokio::task::JoinSet::new();
     if let Some((listener, _)) = grpc_bound {
-        servers.spawn(run_grpc_server_with_router(
+        servers.spawn(run_grpc_server(
             listener,
             grpc_tls,
             router.clone(),
@@ -576,6 +574,7 @@ pub(crate) async fn run(args: ServeArgs, json_logs: bool) -> Result<()> {
         ));
     }
 
+    let tls = grpc.tls_enabled;
     match (grpc_bound_addr, config_path.as_ref().map(|p| p.display())) {
         (Some(grpc), Some(cfg)) => info!(%grpc, tls, config = %cfg, "control plane started"),
         (Some(grpc), None) => info!(%grpc, tls, "control plane started"),
@@ -586,36 +585,35 @@ pub(crate) async fn run(args: ServeArgs, json_logs: bool) -> Result<()> {
         info!(
             %console,
             embedded_ui = cfg!(feature = "embed-console"),
+            p2p_relay = p2p.relay_enabled,
+            p2p_relay_url = p2p_relay_url.as_deref(),
             "console api started"
         );
     }
-
-    let summary = StartupSummary {
-        grpc_addr: grpc_bound_addr,
-        grpc_tls_enabled: tls,
-        console_addr: console_bound_addr,
-        embedded_console_ui: cfg!(feature = "embed-console"),
-        public_endpoint: public_endpoint.as_deref(),
-        auth_enabled: auth.is_enabled(),
-        auto_tokens: auto_tokens.as_ref(),
-    };
-    emit_startup_ready(&summary, json_logs);
+    emit_startup_ready(
+        &StartupSummary {
+            grpc_addr: grpc_bound_addr,
+            grpc_tls_enabled: grpc.tls_enabled,
+            console_addr: console_bound_addr,
+            embedded_console_ui: cfg!(feature = "embed-console"),
+            public_endpoint: public_endpoint.as_deref(),
+            p2p_relay_url: p2p_relay_url.as_deref(),
+            auth_enabled: auth.is_enabled(),
+            auto_tokens: auto_tokens.as_ref(),
+        },
+        json_logs,
+    );
 
     let failure = tokio::select! {
-        signal = shutdown_signal() => { signal?; None }
+        sig = shutdown_signal() => { sig?; None }
         ended = servers.join_next() => Some(match ended {
-            Some(Ok(Err(error))) => error,
-            Some(Err(error)) => error.into(),
+            Some(Ok(Err(e))) => e,
+            Some(Err(e)) => e.into(),
             _ => anyhow::anyhow!("a configured server stopped unexpectedly"),
         }),
     };
-    // 1. Begin runtime drain FIRST while listeners are still open so /readyz
-    //    and gRPC health flip to NOT_SERVING immediately and connected workers
-    //    actually receive Drain frames over live streams.
     router.begin_drain();
     let _ = shutdown_tx.send(true);
-    // 2. Give active streams a short bounded grace window to deliver Drain
-    //    frames and finish fast in-flight RPCs before relinquishing the lease.
     let drained = tokio::time::timeout(Duration::from_secs(2), async {
         while let Some(joined) = servers.join_next().await {
             if let Ok(Err(error)) = joined {
@@ -627,38 +625,29 @@ pub(crate) async fn run(args: ServeArgs, json_logs: bool) -> Result<()> {
     if drained.is_err() {
         servers.abort_all();
     }
-    // 3. Stop shard supervisors before the final runtime snapshot so a
-    // replacement cannot appear after shutdown has begun.
-    if let Some(supervisor_task) = supervisor_task {
-        let _ = tokio::time::timeout(Duration::from_secs(2), supervisor_task).await;
+    if let Some(t) = supervisor_task {
+        let _ = tokio::time::timeout(Duration::from_secs(2), t).await;
     }
-    if let Some(rebalance_task) = rebalance_task {
-        rebalance_task.abort();
+    if let Some(t) = rebalance_task {
+        t.abort();
     }
-    if let Some(settings_sync_task) = settings_sync_task {
-        settings_sync_task.abort();
+    if let Some(t) = settings_sync_task {
+        t.abort();
     }
-    // 4. Flush pending journal commits and relinquish scheduler_lease cleanly.
     router.shutdown().await;
-    if let Some(error) = failure {
-        return Err(error);
+    if let Some(err) = failure {
+        return Err(err);
     }
     Ok(())
 }
 
-fn build_revocation_http_client() -> Result<reqwest::Client, reqwest::Error> {
-    reqwest::Client::builder()
-        .timeout(Duration::from_secs(5))
-        .build()
-}
-
-fn next_revocation_delay(base: Duration, consecutive_failures: u32) -> Duration {
-    if consecutive_failures == 0 {
-        return base;
+fn next_revocation_delay(base: Duration, failures: u32) -> Duration {
+    if failures == 0 {
+        base
+    } else {
+        base.saturating_mul(1u32 << failures.min(10))
+            .min(REVOCATION_MAX_BACKOFF.max(base))
     }
-    let max_delay = REVOCATION_MAX_BACKOFF.max(base);
-    let factor = 1u32 << consecutive_failures.min(10);
-    base.saturating_mul(factor).min(max_delay)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -668,38 +657,30 @@ async fn run_revocation_poller(
     auth: Arc<AuthPolicy>,
     router: RuntimeRouter,
     sync_ok: Arc<AtomicBool>,
-    mut consecutive_failures: u32,
+    mut failures: u32,
     mut last_error: Option<String>,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) {
     loop {
-        let delay = next_revocation_delay(cfg.poll_interval, consecutive_failures);
         tokio::select! {
-            _ = tokio::time::sleep(delay) => {}
-            _ = shutdown.changed() => {
-                if *shutdown.borrow() {
-                    break;
-                }
-            }
+            _ = tokio::time::sleep(next_revocation_delay(cfg.poll_interval, failures)) => {}
+            _ = shutdown.changed() => if *shutdown.borrow() { break },
         }
         if *shutdown.borrow() {
             break;
         }
         match poll_revocations_once_all(&client, &cfg, &auth, &router, &sync_ok).await {
             Ok(()) => {
-                consecutive_failures = 0;
+                failures = 0;
                 last_error = None;
             }
             Err(error) => {
-                consecutive_failures = consecutive_failures.saturating_add(1);
-                let changed = last_error.as_deref() != Some(error.as_str());
-                if consecutive_failures == 1 || consecutive_failures.is_multiple_of(10) || changed {
-                    warn!(
-                        url = %cfg.url,
-                        consecutive_failures,
-                        error = %error,
-                        "auth revocation sync failed"
-                    );
+                failures = failures.saturating_add(1);
+                if failures == 1
+                    || failures.is_multiple_of(10)
+                    || last_error.as_deref() != Some(error.as_str())
+                {
+                    warn!(url = %cfg.url, consecutive_failures = failures, %error, "auth revocation sync failed");
                 }
                 last_error = Some(error);
             }
@@ -714,60 +695,51 @@ async fn poll_revocations_once_all(
     router: &RuntimeRouter,
     sync_ok: &AtomicBool,
 ) -> Result<(), String> {
-    let since_version = auth.revocation_version();
+    let since = auth.revocation_version();
     let mut bearers = vec![cfg.bearer_token.clone()];
-    for candidate in auth.revocation_bearers() {
-        if !bearers.iter().any(|existing| existing == &candidate) {
-            bearers.push(candidate);
+    for b in auth.revocation_bearers() {
+        if !bearers.contains(&b) {
+            bearers.push(b);
         }
     }
-
     let mut result = Err("no revocation bearer configured".to_owned());
     for (idx, bearer) in bearers.iter().enumerate() {
         match client
             .get(&cfg.url)
-            .query(&[("since_version", since_version)])
+            .query(&[("since_version", since)])
             .bearer_auth(bearer)
             .send()
             .await
         {
-            Ok(resp) if resp.status() == reqwest::StatusCode::NOT_MODIFIED => {
+            Ok(r) if r.status() == reqwest::StatusCode::NOT_MODIFIED => {
                 auth.mark_revocation_synced();
                 result = Ok(());
                 break;
             }
-            Ok(resp) if resp.status().is_success() => {
-                match resp.json::<anyserve_core::auth::RevocationSnapshot>().await {
-                    Ok(snapshot) => {
-                        auth.apply_revocations(snapshot);
-                        result = Ok(());
-                    }
-                    Err(error) => {
-                        result = Err(format!("decode auth revocation snapshot: {error}"));
-                    }
-                }
+            Ok(r) if r.status().is_success() => {
+                result = r
+                    .json::<anyserve_core::auth::RevocationSnapshot>()
+                    .await
+                    .map(|snap| auth.apply_revocations(snap))
+                    .map_err(|e| format!("decode auth revocation snapshot: {e}"));
                 break;
             }
-            Ok(resp)
-                if resp.status() == reqwest::StatusCode::UNAUTHORIZED
-                    && idx + 1 < bearers.len() =>
-            {
+            Ok(r) if r.status() == reqwest::StatusCode::UNAUTHORIZED && idx + 1 < bearers.len() => {
                 continue;
             }
-            Ok(resp) => {
-                result = Err(format!("auth revocation endpoint status {}", resp.status()));
+            Ok(r) => {
+                result = Err(format!("auth revocation endpoint status {}", r.status()));
                 break;
             }
-            Err(error) => {
-                result = Err(format!("poll auth revocation endpoint: {error}"));
+            Err(e) => {
+                result = Err(format!("poll auth revocation endpoint: {e}"));
                 break;
             }
         }
     }
-
     sync_ok.store(result.is_ok(), Ordering::Relaxed);
-    for runtime in router.runtimes().iter() {
-        runtime.disconnect_revoked_and_expired_sessions(auth);
+    for rt in router.runtimes().iter() {
+        rt.disconnect_revoked_and_expired_sessions(auth);
     }
     result
 }
@@ -775,10 +747,9 @@ async fn poll_revocations_once_all(
 pub(crate) async fn shutdown_signal() -> Result<()> {
     #[cfg(unix)]
     {
-        let mut terminate =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-                .context("install SIGTERM handler")?;
-        tokio::select! { signal = tokio::signal::ctrl_c() => { signal.context("listen for SIGINT")?; }, _ = terminate.recv() => {} }
+        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            .context("install SIGTERM handler")?;
+        tokio::select! { s = tokio::signal::ctrl_c() => { s.context("listen for SIGINT")?; }, _ = term.recv() => {} }
     }
     #[cfg(not(unix))]
     tokio::signal::ctrl_c()
@@ -794,36 +765,27 @@ async fn run_rebalance_loop(
     router: RuntimeRouter,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) {
-    let options = match url.parse::<PgConnectOptions>() {
-        Ok(options) => options.options([
-            ("search_path", format!("\"{schema}\",pg_catalog")),
-            ("statement_timeout", "5000".to_string()),
-            ("lock_timeout", "1000".to_string()),
-        ]),
-        Err(error) => {
-            warn!(%error, "cannot start shard rebalancer with invalid PostgreSQL URL");
-            return;
-        }
+    let Ok(options) = url.parse::<PgConnectOptions>() else {
+        warn!("cannot start shard rebalancer with invalid PostgreSQL URL");
+        return;
     };
-    let pool = match PgPoolOptions::new()
+    let options = options.options([
+        ("search_path", format!("\"{schema}\",pg_catalog")),
+        ("statement_timeout", "5000".into()),
+        ("lock_timeout", "1000".into()),
+    ]);
+    let Ok(pool) = PgPoolOptions::new()
         .max_connections(2)
         .acquire_timeout(Duration::from_secs(5))
         .connect_with(options)
         .await
-    {
-        Ok(pool) => pool,
-        Err(error) => {
-            warn!(%error, "cannot start shard rebalancer PostgreSQL pool");
-            return;
-        }
+    else {
+        warn!("cannot start shard rebalancer PostgreSQL pool");
+        return;
     };
     loop {
         tokio::select! {
-            changed = shutdown.changed() => {
-                if changed.is_err() || *shutdown.borrow() {
-                    break;
-                }
-            }
+            r = shutdown.changed() => if r.is_err() || *shutdown.borrow() { break },
             _ = tokio::time::sleep(Duration::from_secs(2)) => {
                 if let Err(error) = rebalance_once(&pool, &node_endpoint, &router).await {
                     warn!(%error, "shard rebalance cycle failed");
@@ -843,17 +805,13 @@ async fn rebalance_once(
         "INSERT INTO cluster_nodes (node_id, advertise_endpoint, state, last_heartbeat_at)
          VALUES ($1, $1, 'active', clock_timestamp())
          ON CONFLICT (node_id) DO UPDATE SET
-             advertise_endpoint = EXCLUDED.advertise_endpoint,
-             state = 'active',
-             last_heartbeat_at = EXCLUDED.last_heartbeat_at",
+             advertise_endpoint = EXCLUDED.advertise_endpoint, state = 'active', last_heartbeat_at = EXCLUDED.last_heartbeat_at",
     )
     .bind(node_endpoint)
     .execute(pool)
     .await?;
     let active_nodes: Vec<String> = sqlx::query_scalar(
-        "SELECT node_id FROM cluster_nodes
-         WHERE state = 'active' AND last_heartbeat_at > clock_timestamp() - interval '15 seconds'
-         ORDER BY node_id",
+        "SELECT node_id FROM cluster_nodes WHERE state = 'active' AND last_heartbeat_at > clock_timestamp() - interval '15 seconds' ORDER BY node_id",
     )
     .fetch_all(pool)
     .await?;
@@ -888,117 +846,73 @@ async fn rebalance_once(
         now_ms: anyserve_core::now_ms(),
         cooldown_ms: 120_000,
     })
-    .map_err(|error| anyhow::anyhow!(error))?
+    .map_err(|e| anyhow::anyhow!(e))?
     else {
         return Ok(());
     };
     if move_.source != node_endpoint {
         return Ok(());
     }
-    let runtime = router
+    let rt = router
         .runtime_for_shard(move_.shard_id)
         .ok_or_else(|| anyhow::anyhow!("missing runtime for shard {}", move_.shard_id))?;
-    info!(
-        shard_id = move_.shard_id,
-        source = %move_.source,
-        destination = %move_.destination,
-        "handing off shard according to bounded-load planner"
-    );
-    runtime.handoff_to(&move_.destination).await?;
+    info!(shard_id = move_.shard_id, source = %move_.source, destination = %move_.destination, "handing off shard");
+    rt.handoff_to(&move_.destination).await?;
     Ok(())
 }
 
-async fn supervise_shard(
+async fn supervise_shards(
     router: RuntimeRouter,
-    base_config: anyserve_core::runtime::api::RuntimeConfig,
-    shard_id: u32,
-    mut shutdown: tokio::sync::watch::Receiver<bool>,
+    base_config: RuntimeConfig,
+    shard_count: u32,
+    shutdown: tokio::sync::watch::Receiver<bool>,
 ) {
-    loop {
-        let Some(runtime) = router.runtime_for_shard(shard_id) else {
-            return;
-        };
-        tokio::select! {
-            _ = runtime.wait_for_lease_loss() => {
-                if *shutdown.borrow() {
-                    return;
-                }
-                warn!(shard_id, "shard leadership lost; rebuilding only this shard runtime");
-                runtime.shutdown().await;
-                loop {
-                    if *shutdown.borrow() {
-                        return;
-                    }
-                    let mut config = base_config.clone();
-                    if let Some(postgres) = config
-                        .journal
-                        .as_mut()
-                        .and_then(|journal| journal.postgres.as_mut())
-                    {
-                        postgres.shard_id = shard_id;
-                    }
-                    // `Runtime::start`'s sqlx future hits rustc's HRTB `Send` check under `tokio::spawn`;
-                    // run only the rare restart via `spawn_blocking` so idle supervision uses zero OS threads.
-                    let handle = tokio::runtime::Handle::current();
-                    let started = tokio::task::spawn_blocking(move || {
-                        handle.block_on(Runtime::start(config))
-                    })
-                    .await
-                    .map_err(anyhow::Error::from)
-                    .and_then(|res| res);
-                    match started {
-                        Ok(replacement) => {
-                            if *shutdown.borrow() {
-                                replacement.shutdown().await;
-                                return;
+    let mut tasks = futures::stream::FuturesUnordered::new();
+    for shard_id in 0..shard_count {
+        let (router, base_config, mut shutdown) =
+            (router.clone(), base_config.clone(), shutdown.clone());
+        tasks.push(async move {
+            while let Some(rt) = router.runtime_for_shard(shard_id) {
+                tokio::select! {
+                    _ = rt.wait_for_lease_loss() => {
+                        if *shutdown.borrow() { return; }
+                        warn!(shard_id, "shard leadership lost; rebuilding shard runtime");
+                        rt.shutdown().await;
+                        while !*shutdown.borrow() {
+                            let mut cfg = base_config.clone();
+                            if let Some(pg) = cfg.journal.as_mut().and_then(|j| j.postgres.as_mut()) {
+                                pg.shard_id = shard_id;
                             }
-                            if let Err(error) = router.replace_shard(shard_id, replacement.clone()) {
-                                warn!(shard_id, %error, "failed to install replacement shard runtime");
-                                replacement.shutdown().await;
-                                return;
-                            }
-                            info!(shard_id, "replacement shard runtime started");
-                            break;
-                        }
-                        Err(error) => {
-                            warn!(shard_id, %error, "shard runtime restart failed; retrying");
-                            tokio::select! {
-                                _ = tokio::time::sleep(Duration::from_secs(1)) => {}
-                                changed = shutdown.changed() => {
-                                    if changed.is_err() || *shutdown.borrow() {
+                            let handle = tokio::runtime::Handle::current();
+                            let started = tokio::task::spawn_blocking(move || handle.block_on(Runtime::start(cfg)))
+                                .await
+                                .map_err(anyhow::Error::from)
+                                .and_then(|r| r);
+                            match started {
+                                Ok(replacement) => {
+                                    if *shutdown.borrow() || router.replace_shard(shard_id, replacement.clone()).is_err() {
+                                        replacement.shutdown().await;
                                         return;
+                                    }
+                                    info!(shard_id, "replacement shard runtime started");
+                                    break;
+                                }
+                                Err(error) => {
+                                    warn!(shard_id, %error, "shard runtime restart failed; retrying");
+                                    tokio::select! {
+                                        _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+                                        r = shutdown.changed() => if r.is_err() || *shutdown.borrow() { return },
                                     }
                                 }
                             }
                         }
                     }
+                    r = shutdown.changed() => if r.is_err() || *shutdown.borrow() { return },
                 }
             }
-            changed = shutdown.changed() => {
-                if changed.is_err() || *shutdown.borrow() {
-                    return;
-                }
-            }
-        }
+        });
     }
-}
-
-async fn supervise_shards(
-    router: RuntimeRouter,
-    base_config: anyserve_core::runtime::api::RuntimeConfig,
-    shard_count: u32,
-    shutdown: tokio::sync::watch::Receiver<bool>,
-) {
-    let mut supervisors = futures::stream::FuturesUnordered::new();
-    for shard_id in 0..shard_count {
-        supervisors.push(supervise_shard(
-            router.clone(),
-            base_config.clone(),
-            shard_id,
-            shutdown.clone(),
-        ));
-    }
-    while futures::StreamExt::next(&mut supervisors).await.is_some() {}
+    while futures::StreamExt::next(&mut tasks).await.is_some() {}
 }
 
 async fn set_grpc_health(reporter: &mut tonic_health::server::HealthReporter, serving: bool) {
@@ -1023,12 +937,10 @@ pub(crate) fn grpc_server_builder() -> Server {
         .initial_stream_window_size(Some(4 * 1024 * 1024))
         .initial_connection_window_size(Some(32 * 1024 * 1024))
         .http2_keepalive_interval(Some(Duration::from_secs(20)))
-        // A draining worker cancels its attempt streams at once; the
-        // default rapid-reset guard (20) would drop the whole connection.
         .http2_max_pending_accept_reset_streams(Some(MAX_PENDING_RESET_STREAMS))
 }
 
-async fn run_grpc_server_with_router(
+async fn run_grpc_server(
     listener: tokio::net::TcpListener,
     tls_config: Option<ServerTlsConfig>,
     router: RuntimeRouter,
@@ -1036,47 +948,41 @@ async fn run_grpc_server_with_router(
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> Result<()> {
     let mut builder = grpc_server_builder();
-    if let Some(tls_cfg) = tls_config {
-        builder = builder.tls_config(tls_cfg).context("configure grpc tls")?;
+    if let Some(tls) = tls_config {
+        builder = builder.tls_config(tls).context("configure grpc tls")?;
     }
     let incoming = TcpIncoming::from_listener(listener, true, None)
-        .map_err(|error| anyhow::anyhow!("configure gRPC TCP listener: {error}"))?;
-
-    let client_service = ClientServer::new(ClientGrpcService::from_router(router.clone()))
+        .map_err(|e| anyhow::anyhow!("configure gRPC TCP listener: {e}"))?;
+    let client_svc = ClientServer::new(ClientGrpcService::from_router(router.clone()))
         .max_decoding_message_size(anyserve_proto::MAX_MESSAGE_SIZE)
         .max_encoding_message_size(anyserve_proto::MAX_MESSAGE_SIZE);
-    let worker_service = WorkerGrpcService::server_from_router(router.clone());
-    let (mut health_reporter, health_service) = tonic_health::server::health_reporter();
-    let initial_serving = router.any_ready_leader();
-    set_grpc_health(&mut health_reporter, initial_serving).await;
-    let health_router = router.clone();
-    let mut health_shutdown = shutdown.clone();
+    let worker_svc = WorkerGrpcService::server_from_router(router.clone());
+    let (mut reporter, health_svc) = tonic_health::server::health_reporter();
+    let initial = router.any_ready_leader();
+    set_grpc_health(&mut reporter, initial).await;
+    let (h_router, mut h_shutdown) = (router.clone(), shutdown.clone());
     let health_watch = tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_millis(200));
-        let mut last_serving = Some(initial_serving);
+        let mut last = initial;
         loop {
             tokio::select! {
                 _ = interval.tick() => {
-                    let serving = health_router.any_ready_leader();
-                    if last_serving != Some(serving) {
-                        set_grpc_health(&mut health_reporter, serving).await;
-                        last_serving = Some(serving);
+                    let serving = h_router.any_ready_leader();
+                    if serving != last {
+                        set_grpc_health(&mut reporter, serving).await;
+                        last = serving;
                     }
                 }
-                changed = health_shutdown.changed() => {
-                    if changed.is_err() || *health_shutdown.borrow() {
-                        break;
-                    }
-                }
+                r = h_shutdown.changed() => if r.is_err() || *h_shutdown.borrow() { break },
             }
         }
     });
 
     builder
         .layer(AuthLayer::new(auth))
-        .add_service(health_service)
-        .add_service(client_service)
-        .add_service(worker_service)
+        .add_service(health_svc)
+        .add_service(client_svc)
+        .add_service(worker_svc)
         .serve_with_incoming_shutdown(incoming, async move {
             let _ = shutdown.changed().await;
             health_watch.abort();

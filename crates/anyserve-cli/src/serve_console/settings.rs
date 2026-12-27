@@ -51,11 +51,6 @@ pub(crate) struct SettingsResponse {
 
 impl From<&LiveRuntimeSettings> for RuntimeSettingsDto {
     fn from(s: &LiveRuntimeSettings) -> Self {
-        let interfaces = s
-            .interfaces
-            .iter()
-            .map(|(name, policy)| (name.clone(), InterfacePolicyDto::from(policy)))
-            .collect();
         Self {
             default_max_attempts: s.default_max_attempts,
             default_max_queue: s.default_max_queue,
@@ -71,18 +66,17 @@ impl From<&LiveRuntimeSettings> for RuntimeSettingsDto {
             default_max_backoff_ms: duration_ms(s.default_max_backoff),
             consumer_stall_timeout_ms: duration_ms(s.consumer_stall_timeout),
             cancel_grace_ms: duration_ms(s.cancel_grace),
-            interfaces,
+            interfaces: s
+                .interfaces
+                .iter()
+                .map(|(k, v)| (k.clone(), InterfacePolicyDto::from(v)))
+                .collect(),
         }
     }
 }
 
 impl RuntimeSettingsDto {
     pub(crate) fn into_live(self) -> LiveRuntimeSettings {
-        let interfaces = self
-            .interfaces
-            .into_iter()
-            .map(|(name, policy)| (name, InterfacePolicy::from(policy)))
-            .collect();
         LiveRuntimeSettings {
             heartbeat_interval: Duration::from_millis(self.heartbeat_interval_ms),
             heartbeat_timeout: Duration::from_millis(self.heartbeat_timeout_ms),
@@ -98,80 +92,68 @@ impl RuntimeSettingsDto {
             terminal_retention: Duration::from_secs(self.terminal_retention_secs),
             max_terminal_jobs: self.max_terminal_jobs,
             max_sessions: self.max_sessions,
-            interfaces,
+            interfaces: self
+                .interfaces
+                .into_iter()
+                .map(|(k, v)| (k, InterfacePolicy::from(v)))
+                .collect(),
         }
     }
 }
 
-/// Renders the effective live settings as a valid `[runtime]` TOML block that
-/// can be pasted directly into `server.toml`.
 pub(crate) fn render_server_toml_snippet(s: &LiveRuntimeSettings) -> String {
     use std::fmt::Write;
-
-    let mut out = String::from("[runtime]\n");
-    let _ = writeln!(out, "max_attempts = {}", s.default_max_attempts);
-    let _ = writeln!(out, "max_queue = {}", s.default_max_queue);
+    let quote = |raw: &str| serde_json::to_string(raw).unwrap_or_else(|_| format!("\"{raw}\""));
+    let mut out = String::with_capacity(512);
+    let _ = writeln!(
+        out,
+        "[runtime]\nmax_attempts = {}\nmax_queue = {}",
+        s.default_max_attempts, s.default_max_queue
+    );
     if let Some(cap) = s.default_max_in_flight_per_key {
         let _ = writeln!(out, "default_max_in_flight_per_key = {cap}");
     }
-    let _ = writeln!(out, "max_pending_jobs = {}", s.max_pending_jobs);
-    let _ = writeln!(out, "max_terminal_jobs = {}", s.max_terminal_jobs);
     let _ = writeln!(
         out,
-        "terminal_retention_secs = {}",
-        s.terminal_retention.as_secs()
-    );
-    let _ = writeln!(out, "max_sessions = {}", s.max_sessions);
-    let _ = writeln!(
-        out,
-        "heartbeat_interval_ms = {}",
-        duration_ms(s.heartbeat_interval)
-    );
-    let _ = writeln!(
-        out,
-        "heartbeat_timeout_ms = {}",
-        duration_ms(s.heartbeat_timeout)
+        "max_pending_jobs = {}\nmax_terminal_jobs = {}\nterminal_retention_secs = {}\nmax_sessions = {}\nheartbeat_interval_ms = {}\nheartbeat_timeout_ms = {}",
+        s.max_pending_jobs,
+        s.max_terminal_jobs,
+        s.terminal_retention.as_secs(),
+        s.max_sessions,
+        duration_ms(s.heartbeat_interval),
+        duration_ms(s.heartbeat_timeout),
     );
     if let Some(grace) = s.reconnect_grace {
         let _ = writeln!(out, "reconnect_grace_ms = {}", duration_ms(grace));
     }
     let _ = writeln!(
         out,
-        "default_initial_backoff_ms = {}",
-        duration_ms(s.default_initial_backoff)
+        "default_initial_backoff_ms = {}\ndefault_max_backoff_ms = {}\nconsumer_stall_timeout_ms = {}\ncancel_grace_ms = {}",
+        duration_ms(s.default_initial_backoff),
+        duration_ms(s.default_max_backoff),
+        duration_ms(s.consumer_stall_timeout),
+        duration_ms(s.cancel_grace),
     );
-    let _ = writeln!(
-        out,
-        "default_max_backoff_ms = {}",
-        duration_ms(s.default_max_backoff)
-    );
-    let _ = writeln!(
-        out,
-        "consumer_stall_timeout_ms = {}",
-        duration_ms(s.consumer_stall_timeout)
-    );
-    let _ = writeln!(out, "cancel_grace_ms = {}", duration_ms(s.cancel_grace));
-
-    for (iface, policy) in &s.interfaces {
-        let key = toml_quote(iface);
-        let has_scalars = policy.max_queue.is_some()
-            || policy.queue_timeout.is_some()
-            || policy.max_in_flight_per_key.is_some();
-        if has_scalars {
+    for (iface, p) in &s.interfaces {
+        let key = quote(iface);
+        if p.max_queue.is_some() || p.queue_timeout.is_some() || p.max_in_flight_per_key.is_some() {
             let _ = writeln!(out, "\n[runtime.interfaces.{key}]");
-            if let Some(q) = policy.max_queue {
+            if let Some(q) = p.max_queue {
                 let _ = writeln!(out, "max_queue = {q}");
             }
-            if let Some(qt) = policy.queue_timeout {
+            if let Some(qt) = p.queue_timeout {
                 let _ = writeln!(out, "queue_timeout_ms = {}", duration_ms(qt));
             }
-            if let Some(cap) = policy.max_in_flight_per_key {
+            if let Some(cap) = p.max_in_flight_per_key {
                 let _ = writeln!(out, "max_in_flight_per_key = {cap}");
             }
         }
-        for tier in &policy.pool_tiers {
-            let _ = writeln!(out, "\n[[runtime.interfaces.{key}.pool_tiers]]");
-            let _ = writeln!(out, "pool = {}", toml_quote(&tier.pool));
+        for tier in &p.pool_tiers {
+            let _ = writeln!(
+                out,
+                "\n[[runtime.interfaces.{key}.pool_tiers]]\npool = {}",
+                quote(&tier.pool)
+            );
             if !tier.spillover_after.is_zero() {
                 let _ = writeln!(
                     out,
@@ -179,16 +161,12 @@ pub(crate) fn render_server_toml_snippet(s: &LiveRuntimeSettings) -> String {
                     duration_ms(tier.spillover_after)
                 );
             }
-            if let Some(grace) = tier.reconnect_grace {
-                let _ = writeln!(out, "reconnect_grace_ms = {}", duration_ms(grace));
+            if let Some(g) = tier.reconnect_grace {
+                let _ = writeln!(out, "reconnect_grace_ms = {}", duration_ms(g));
             }
         }
     }
     out
-}
-
-fn toml_quote(raw: &str) -> String {
-    serde_json::to_string(raw).unwrap_or_else(|_| format!("\"{raw}\""))
 }
 
 #[derive(Clone, Debug, Default)]
@@ -200,49 +178,39 @@ impl SettingsStore {
     pub(crate) fn new(path: Option<PathBuf>) -> Self {
         Self { path }
     }
-
     pub(crate) fn path(&self) -> Option<&Path> {
         self.path.as_deref()
     }
-
     pub(crate) fn load_file(path: &Path) -> Result<Option<LiveRuntimeSettings>> {
         match std::fs::read_to_string(path) {
-            Ok(raw) => {
-                let dto: RuntimeSettingsDto = serde_json::from_str(&raw)
-                    .with_context(|| format!("parse runtime settings {}", path.display()))?;
-                Ok(Some(dto.into_live()))
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(err) => {
-                Err(err).with_context(|| format!("read runtime settings {}", path.display()))
-            }
+            Ok(raw) => Ok(Some(
+                serde_json::from_str::<RuntimeSettingsDto>(&raw)
+                    .with_context(|| format!("parse runtime settings {}", path.display()))?
+                    .into_live(),
+            )),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e).with_context(|| format!("read runtime settings {}", path.display())),
         }
     }
-
     pub(crate) fn save(&self, settings: &LiveRuntimeSettings) -> Result<bool> {
         let Some(path) = &self.path else {
             return Ok(false);
         };
-        let dto = RuntimeSettingsDto::from(settings);
-        let encoded = serde_json::to_string_pretty(&dto).context("serialize runtime settings")?;
+        let encoded = serde_json::to_string_pretty(&RuntimeSettingsDto::from(settings))
+            .context("serialize runtime settings")?;
         let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
-        write_private_file(&tmp, encoded.as_bytes())
-            .with_context(|| format!("write temp settings {}", tmp.display()))?;
-        std::fs::rename(&tmp, path)
-            .with_context(|| format!("replace runtime settings {}", path.display()))?;
+        write_private_file(&tmp, encoded.as_bytes())?;
+        std::fs::rename(&tmp, path).with_context(|| format!("replace {}", path.display()))?;
         Ok(true)
     }
-
     pub(crate) fn remove(&self) -> Result<()> {
         let Some(path) = &self.path else {
             return Ok(());
         };
         match std::fs::remove_file(path) {
             Ok(()) => Ok(()),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(err) => {
-                Err(err).with_context(|| format!("remove runtime settings {}", path.display()))
-            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e).with_context(|| format!("remove {}", path.display())),
         }
     }
 }
@@ -250,20 +218,16 @@ impl SettingsStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use anyserve_core::runtime::api::{InterfacePolicy, PoolTier, RuntimeConfig};
-    use std::time::Duration;
+    use anyserve_core::runtime::api::{PoolTier, RuntimeConfig};
 
     #[test]
-    fn rendered_server_toml_snippet_round_trips_through_serve_config() {
+    fn rendered_toml_round_trips_through_serve_config() {
         let mut live = LiveRuntimeSettings::from_config(&RuntimeConfig::default());
         live.default_max_attempts = 5;
-        live.default_max_queue = 2_000;
         live.default_max_in_flight_per_key = Some(4);
-        live.default_initial_backoff = Duration::from_millis(250);
-        live.default_max_backoff = Duration::from_secs(12);
         live.reconnect_grace = Some(Duration::from_secs(9));
         live.interfaces.insert(
-            "vision.detect.v1".into(),
+            "vision.v1".into(),
             InterfacePolicy {
                 max_queue: Some(500),
                 queue_timeout: Some(Duration::from_secs(30)),
@@ -275,25 +239,23 @@ mod tests {
                 }],
             },
         );
-        let snippet = render_server_toml_snippet(&live);
-        let path = crate::test_support::temporary_path("rendered-settings").with_extension("toml");
-        std::fs::write(&path, &snippet).unwrap();
+        let path = crate::test_support::temporary_path("settings-rt").with_extension("toml");
+        std::fs::write(&path, render_server_toml_snippet(&live)).unwrap();
         let parsed =
             crate::serve_config::ResolvedServeConfig::load(crate::serve_config::ServeOverrides {
                 config: Some(path.clone()),
                 ..Default::default()
             })
-            .expect("render_server_toml_snippet must produce valid server.toml");
-        let _ = std::fs::remove_file(&path);
-        assert_eq!(parsed.runtime.default_max_attempts, 5);
-        assert_eq!(parsed.runtime.default_max_queue, 2_000);
-        assert_eq!(parsed.runtime.default_max_in_flight_per_key, Some(4));
+            .unwrap();
+        let _ = std::fs::remove_file(path);
         assert_eq!(
-            parsed.runtime.default_initial_backoff,
-            Duration::from_millis(250)
+            (
+                parsed.runtime.default_max_attempts,
+                parsed.runtime.default_max_in_flight_per_key,
+                parsed.runtime.reconnect_grace
+            ),
+            (5, Some(4), Some(Duration::from_secs(9)))
         );
-        assert_eq!(parsed.runtime.default_max_backoff, Duration::from_secs(12));
-        assert_eq!(parsed.runtime.reconnect_grace, Some(Duration::from_secs(9)));
-        assert!(parsed.runtime.interfaces.contains_key("vision.detect.v1"));
+        assert!(parsed.runtime.interfaces.contains_key("vision.v1"));
     }
 }

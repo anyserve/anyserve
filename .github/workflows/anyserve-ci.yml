@@ -132,6 +132,7 @@ jobs:
         with:
           key: direct
       - run: cargo clippy --locked -p anyserve-client -p anyserve --features direct --all-targets -- -D warnings
+      - run: cargo clippy --locked -p anyserve-client -p anyserve -p anyserve-python --no-default-features --all-targets -- -D warnings
       - run: cargo test --locked -p anyserve-client --features direct
       - run: cargo test --locked -p anyserve --features direct --test direct_runtime_e2e
 

@@ -2,9 +2,7 @@
     clippy::result_large_err,
     reason = "native RPCs preserve typed tonic statuses"
 )]
-//! Native execution API. Multi-endpoint lists probe sequentially and stick to
-//! the active leader, never spraying RPCs with client-side round-robin.
-//! The generated protocol types are public so custom engines need no core crate.
+//! Native execution API with sequential leader-sticky failover over gRPC or HTTP+WS.
 
 use std::hash::BuildHasher;
 use std::sync::{Arc, Mutex};
@@ -30,7 +28,11 @@ use crate::{
 mod attempt;
 pub use attempt::Attempt;
 #[cfg(feature = "direct")]
-pub use attempt::{DirectAttempt, DirectAttemptError};
+pub use attempt::{DirectAttempt, DirectAttemptError, DirectStreamAttempt};
+#[cfg(feature = "direct")]
+mod direct_stream;
+#[cfg(feature = "direct")]
+pub use direct_stream::{DirectStreamSender, DirectStreamingInvocation};
 mod events;
 pub use events::{ExecutionEvents, RpcStream};
 
@@ -46,6 +48,15 @@ fn default_failover_timeout() -> Duration {
         .and_then(|raw| raw.trim().parse::<u64>().ok())
         .map(|ms| Duration::from_millis(ms.min(MAX_FAILOVER_TIMEOUT_MS)))
         .unwrap_or(Duration::ZERO)
+}
+
+#[cfg(feature = "direct")]
+pub(crate) fn is_public_relay_throttled(fin: &v2::ExecutionFinished) -> bool {
+    fin.state == v2::JobState::Failed as i32
+        && fin
+            .error
+            .as_ref()
+            .is_some_and(|e| e.code == crate::ERROR_CODE_DIRECT_PUBLIC_RELAY_THROTTLED)
 }
 
 pub(crate) struct JitteredBackoff {
@@ -106,32 +117,6 @@ impl<T: Clone> StickyEndpointPool<T> {
             }
         }
         Err(last_err.expect("endpoints is non-empty"))
-    }
-
-    async fn call_with<R, Out, C, CFut, Op, OpFut>(
-        &self,
-        req: R,
-        failover_timeout: Duration,
-        connect: C,
-        mut op: Op,
-    ) -> Result<Out, Status>
-    where
-        R: Clone,
-        C: FnMut(String) -> CFut,
-        CFut: std::future::Future<Output = Result<T>>,
-        Op: FnMut(T, R) -> OpFut,
-        OpFut: std::future::Future<Output = Result<Out, Status>>,
-    {
-        self.call_with_retry(req, failover_timeout, connect, |slot, r| {
-            let fut = op(slot, r);
-            async move {
-                fut.await.map_err(|status| {
-                    let retryable = status.code() == Code::Unavailable;
-                    (status, retryable)
-                })
-            }
-        })
-        .await
     }
 
     async fn call_with_retry<R, Out, C, CFut, Op, OpFut>(
@@ -238,6 +223,17 @@ impl SlotConnector {
     }
 }
 
+fn parse_auth_endpoints(
+    endpoint: &str,
+    token: Option<&str>,
+    namespace: Option<&str>,
+) -> Result<(Arc<Vec<String>>, BearerAuth, WsHeaders)> {
+    let endpoints = Arc::new(parse_endpoints(endpoint)?);
+    let auth = BearerAuth::with_namespace(token, namespace)?;
+    let ws_headers = WsHeaders::from_auth(&auth)?;
+    Ok((endpoints, auth, ws_headers))
+}
+
 #[derive(Clone)]
 pub struct ExecutionClient {
     pool: StickyEndpointPool<SlotClient>,
@@ -263,17 +259,15 @@ impl ExecutionClient {
         token: Option<&str>,
         namespace: Option<&str>,
     ) -> Result<Self> {
-        let endpoints = Arc::new(parse_endpoints(endpoint)?);
-        let auth = BearerAuth::with_namespace(token, namespace)?;
-        let ws_headers = WsHeaders::from_auth(&auth)?;
+        let (endpoints, auth, ws_headers) = parse_auth_endpoints(endpoint, token, namespace)?;
         let connector = Arc::new(SlotConnector {
             auth,
             ws_headers,
             http: OnceCell::new(),
         });
         let pool = StickyEndpointPool::connect(endpoints, |ep| {
-            let connector = Arc::clone(&connector);
-            async move { connector.connect(&ep).await }
+            let c = Arc::clone(&connector);
+            async move { c.connect(&ep).await }
         })
         .await?;
         Ok(Self {
@@ -285,27 +279,33 @@ impl ExecutionClient {
         })
     }
 
-    /// Configures a bounded retry window for `Unavailable` / failover gaps
-    /// (works for both single-endpoint LoadBalancers and multi-endpoint lists).
     pub fn with_failover_timeout(mut self, timeout: Duration) -> Self {
         self.failover_timeout = timeout.min(Duration::from_millis(MAX_FAILOVER_TIMEOUT_MS));
         self
     }
 
-    async fn call_with<R: Clone, T, F, Fut>(&self, req: R, op: F) -> Result<T, Status>
+    async fn call_with<R: Clone, T, F, Fut>(&self, req: R, mut op: F) -> Result<T, Status>
     where
         F: FnMut(SlotClient, R) -> Fut,
         Fut: std::future::Future<Output = Result<T, Status>>,
     {
         self.pool
-            .call_with(
+            .call_with_retry(
                 req,
                 self.failover_timeout,
                 |ep| {
                     let connector = Arc::clone(&self.connector);
                     async move { connector.connect(&ep).await }
                 },
-                op,
+                |slot, r| {
+                    let fut = op(slot, r);
+                    async move {
+                        fut.await.map_err(|s| {
+                            let retry = s.code() == Code::Unavailable;
+                            (s, retry)
+                        })
+                    }
+                },
             )
             .await
     }
@@ -331,8 +331,6 @@ impl ExecutionClient {
         .await
     }
 
-    /// Acknowledgement means durable input was committed. Reuse the job ID to
-    /// recover an acknowledgement lost to a network failure.
     pub async fn submit(
         &mut self,
         job_id: Option<String>,
@@ -342,7 +340,6 @@ impl ExecutionClient {
             .await
     }
 
-    /// Submits a job with an explicit conflict policy (`UseExisting` or `Fail`).
     pub async fn submit_with_policy(
         &mut self,
         job_id: Option<String>,
@@ -363,16 +360,12 @@ impl ExecutionClient {
     }
 
     /// Executes a non-streaming ephemeral job and waits for its terminal `ExecutionEvent`.
-    /// Over `ws://`/`wss://`, prefers pooled `POST /rpc/v2/client/execute` and falls back
-    /// to WebSocket `invoke` when the server returns `Unimplemented` or `NotFound`.
-    /// Across multiple endpoints, fails over only on explicit pre-admission unavailability
-    /// (standby / connect refusal), never retrying after mid-flight transport drops or 504.
     pub async fn execute(&mut self, spec: v2::JobSpec) -> Result<v2::ExecutionEvent, Status> {
         let start = v2::InvokeStart {
             spec: Some(spec),
             streaming_input: false,
         };
-        let mut events = self
+        let mut res = self
             .pool
             .call_with_retry(
                 start,
@@ -385,24 +378,16 @@ impl ExecutionClient {
                     match slot {
                         SlotClient::HttpWs(ws) => match ws.execute(&s).await {
                             Ok(event) => Ok(Ok(event)),
-                            Err(ws_transport::ExecuteError::Retryable(status)) => {
-                                Err((status, true))
-                            }
-                            Err(ws_transport::ExecuteError::Fatal(status))
-                                if matches!(
-                                    status.code(),
-                                    Code::Unimplemented | Code::NotFound
-                                ) =>
+                            Err(ws_transport::ExecuteError::Retryable(st)) => Err((st, true)),
+                            Err(ws_transport::ExecuteError::Fatal(st))
+                                if matches!(st.code(), Code::Unimplemented | Code::NotFound) =>
                             {
                                 let req = v2::InvokeRequest {
                                     msg: Some(v2::invoke_request::Msg::Start(s)),
                                 };
-                                ws.invoke(req)
-                                    .await
-                                    .map(Err)
-                                    .map_err(|status| (status, false))
+                                ws.invoke(req).await.map(Err).map_err(|st| (st, false))
                             }
-                            Err(ws_transport::ExecuteError::Fatal(status)) => Err((status, false)),
+                            Err(ws_transport::ExecuteError::Fatal(st)) => Err((st, false)),
                         },
                         SlotClient::Grpc(c) => {
                             let req = v2::InvokeRequest {
@@ -412,9 +397,9 @@ impl ExecutionClient {
                                 .clone()
                                 .invoke(tokio_stream::iter([req]))
                                 .await
-                                .map_err(|status| {
-                                    let retryable = status.code() == Code::Unavailable;
-                                    (status, retryable)
+                                .map_err(|st| {
+                                    let retry = st.code() == Code::Unavailable;
+                                    (st, retry)
                                 })?
                                 .into_inner();
                             Ok(Err(ExecutionEvents::new(RpcStream::Grpc(stream))))
@@ -423,7 +408,7 @@ impl ExecutionClient {
                 },
             )
             .await?;
-        match events {
+        match res {
             Ok(terminal) => Ok(terminal),
             Err(ref mut stream) => {
                 while let Some(ev) = stream.next().await {
@@ -439,8 +424,6 @@ impl ExecutionClient {
         }
     }
 
-    /// An ephemeral invocation. Dropping before Finished cancels execution.
-    /// Finished is returned only after consuming the response trailer.
     pub async fn invoke(&mut self, spec: v2::JobSpec) -> Result<ExecutionEvents, Status> {
         let request = v2::InvokeRequest {
             msg: Some(v2::invoke_request::Msg::Start(v2::InvokeStart {
@@ -547,17 +530,32 @@ impl ExecutionClient {
         .await
     }
 
-    /// Enables optional `iroh` direct data-plane transfers for ephemeral
-    /// [`ExecutionClient::invoke_direct`] calls. The underlying `iroh` endpoint
-    /// is bound lazily on first use and reused across invocations.
+    pub async fn list(
+        &mut self,
+        request: v2::ListJobsRequest,
+    ) -> Result<v2::ListJobsResponse, Status> {
+        self.call_unary(
+            request,
+            anyserve_proto::wire::RPC_CLIENT_LIST_JOBS_PATH,
+            |mut c, r| async move { c.list_jobs(r).await },
+        )
+        .await
+    }
+
     #[cfg(feature = "direct")]
     pub fn with_direct(mut self, config: crate::direct::DirectConfig) -> Self {
         self.direct = Some(Arc::new(crate::direct::LazyDirectEndpoint::new(config)));
         self
     }
 
-    /// Returns the lazily initialized [`crate::direct::DirectEndpoint`] if
-    /// configured via [`ExecutionClient::with_direct`].
+    #[cfg(feature = "direct")]
+    pub fn with_direct_endpoint(mut self, endpoint: Arc<crate::direct::DirectEndpoint>) -> Self {
+        self.direct = Some(Arc::new(crate::direct::LazyDirectEndpoint::from_existing(
+            endpoint,
+        )));
+        self
+    }
+
     #[cfg(feature = "direct")]
     pub async fn direct_endpoint(
         &self,
@@ -568,40 +566,38 @@ impl ExecutionClient {
         }
     }
 
-    /// Ephemeral invocation with optional `iroh` direct data-plane offloading
-    /// for static large inputs (`>= DirectConfig::threshold_bytes`) and direct
-    /// terminal outputs (`ResultChunk.uri`).
-    ///
-    /// - Strictly limited to ephemeral `Invoke` (durable policies are rejected).
-    /// - Sets `metadata["anyserve.direct"] = "1"` so direct workers know the
-    ///   caller can resolve `anyserve+iroh://` outputs; when any input is staged
-    ///   over direct, also sets `demand.required_attributes["anyserve.direct"] = "1"`
-    ///   so the scheduler routes only to direct-capable workers (queuing until
-    ///   `queue_timeout` if none are online).
-    /// - Memory cost: `spec` is cloned for inline fallback **only** when total
-    ///   staged inline input bytes `<= inline_fallback_limit_bytes` (default
-    ///   `8 MiB`). Larger non-fallbackable payloads are never cloned or retained
-    ///   in a fallback copy.
-    /// - Fallback stream semantics: if the worker reports pre-handler
-    ///   `direct_public_relay_throttled` and total staged input bytes
-    ///   `<= inline_fallback_limit_bytes`, [`DirectExecutionEvents::message`]
-    ///   intercepts that terminal failure and transparently opens one new inline
-    ///   `Invoke` (stripping `anyserve.direct`). Callers may therefore have
-    ///   observed `Accepted`/`Assigned` events for the initial throttled
-    ///   `job_id` before subsequent events carry the fallback `job_id`; inspect
-    ///   [`DirectExecutionEvents::fell_back_inline`] and
-    ///   [`DirectExecutionEvents::fallback_from_job_id`] to detect this transition.
-    ///   Any server error (e.g. `max_inline_object_bytes`) is propagated unchanged.
+    #[cfg(feature = "direct")]
+    pub fn direct_endpoint_if_initialized(&self) -> Option<Arc<crate::direct::DirectEndpoint>> {
+        self.direct.as_ref().and_then(|d| d.get_if_initialized())
+    }
+
+    #[cfg(feature = "direct")]
+    async fn require_direct_endpoint(&self) -> Result<Arc<crate::direct::DirectEndpoint>, Status> {
+        let lazy = self.direct.as_ref().ok_or_else(|| {
+            Status::failed_precondition(
+                "direct data plane is not configured on ExecutionClient (call with_direct)",
+            )
+        })?;
+        lazy.get_or_init()
+            .await
+            .map_err(crate::direct::DirectError::into_status)
+    }
+
+    #[cfg(feature = "direct")]
+    pub async fn invoke_stream_direct(
+        &mut self,
+        spec: v2::JobSpec,
+    ) -> Result<DirectStreamingInvocation, Status> {
+        let endpoint = self.require_direct_endpoint().await?;
+        DirectStreamingInvocation::start(self, endpoint, spec).await
+    }
+
     #[cfg(feature = "direct")]
     pub async fn invoke_direct(
         &mut self,
         spec: v2::JobSpec,
     ) -> Result<DirectExecutionEvents, Status> {
-        let lazy = self.direct.clone().ok_or_else(|| {
-            Status::failed_precondition(
-                "direct data plane is not configured on ExecutionClient (call with_direct)",
-            )
-        })?;
+        let endpoint = self.require_direct_endpoint().await?;
         if spec
             .policy
             .as_ref()
@@ -611,44 +607,32 @@ impl ExecutionClient {
                 "invoke_direct only supports ephemeral invocations (Submit/durable stays off by default)",
             ));
         }
-
-        let endpoint = lazy
-            .get_or_init()
-            .await
-            .map_err(crate::direct::DirectError::into_status)?;
         let threshold = endpoint.config().threshold_bytes;
         let inline_fallback_limit = endpoint.config().inline_fallback_limit_bytes;
         let max_fetches =
             crate::direct::derive_input_max_fetches(spec.policy.as_ref().map(|p| p.max_attempts));
 
-        let staged_inline_total: usize = spec
+        let staged_total: usize = spec
             .inputs
             .iter()
             .filter_map(|obj| match &obj.body {
-                Some(v2::object::Body::Inline(data)) if data.len() >= threshold => Some(data.len()),
+                Some(v2::object::Body::Inline(d)) if d.len() >= threshold => Some(d.len()),
                 _ => None,
             })
-            .fold(0usize, usize::saturating_add);
+            .fold(0, usize::saturating_add);
         let fallback_spec = (inline_fallback_limit > 0
-            && staged_inline_total > 0
-            && staged_inline_total <= inline_fallback_limit)
+            && staged_total > 0
+            && staged_total <= inline_fallback_limit)
             .then(|| spec.clone());
 
         let mut direct_spec = spec;
         let mut guards = Vec::new();
-        let mut total_staged_bytes = 0usize;
-
         for obj in &mut direct_spec.inputs {
-            let inline_len = match &obj.body {
-                Some(v2::object::Body::Inline(data)) if data.len() >= threshold => data.len(),
-                _ => continue,
-            };
-            let data = match obj.body.take() {
-                Some(v2::object::Body::Inline(data)) => data,
-                other => {
-                    obj.body = other;
-                    continue;
-                }
+            if !matches!(&obj.body, Some(v2::object::Body::Inline(d)) if d.len() >= threshold) {
+                continue;
+            }
+            let Some(v2::object::Body::Inline(data)) = obj.body.take() else {
+                continue;
             };
             let (uri, sha256, size_bytes, guard) = endpoint
                 .stage_input(data, max_fetches)
@@ -660,7 +644,6 @@ impl ExecutionClient {
                 crate::OBJECT_SIZE_METADATA_KEY.to_owned(),
                 size_bytes.to_string(),
             );
-            total_staged_bytes = total_staged_bytes.saturating_add(inline_len);
             guards.push(guard);
         }
 
@@ -680,14 +663,13 @@ impl ExecutionClient {
         }
 
         let events = self.invoke(direct_spec).await?;
-
         Ok(DirectExecutionEvents {
             events,
             client: self.clone(),
             endpoint,
             input_guards: guards,
             fallback_spec,
-            total_staged_bytes,
+            total_staged_bytes: staged_total,
             fallback_attempted: false,
             fell_back_inline: false,
             fallback_from_job_id: None,
@@ -695,147 +677,11 @@ impl ExecutionClient {
             output_reports: Vec::new(),
         })
     }
-
-    pub async fn list(
-        &mut self,
-        request: v2::ListJobsRequest,
-    ) -> Result<v2::ListJobsResponse, Status> {
-        self.call_unary(
-            request,
-            anyserve_proto::wire::RPC_CLIENT_LIST_JOBS_PATH,
-            |mut c, r| async move { c.list_jobs(r).await },
-        )
-        .await
-    }
 }
 
 pub struct Invocation {
     pub input: mpsc::Sender<v2::InvokeRequest>,
     pub events: ExecutionEvents,
-}
-
-/// Event stream returned by [`ExecutionClient::invoke_direct`].
-///
-/// Holds input capability-token leases until completion/cancellation/drop,
-/// transparently resolves `anyserve+iroh://` terminal outputs with SHA-256
-/// verification, and handles bounded pre-handler inline fallback on
-/// `direct_public_relay_throttled`.
-///
-/// **Inline fallback stream transition**: if automatic inline fallback fires
-/// (`<= inline_fallback_limit_bytes`), callers may already have observed
-/// `Accepted`/`Assigned` events for the initial throttled `job_id` before
-/// subsequent events switch to the fallback `Invoke`'s `job_id`. Use
-/// [`DirectExecutionEvents::fell_back_inline`] and
-/// [`DirectExecutionEvents::fallback_from_job_id`] to observe that switch.
-#[cfg(feature = "direct")]
-pub struct DirectExecutionEvents {
-    events: ExecutionEvents,
-    client: ExecutionClient,
-    endpoint: Arc<crate::direct::DirectEndpoint>,
-    input_guards: Vec<crate::direct::InputLeaseGuard>,
-    fallback_spec: Option<v2::JobSpec>,
-    total_staged_bytes: usize,
-    fallback_attempted: bool,
-    fell_back_inline: bool,
-    fallback_from_job_id: Option<String>,
-    cancel: crate::direct::DirectCancel,
-    output_reports: Vec<crate::direct::DirectTransferReport>,
-}
-
-#[cfg(feature = "direct")]
-impl DirectExecutionEvents {
-    /// Returns a cooperative cancel handle that also resets/stops any active
-    /// output QUIC stream.
-    pub fn cancel_handle(&self) -> crate::direct::DirectCancel {
-        self.cancel.clone()
-    }
-
-    /// Returns telemetry reports for all resolved direct outputs so far.
-    pub fn output_reports(&self) -> &[crate::direct::DirectTransferReport] {
-        &self.output_reports
-    }
-
-    /// Returns `true` if this invocation fell back to inline relay after
-    /// hitting `direct_public_relay_throttled`.
-    pub fn fell_back_inline(&self) -> bool {
-        self.fell_back_inline
-    }
-
-    /// When [`DirectExecutionEvents::fell_back_inline`] is `true`, returns the
-    /// initial throttled `job_id` whose terminal failure triggered the inline
-    /// fallback `Invoke` stream.
-    pub fn fallback_from_job_id(&self) -> Option<&str> {
-        self.fallback_from_job_id.as_deref()
-    }
-
-    /// Reads the next execution event, resolving `anyserve+iroh://` terminal
-    /// outputs and handling pre-handler `direct_public_relay_throttled` fallback.
-    pub async fn message(&mut self) -> Result<Option<v2::ExecutionEvent>, Status> {
-        loop {
-            let Some(mut event) = self.events.message().await? else {
-                self.input_guards.clear();
-                return Ok(None);
-            };
-            if let Some(v2::execution_event::Event::Finished(ref mut fin)) = event.event {
-                // Terminal state reached: revoke all staged input tokens immediately.
-                self.input_guards.clear();
-
-                let is_throttled = fin.state == v2::JobState::Failed as i32
-                    && fin.error.as_ref().is_some_and(|err| {
-                        err.code == crate::ERROR_CODE_DIRECT_PUBLIC_RELAY_THROTTLED
-                    });
-                if is_throttled && !self.fallback_attempted {
-                    self.fallback_attempted = true;
-                    if let Some(mut inline_spec) = self.fallback_spec.take() {
-                        inline_spec.metadata.remove(crate::DIRECT_CAPABILITY_KEY);
-                        if let Some(demand) = inline_spec.demand.as_mut() {
-                            demand
-                                .required_attributes
-                                .remove(crate::DIRECT_CAPABILITY_KEY);
-                        }
-                        self.fallback_from_job_id = Some(event.job_id.clone());
-                        // Propagate any server rejection (e.g. max_inline_*) verbatim.
-                        self.events = self.client.invoke(inline_spec).await?;
-                        self.fell_back_inline = true;
-                        continue;
-                    }
-                    return Err(crate::direct::DirectError::PublicRelayThrottled {
-                        detail: format!(
-                            "staged input ({} B) exceeds inline_fallback_limit_bytes ({} B)",
-                            self.total_staged_bytes,
-                            self.endpoint.config().inline_fallback_limit_bytes
-                        ),
-                    }
-                    .into_status());
-                }
-
-                if fin.state == v2::JobState::Succeeded as i32 {
-                    for obj in &mut fin.outputs {
-                        let uri = match &obj.body {
-                            Some(v2::object::Body::Uri(u)) if crate::is_direct_uri(u) => u.clone(),
-                            _ => continue,
-                        };
-                        let (bytes, report) = self
-                            .endpoint
-                            .fetch_object(&uri, &obj.metadata, &self.cancel)
-                            .await
-                            .map_err(crate::direct::DirectError::into_status)?;
-                        obj.body = Some(v2::object::Body::Inline(bytes));
-                        self.output_reports.push(report);
-                    }
-                }
-            }
-            return Ok(Some(event));
-        }
-    }
-}
-
-#[cfg(feature = "direct")]
-impl Drop for DirectExecutionEvents {
-    fn drop(&mut self) {
-        self.cancel.cancel();
-        self.input_guards.clear();
-    }
 }
 
 impl Invocation {
@@ -858,6 +704,91 @@ impl Invocation {
             })
             .await
             .map_err(|_| Status::unavailable("invocation input closed"))
+    }
+}
+
+#[cfg(feature = "direct")]
+pub struct DirectExecutionEvents {
+    events: ExecutionEvents,
+    client: ExecutionClient,
+    endpoint: Arc<crate::direct::DirectEndpoint>,
+    input_guards: Vec<crate::direct::InputLeaseGuard>,
+    fallback_spec: Option<v2::JobSpec>,
+    total_staged_bytes: usize,
+    fallback_attempted: bool,
+    fell_back_inline: bool,
+    fallback_from_job_id: Option<String>,
+    cancel: crate::direct::DirectCancel,
+    output_reports: Vec<crate::direct::DirectTransferReport>,
+}
+
+#[cfg(feature = "direct")]
+impl DirectExecutionEvents {
+    pub fn cancel_handle(&self) -> crate::direct::DirectCancel {
+        self.cancel.clone()
+    }
+    pub fn output_reports(&self) -> &[crate::direct::DirectTransferReport] {
+        &self.output_reports
+    }
+    pub fn fell_back_inline(&self) -> bool {
+        self.fell_back_inline
+    }
+    pub fn fallback_from_job_id(&self) -> Option<&str> {
+        self.fallback_from_job_id.as_deref()
+    }
+
+    pub async fn message(&mut self) -> Result<Option<v2::ExecutionEvent>, Status> {
+        loop {
+            let Some(mut event) = self.events.message().await? else {
+                self.input_guards.clear();
+                return Ok(None);
+            };
+            if let Some(v2::execution_event::Event::Finished(ref mut fin)) = event.event {
+                self.input_guards.clear();
+                if is_public_relay_throttled(fin) && !self.fallback_attempted {
+                    self.fallback_attempted = true;
+                    if let Some(mut inline_spec) = self.fallback_spec.take() {
+                        inline_spec.metadata.remove(crate::DIRECT_CAPABILITY_KEY);
+                        if let Some(demand) = inline_spec.demand.as_mut() {
+                            demand
+                                .required_attributes
+                                .remove(crate::DIRECT_CAPABILITY_KEY);
+                        }
+                        self.fallback_from_job_id = Some(event.job_id.clone());
+                        self.events = self.client.invoke(inline_spec).await?;
+                        self.fell_back_inline = true;
+                        continue;
+                    }
+                    return Err(crate::direct::DirectError::PublicRelayThrottled {
+                        detail: format!(
+                            "staged input ({} B) exceeds inline_fallback_limit_bytes ({} B)",
+                            self.total_staged_bytes,
+                            self.endpoint.config().inline_fallback_limit_bytes
+                        ),
+                    }
+                    .into_status());
+                }
+                if fin.state == v2::JobState::Succeeded as i32 {
+                    crate::direct::resolve_direct_outputs(
+                        &self.endpoint,
+                        &self.cancel,
+                        &mut fin.outputs,
+                        Some(&mut self.output_reports),
+                    )
+                    .await
+                    .map_err(crate::direct::DirectError::into_status)?;
+                }
+            }
+            return Ok(Some(event));
+        }
+    }
+}
+
+#[cfg(feature = "direct")]
+impl Drop for DirectExecutionEvents {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+        self.input_guards.clear();
     }
 }
 
@@ -892,32 +823,29 @@ impl WorkerSession {
         namespace: Option<&str>,
         hello: v2::Hello,
     ) -> Result<Self> {
-        let endpoints = Arc::new(parse_endpoints(endpoint)?);
-        let auth = BearerAuth::with_namespace(token, namespace)?;
-        let ws_headers = WsHeaders::from_auth(&auth)?;
+        let (endpoints, auth, ws_headers) = parse_auth_endpoints(endpoint, token, namespace)?;
         let mut last_err = None;
         for (idx, ep) in endpoints.iter().enumerate() {
             if is_ws_endpoint(ep) {
                 let ws_ep = Arc::new(WsEndpoint::new(ep, ws_headers.clone()));
                 match ws_transport::open_worker_session(&ws_ep, &hello, SEND_QUEUE).await {
                     Ok((control, messages)) => {
-                        let data = AttemptClient::from_transport(
-                            endpoints,
-                            idx,
-                            AttemptTransport::HttpWs(ws_ep),
-                            auth,
-                            ws_headers,
-                        );
                         return Ok(Self {
                             control,
                             messages: RpcStream::Ws(messages),
-                            data,
+                            data: AttemptClient::from_transport(
+                                endpoints,
+                                idx,
+                                AttemptTransport::HttpWs(ws_ep),
+                                auth,
+                                ws_headers,
+                            ),
                         });
                     }
-                    Err(status) if status.code() == Code::Unavailable && endpoints.len() > 1 => {
-                        last_err = Some(status.into());
+                    Err(st) if st.code() == Code::Unavailable && endpoints.len() > 1 => {
+                        last_err = Some(st.into());
                     }
-                    Err(status) => return Err(status.into()),
+                    Err(st) => return Err(st.into()),
                 }
                 continue;
             }
@@ -939,7 +867,7 @@ impl WorkerSession {
                 .await?;
             match control_client.session(ReceiverStream::new(requests)).await {
                 Ok(response) => {
-                    let data_channel = match connect_channel(ep).await {
+                    let data_ch = match connect_channel(ep).await {
                         Ok(ch) => ch,
                         Err(err) if endpoints.len() > 1 => {
                             last_err = Some(err);
@@ -947,26 +875,25 @@ impl WorkerSession {
                         }
                         Err(err) => return Err(err),
                     };
-                    let data = AttemptClient::from_transport(
-                        endpoints,
-                        idx,
-                        AttemptTransport::Grpc(Arc::new(build_worker_client(
-                            data_channel,
-                            auth.clone(),
-                        ))),
-                        auth,
-                        ws_headers,
-                    );
                     return Ok(Self {
                         control,
                         messages: RpcStream::Grpc(response.into_inner()),
-                        data,
+                        data: AttemptClient::from_transport(
+                            endpoints,
+                            idx,
+                            AttemptTransport::Grpc(Arc::new(build_worker_client(
+                                data_ch,
+                                auth.clone(),
+                            ))),
+                            auth,
+                            ws_headers,
+                        ),
                     });
                 }
-                Err(status) if status.code() == Code::Unavailable && endpoints.len() > 1 => {
-                    last_err = Some(status.into());
+                Err(st) if st.code() == Code::Unavailable && endpoints.len() > 1 => {
+                    last_err = Some(st.into());
                 }
-                Err(status) => return Err(status.into()),
+                Err(st) => return Err(st.into()),
             }
         }
         Err(last_err.expect("endpoints is non-empty"))
@@ -977,13 +904,6 @@ impl WorkerSession {
     }
 }
 
-/// Safe worker session bound to a [`crate::direct::DirectEndpoint`].
-///
-/// Connecting via [`DirectWorkerSession::connect`] automatically injects
-/// `anyserve.direct = "1"` into `Hello.attributes`, and
-/// [`DirectWorkerSession::open_attempt`] opens assignments through
-/// [`Attempt::open_with_direct`] so direct inputs are resolved pre-handler and
-/// failures commit non-retryably before any user handler can execute.
 #[cfg(feature = "direct")]
 pub struct DirectWorkerSession {
     pub session: WorkerSession,
@@ -1018,15 +938,32 @@ impl DirectWorkerSession {
         &self.direct
     }
 
-    /// Opens an assignment safely via [`Attempt::open_with_direct`].
     pub async fn open_attempt(
         &mut self,
         assignment: &v2::Assign,
         limits: &v2::Limits,
-        heartbeat_timeout: std::time::Duration,
+        heartbeat_timeout: Duration,
         cancel: &crate::direct::DirectCancel,
     ) -> Result<DirectAttempt, DirectAttemptError> {
         Attempt::open_with_direct(
+            &mut self.session.data,
+            assignment,
+            limits,
+            heartbeat_timeout,
+            Arc::clone(&self.direct),
+            cancel,
+        )
+        .await
+    }
+
+    pub async fn open_stream_attempt(
+        &mut self,
+        assignment: &v2::Assign,
+        limits: &v2::Limits,
+        heartbeat_timeout: Duration,
+        cancel: &crate::direct::DirectCancel,
+    ) -> Result<DirectStreamAttempt, DirectAttemptError> {
+        Attempt::open_stream_with_direct(
             &mut self.session.data,
             assignment,
             limits,
@@ -1130,9 +1067,7 @@ impl AttemptClient {
         token: Option<&str>,
         namespace: Option<&str>,
     ) -> Result<Self> {
-        let endpoints = Arc::new(parse_endpoints(endpoint)?);
-        let auth = BearerAuth::with_namespace(token, namespace)?;
-        let ws_headers = WsHeaders::from_auth(&auth)?;
+        let (endpoints, auth, ws_headers) = parse_auth_endpoints(endpoint, token, namespace)?;
         let connector = Arc::new(AttemptConnector { auth, ws_headers });
         let pool = StickyEndpointPool::connect(endpoints, |ep| {
             let connector = Arc::clone(&connector);
@@ -1167,21 +1102,24 @@ impl AttemptClient {
             resume_after_sequence,
         };
         self.pool
-            .call_with(
+            .call_with_retry(
                 open,
                 Duration::ZERO,
                 |ep| {
                     let connector = Arc::clone(&self.connector);
                     async move { connector.connect(&ep).await }
                 },
-                |transport, req| async move { transport.open(req).await },
+                |transport, req| async move {
+                    transport.open(req).await.map_err(|s| {
+                        let retry = s.code() == Code::Unavailable;
+                        (s, retry)
+                    })
+                },
             )
             .await
     }
 }
 
-/// Bounded transport. A custom worker must also obey Welcome.limits and wait
-/// for Ack before exceeding its advertised application window.
 pub struct AttemptLink {
     pub send: mpsc::Sender<v2::AttemptUp>,
     pub events: RpcStream<v2::AttemptDown>,

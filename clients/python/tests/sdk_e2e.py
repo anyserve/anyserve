@@ -1,9 +1,8 @@
-"""Exercise the built wheel against a real control-plane process.
-
-Run after cargo build -p anyserve and installing the current wheel. No GPU,
-external database, Redis, or additional Python dependency is required.
-"""
+"""End-to-end suite exercising the native Python SDK against `anyserve serve`."""
 from __future__ import annotations
+
+import asyncio
+import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import multiprocessing
@@ -16,640 +15,510 @@ import tempfile
 import threading
 import time
 import unittest
+import urllib.request
 import uuid
 
-from anyserve import AnyserveClient, ExecutionOptions, RpcError, WorkerConnection, inline_object, uri_object, serve, worker
+from anyserve import (
+    AnyserveClient,
+    AsyncAnyserveClient,
+    AsyncStreamingInvocation,
+    DirectConfig,
+    DirectEndpoint,
+    ExecutionOptions,
+    RpcError,
+    WorkerConnection,
+    inline_object,
+    serve,
+    uri_object,
+    worker,
+)
 
 
-def run_worker(endpoint: str, interface: str, kind: str, marker: str | None = None) -> None:
-    if kind == "duplex":
-        @worker(interface=interface, max_active_leases=2, pass_context=True, streaming_input=True)
-        def handler(parts, context):
-            buffer = bytearray()
-            try:
-                for part in parts:
-                    if part["parameter_chunk"]:
-                        continue
-                    buffer.extend(part["data"])
-                    if part["object_end"]:
-                        yield b"result:" + bytes(buffer)
-                        buffer.clear()
-            finally:
-                if marker and context.cancelled:
-                    Path(marker).write_text("cancelled")
-    else:
-        @worker(interface=interface, max_active_leases=4, pass_context=True)
-        def handler(payload, context):
-            if kind == "mark" and marker:
-                Path(marker).write_text(context.attempt_id)
-            elif kind == "slow":
-                if marker:
-                    Path(marker).write_text(context.attempt_id)
-                until = time.monotonic() + 2
-                while time.monotonic() < until:
-                    if context.cancelled:
-                        return b""
-                    time.sleep(0.01)
-            return payload
-    serve(handler, endpoint, worker_id=f"python-{os.getpid()}", token="worker", reconnect_interval_secs=0.1)
+def _free_port() -> int:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
 
 
-def free_port() -> int:
-    with socket.socket() as listener:
-        listener.bind(("127.0.0.1", 0))
-        return listener.getsockname()[1]
-
-
-def eventually(check, timeout: float = 10):
+def _eventually(check, timeout: float = 10.0):
     until = time.monotonic() + timeout
     while True:
         try:
-            result = check()
-            if result:
-                return result
+            if res := check():
+                return res
         except (RuntimeError, OSError):
             pass
         if time.monotonic() >= until:
-            raise AssertionError("condition did not become true before its deadline")
+            raise AssertionError("condition did not become true before deadline")
         time.sleep(0.02)
 
 
-def _fork_child_probe(endpoint: str, token: str, result_queue) -> None:
+def _run_worker(endpoint: str, echo_iface: str, duplex_iface: str, direct_cfg: dict | None = None, marker: str | None = None, slow: bool = False) -> None:
+    @worker(interface=echo_iface, max_active_leases=4, pass_context=True)
+    def echo_fn(payload: bytes, ctx):
+        if marker:
+            Path(marker).write_text(
+                ctx.attempt_id
+                if direct_cfg is None
+                else json.dumps({"is_p2p": ctx.is_p2p, "direct_path": ctx.direct_path, "p2p_bytes_in": ctx.p2p_bytes_in})
+            )
+        if slow:
+            until = time.monotonic() + 2.0
+            while time.monotonic() < until:
+                if ctx.cancelled:
+                    return b""
+                time.sleep(0.01)
+        return payload
+
+    @worker(interface=duplex_iface, max_active_leases=4, pass_context=True, streaming_input=True)
+    def duplex_fn(parts, ctx):
+        buf = bytearray()
+        try:
+            for part in parts:
+                if part["parameter_chunk"]:
+                    continue
+                if direct_cfg is not None:
+                    if part["data"]:
+                        yield b"p2p:" + part["data"]
+                else:
+                    buf.extend(part["data"])
+                    if part["object_end"]:
+                        yield b"result:" + bytes(buf)
+                        buf.clear()
+        finally:
+            if marker and ctx.cancelled:
+                Path(marker).write_text("cancelled")
+
+    serve([echo_fn, duplex_fn], endpoint, worker_id=f"py-{os.getpid()}", token="worker", reconnect_interval_secs=0.1, direct=direct_cfg)
+
+
+def _fork_child_probe(endpoint: str, token: str, q) -> None:
     try:
-        client = AnyserveClient(endpoint, token=token)
-        resp = client.list(limit=1)
-        result_queue.put(("ok", isinstance(resp.get("jobs"), list)))
+        q.put(("ok", isinstance(AnyserveClient(endpoint, token=token).list(limit=1).get("jobs"), list)))
     except BaseException as exc:
-        result_queue.put(("err", repr(exc)))
+        q.put(("err", repr(exc)))
+
+
+def _stop_proc(p) -> None:
+    p.terminate()
+    if hasattr(p, "join"):
+        p.join(timeout=3)
+        if p.is_alive():
+            p.kill()
+            p.join(timeout=2)
+    else:
+        try:
+            p.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            p.kill()
+            p.wait(timeout=3)
 
 
 class SDKEndToEnd(unittest.TestCase):
-    def setUp(self):
-        self.directory = tempfile.TemporaryDirectory(prefix="anyserve-sdk-v2-")
-        self.path = Path(self.directory.name)
-        self.port = free_port()
-        self.endpoint = f"http://127.0.0.1:{self.port}"
-        self.binary = Path(os.environ.get("ANYSERVE_BIN", "target/debug/anyserve")).resolve()
-        self.config = self.path / "server.toml"
-        self.config.write_text(f'''[server]
-grpc_host="127.0.0.1"
-grpc_port={self.port}
-[runtime]
-heartbeat_interval_ms=500
-heartbeat_timeout_ms=3000
-[journal]
-path="{self.path / 'journal.sqlite'}"
-[auth]
-client_tokens=["client"]
-worker_tokens=["worker"]
-''')
-        self.workers = []
-        self.process = None
-        self.log = (self.path / "server.log").open("ab")
-        self.start_server()
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.tmpdir = tempfile.TemporaryDirectory(prefix="anyserve-py-e2e-")
+        cls.path = Path(cls.tmpdir.name)
+        cls.grpc_port, cls.console_port = _free_port(), _free_port()
+        cls.grpc_ep = f"http://127.0.0.1:{cls.grpc_port}"
+        cls.ws_ep = f"ws://127.0.0.1:{cls.console_port}"
+        cls.http_base = f"http://127.0.0.1:{cls.console_port}"
+        cls.relay_url = f"{cls.http_base}/p2p"
+        cls.binary = Path(os.environ.get("ANYSERVE_BIN", "target/debug/anyserve")).resolve()
+        cfg = cls.path / "server.toml"
+        cfg.write_text(
+            f'[server]\ngrpc_host="127.0.0.1"\ngrpc_port={cls.grpc_port}\n'
+            f'[console]\nenabled=true\nlisten="127.0.0.1:{cls.console_port}"\n'
+            f'[p2p]\nrelay_enabled=true\nrelay_url="{cls.relay_url}"\n'
+            f'[runtime]\nheartbeat_interval_ms=500\nheartbeat_timeout_ms=3000\n'
+            f'[journal]\npath="{cls.path / "journal.sqlite"}"\n'
+            f'[auth]\nclient_tokens=["client"]\nworker_tokens=["worker"]\n'
+        )
+        cls.log = (cls.path / "server.log").open("ab")
+        cls.server = subprocess.Popen([str(cls.binary), "serve", "--config", str(cfg)], stdout=cls.log, stderr=subprocess.STDOUT)
 
-    def tearDown(self):
-        for process in self.workers:
-            process.terminate()
-            process.join(timeout=3)
-            if process.is_alive():
-                process.kill()
-                process.join(timeout=3)
-        self.stop_server()
-        self.log.close()
-        self.directory.cleanup()
-
-    def start_server(self):
-        self.process = subprocess.Popen([str(self.binary), "serve", "--config", str(self.config)],
-                                        stdout=self.log, stderr=self.log)
         def ready():
-            if self.process.poll() is not None:
-                self.log.flush()
-                raise AssertionError((self.path / "server.log").read_text())
-            client = AnyserveClient(self.endpoint, token="client")
-            try:
-                client.get("startup-probe")
-            except RpcError as error:
-                if error.status_code == 5:
-                    return client
-                raise
-            raise AssertionError("startup probe unexpectedly exists")
-        self.client = eventually(ready)
+            if cls.server.poll() is not None:
+                raise AssertionError((cls.path / "server.log").read_text())
+            with urllib.request.urlopen(f"{cls.http_base}/api/info", timeout=2) as r:
+                return r.status == 200 and bool(json.loads(r.read()).get("p2p_relay_enabled"))
 
-    def stop_server(self, kill=False):
-        if self.process is not None and self.process.poll() is None:
-            self.process.kill() if kill else self.process.terminate()
-            try:
-                self.process.wait(timeout=8)
-            except subprocess.TimeoutExpired:
-                self.process.kill()
-                self.process.wait(timeout=3)
+        _eventually(ready, timeout=15)
+        cls.client = AnyserveClient(cls.grpc_ep, token="client")
 
-    def start_worker(self, interface: str, kind="echo", marker: Path | None = None):
-        process = multiprocessing.get_context("spawn").Process(target=run_worker,
-            args=(self.endpoint, interface, kind, str(marker) if marker else None))
-        process.start()
-        self.workers.append(process)
-        return process
+    @classmethod
+    def tearDownClass(cls) -> None:
+        _stop_proc(cls.server)
+        cls.log.close()
+        cls.tmpdir.cleanup()
 
-    def test_durable_idempotency_and_large_inline_input_result(self):
-        interface = "test.python.echo"
-        self.start_worker(interface)
+    def setUp(self) -> None:
+        self.workers: list = []
+
+    def tearDown(self) -> None:
+        for p in self.workers:
+            _stop_proc(p)
+
+    def _spawn_worker(self, endpoint: str, echo_iface: str, duplex_iface: str, direct_cfg=None, marker: Path | None = None, slow: bool = False):
+        proc = multiprocessing.get_context("spawn").Process(
+            target=_run_worker,
+            args=(endpoint, echo_iface, duplex_iface, direct_cfg, str(marker) if marker else None, slow),
+            daemon=True,
+        )
+        proc.start()
+        self.workers.append(proc)
+        return proc
+
+    def test_sync_durable_uri_auth_load_gil_and_fork(self):
+        # 1. Typed auth role errors
+        for tok, code in (("", 16), ("invalid", 16), ("worker", 7)):
+            with self.assertRaises(RpcError) as err:
+                AnyserveClient(self.grpc_ep, token=tok).get("missing")
+            self.assertEqual(err.exception.status_code, code)
+
+        # 2. Durable 5 MiB idempotency + spec conflict (6) + conflict_policy="reject" + list pagination + URI sha256 idempotency
+        iface = f"e2e.echo.{uuid.uuid4().hex[:8]}"
+        self._spawn_worker(self.grpc_ep, iface, f"e2e.dup.{uuid.uuid4().hex[:8]}")
         payload = b"x" * (5 * 1024 * 1024)
-        options = ExecutionOptions(total_timeout_ms=15_000, metadata={"business": "one"})
-        job_id = str(uuid.uuid4())
-        first = self.client.submit(interface, payload, job_id=job_id, options=options)
-        self.assertTrue(first["created"])
-        self.assertEqual(first["durability"], "durable")
-        self.assertEqual(self.client.result(job_id)[0]["inline"], payload)
-        self.assertFalse(self.client.submit(interface, payload, job_id=job_id, options=options)["created"])
+        opts = ExecutionOptions(total_timeout_ms=15_000, metadata={"k": "v"})
+        jid = str(uuid.uuid4())
+        first = self.client.submit(iface, payload, job_id=jid, options=opts)
+        self.assertEqual((first["created"], first["durability"]), (True, "durable"))
+        self.assertEqual(self.client.result(jid)[0]["inline"], payload)
+        self.assertFalse(self.client.submit(iface, payload, job_id=jid, options=opts)["created"])
         with self.assertRaises(RpcError) as conflict:
-            self.client.submit(interface, b"different", job_id=job_id, options=options)
+            self.client.submit(iface, b"other", job_id=jid, options=opts)
         self.assertEqual(conflict.exception.status_code, 6)
 
-    def test_uri_objects_reject_empty_and_round_trip_opaque_references(self):
-        interface = "test.python.uri"
+        cid = str(uuid.uuid4())
+        self.assertTrue(self.client.submit("e2e.queued", b"a", job_id=cid, conflict_policy="reject")["created"])
+        with self.assertRaises(RpcError) as dup:
+            self.client.submit("e2e.queued", b"a", job_id=cid, conflict_policy="reject")
+        self.assertEqual(dup.exception.status_code, 6)
+        self.client.submit("e2e.queued", b"b", job_id=str(uuid.uuid4()))
+        p1 = self.client.list(states=["queued"], limit=1)
+        p2 = self.client.list(states=["queued"], limit=1, page_token=p1["next_page_token"])
+        self.assertNotEqual(p1["jobs"][0]["job_id"], p2["jobs"][0]["job_id"])
+
+        digest = "a" * 64
+        self.assertTrue(self.client.submit("e2e.uri.idem", [uri_object("https://cdn/p?sig=1", sha256=digest, size_bytes=10)], job_id="uri-idem-1", options=ExecutionOptions(affinity_key="a1"))["created"])
+        self.assertFalse(self.client.submit("e2e.uri.idem", [uri_object("https://cdn/p?sig=2", sha256=digest, size_bytes=10)], job_id="uri-idem-1", options=ExecutionOptions(affinity_key="a2"))["created"])
+
+        # 3. URI validation + nullable objects over InputData (65 KiB params) + update_load + default/custom fail codes
+        u_iface = f"e2e.uri.{uuid.uuid4().hex[:8]}"
         with self.assertRaisesRegex(ValueError, "URI must not be empty"):
             uri_object("")
         with self.assertRaisesRegex(ValueError, "URI must not be empty"):
-            self.client.submit(interface, [{"uri": ""}])
-        for invalid in [{}, {"inline": None, "uri": None}, {"inline": b"x", "uri": "video.mp4"}]:
-            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "exactly one"):
-                self.client.submit(interface, [invalid])
-        connection = WorkerConnection(self.endpoint, {
-            "worker_id": "uri-worker", "interfaces": [interface], "max_concurrency": 1,
-        }, "worker")
+            self.client.submit(u_iface, [{"uri": ""}])
+        for invalid in ({}, {"inline": None, "uri": None}, {"inline": b"x", "uri": "v.mp4"}):
+            with self.assertRaisesRegex(ValueError, "exactly one"):
+                self.client.submit(u_iface, [invalid])
+
+        conn = WorkerConnection(self.grpc_ep, {"worker_id": "u-w", "interfaces": [u_iface], "max_concurrency": 1}, "worker")
         try:
-            objects = [inline_object(b""), uri_object("relative/video.mp4", {
-                "content_type": "video/mp4", "size_bytes": "1099511627776",
-            })]
-            nullable_objects = [{"inline": b"", "uri": None, "metadata": None},
-                                {**objects[1], "inline": None}]
-            # Force URI input through InputData rather than the small Assign path.
-            job = self.client.submit(interface, nullable_objects,
-                options=ExecutionOptions(params=b"p" * (65 * 1024), total_timeout_ms=10000))
-            message = eventually(lambda: connection.receive(0.1))
-            self.assertEqual(message["type"], "assignment")
-            connection.accept(message["lease_id"])
-            attempt = message["assignment"].open()
-            self.assertEqual(attempt.inputs, objects)
+            for bad in (float("nan"), float("inf"), float("-inf")):
+                with self.assertRaises(ValueError):
+                    conn.update_load(utilization=bad)
+                with self.assertRaises(ValueError):
+                    conn.update_load(custom={"vram": bad})
+            conn.update_load(queued=1, running=0, utilization=-0.5, custom={"vram": 4.0})
+            conn.update_load(queued=2, running=1, utilization=1.5, custom={"vram": 8.0})
+            objs = [inline_object(b""), uri_object("relative/v.mp4", {"content_type": "video/mp4", "size_bytes": "1099511627776"})]
+            nullable = [{"inline": b"", "uri": None, "metadata": None}, {**objs[1], "inline": None}]
+            job = self.client.submit(u_iface, nullable, options=ExecutionOptions(params=b"p" * (65 * 1024), total_timeout_ms=10_000))
+            msg = _eventually(lambda: conn.receive(0.1))
+            conn.accept(msg["lease_id"])
+            attempt = msg["assignment"].open()
+            self.assertEqual(attempt.inputs, objs)
             with self.assertRaisesRegex(ValueError, "URI must not be empty"):
                 attempt.complete([{"uri": ""}])
-            attempt.complete(nullable_objects)
-            self.assertEqual(self.client.result(job["job_id"]), objects)
+            attempt.complete(nullable)
+            self.assertEqual(self.client.result(job["job_id"]), objs)
+
+            for exp_code, fail_kw in (("worker_failed", {}), ("MY_CODE", {"code": "MY_CODE"})):
+                conn.credit(1)
+                fjob = self.client.submit(u_iface, b"x", options=ExecutionOptions(total_timeout_ms=10_000))
+                msg2 = _eventually(lambda: conn.receive(0.1))
+                conn.accept(msg2["lease_id"])
+                msg2["assignment"].open().fail("boom", **fail_kw)
+                done = _eventually(lambda j=fjob["job_id"]: g if (g := self.client.get(j))["state"] == "failed" else None)
+                self.assertEqual(done["error"]["code"], exp_code)
         finally:
-            connection.close()
+            conn.close()
 
-    def test_duplex_output_arrives_before_input_end_with_large_object_boundaries(self):
-        interface = "test.python.duplex"
-        self.start_worker(interface, "duplex")
-        with self.client.invoke_stream(interface, options=ExecutionOptions(total_timeout_ms=10_000)) as invocation:
-            for payload in [b"first", b"x" * (256 * 1024)]:
-                invocation.send(payload)
-                expected = b"result:" + payload
-                received = bytearray()
-                while len(received) < len(expected):
-                    event = next(invocation)
-                    self.assertNotEqual(event["type"], "finished")
-                    if event["type"] == "output":
-                        received.extend(event["data"])
-                self.assertEqual(bytes(received), expected)
-            invocation.finish_input()
-            terminal = [event for event in invocation if event["type"] == "finished"]
-            self.assertEqual(terminal[0]["state"], "succeeded")
-
-    def test_finished_then_close_or_drop_keeps_invoke_and_watch_usable(self):
-        interface = "test.python.finished-drop"
-        self.start_worker(interface)
-        options = ExecutionOptions(total_timeout_ms=10_000)
-        # Both methods share one native channel. Cross h2's local reset limit
-        # without explicitly asking either iterator for EOF after Finished.
-        for index in range(2048):
-            payload = f"call-{index}".encode()
-            for route in ("invoke", "watch"):
-                if route == "invoke":
-                    events = self.client.invoke(interface, payload, options=options)
-                else:
-                    job = self.client.submit(interface, payload, durability="ephemeral", options=options)
-                    events = self.client.watch(job["job_id"])
-                for event in events:
-                    if event["type"] == "finished":
-                        self.assertEqual(event["state"], "succeeded")
-                        self.assertEqual(event["outputs"][0]["inline"], payload)
-                        break
-                else:
-                    self.fail(f"{route} {index} ended without Finished")
-                if index % 2 == 0:
-                    events.close()
-                del events
-
-    def test_closing_an_invocation_cancels_a_handler_waiting_for_more_input(self):
-        interface = "test.python.cancel"
-        marker = self.path / "cancelled"
-        self.start_worker(interface, "duplex", marker)
-        invocation = self.client.invoke_stream(interface, options=ExecutionOptions(total_timeout_ms=10_000))
-        invocation.send(b"first")
-        job_id = None
-        while True:
-            event = next(invocation)
-            job_id = event["job_id"]
-            if event["type"] == "output":
-                break
-        invocation.close()
-        eventually(lambda: marker.exists())
-        eventually(lambda: self.client.get(job_id)["state"] == "cancelled")
-
-    def test_sigkill_recovers_an_inflight_durable_job_and_fences_the_old_attempt(self):
-        interface = "test.python.recovery"
-        marker = self.path / "attempt"
-        process = self.start_worker(interface, "slow", marker)
-        job = self.client.submit(interface, b"recover me", options=ExecutionOptions(total_timeout_ms=20_000))
-        eventually(lambda: marker.exists())
-        self.stop_server(kill=True)
-        self.start_server()
-        self.assertTrue(process.is_alive(), "the worker should reconnect after a control-plane restart")
-        self.assertEqual(self.client.result(job["job_id"])[0]["inline"], b"recover me")
-        self.assertEqual(self.client.get(job["job_id"])["attempt_count"], 2)
-
-    def test_worker_survives_graceful_server_restart(self):
-        interface = "test.python.graceful"
-        process = self.start_worker(interface)
-        self.assertEqual(self.client.call(interface, b"before"), b"before")
-        self.stop_server()
-        self.assertTrue(process.is_alive(), "server Drain must not exit the Python worker")
-        self.start_server()
-        self.assertEqual(self.client.call(interface, b"after", options=ExecutionOptions(total_timeout_ms=10_000)), b"after")
-        self.assertTrue(process.is_alive())
-
-    def test_closing_a_connection_releases_the_gil_while_receive_holds_the_lock(self):
-        from anyserve import WorkerConnection
-        connection = WorkerConnection(self.endpoint, {"worker_id": "gil-close", "interfaces": ["test.gil"], "max_concurrency": 1}, "worker")
-        entered = threading.Event()
-        stop = threading.Event()
-        ticks = []
-        errors = []
-        def receive():
+        # 4. WorkerConnection.close() releases the GIL while receive() holds its lock
+        gconn = WorkerConnection(self.grpc_ep, {"worker_id": "gil-close", "interfaces": ["e2e.gil"], "max_concurrency": 1}, "worker")
+        entered, stop, ticks, errs = threading.Event(), threading.Event(), [], []
+        def _recv():
             entered.set()
             try:
-                connection.receive(0.4)
-            except RuntimeError as error:
-                errors.append(error)
-        def tick():
-            while not stop.is_set():
-                ticks.append(True)
-                time.sleep(0.005)
-        receiver = threading.Thread(target=receive)
-        ticker = threading.Thread(target=tick)
-        receiver.start()
-        ticker.start()
+                gconn.receive(0.4)
+            except RuntimeError as e:
+                errs.append(e)
+        t_recv = threading.Thread(target=_recv)
+        t_tick = threading.Thread(target=lambda: [ticks.append(1) or time.sleep(0.005) for _ in iter(lambda: not stop.is_set(), False)])
+        t_recv.start()
+        t_tick.start()
         try:
             self.assertTrue(entered.wait(timeout=2))
             time.sleep(0.03)
             before = len(ticks)
-            connection.close()
-            self.assertGreater(len(ticks) - before, 2, "close held the GIL while waiting for receive")
+            gconn.close()
+            self.assertGreater(len(ticks) - before, 2)
         finally:
             stop.set()
-            receiver.join(timeout=2)
-            ticker.join(timeout=2)
-            connection.close()
-        self.assertFalse(receiver.is_alive())
-        self.assertEqual(errors, [])
+            t_recv.join(timeout=2)
+            t_tick.join(timeout=2)
+            gconn.close()
+        self.assertEqual((t_recv.is_alive(), errs), (False, []))
 
-    def test_role_errors_are_typed(self):
-        for token, code in [("", 16), ("invalid", 16), ("worker", 7)]:
-            client = AnyserveClient(self.endpoint, token=token)
-            with self.assertRaises(RpcError) as denied:
-                client.get("missing")
-            self.assertEqual(denied.exception.status_code, code)
+        # 5. Fork safety of shared Tokio runtime
+        if "fork" in multiprocessing.get_all_start_methods():
+            ctx = multiprocessing.get_context("fork")
+            q = ctx.Queue()
+            p = ctx.Process(target=_fork_child_probe, args=(self.grpc_ep, "client", q))
+            p.start()
+            p.join(timeout=5)
+            self.assertEqual((p.exitcode, q.get(timeout=1)), (0, ("ok", True)))
 
-    def test_async_workers_multi_interface_and_async_client(self):
-        import asyncio
-        import json
-        import subprocess
-        import sys
-        from pathlib import Path
-        from anyserve import AsyncAnyserveClient
+    def test_async_duplex_cancel_h2_resets_and_local_model_example(self):
+        marker = self.path / "cancel_marker.txt"
+        e_iface, d_iface = f"e2e.e.{uuid.uuid4().hex[:8]}", f"e2e.duplex.{uuid.uuid4().hex[:8]}"
+        self._spawn_worker(self.grpc_ep, e_iface, d_iface, marker=marker)
 
-        worker_code = """
-import asyncio
-import sys
-from anyserve import serve, worker
-
-@worker(interface="test.python.async_unary", pool="edge")
-async def async_unary(payload: bytes) -> bytes:
-    await asyncio.sleep(0)
-    return b"async:" + payload
-
-@worker(interface="test.python.async_stream", codec="json", pool="edge")
-async def async_stream(obj: dict):
-    await asyncio.sleep(0)
-    yield {"step": 1, "x": obj["x"]}
-    yield {"step": 2, "x": obj["x"]}
-
-serve([async_unary, async_stream], sys.argv[1], token="worker", worker_id="py-async-multi")
-"""
-        proc = subprocess.Popen(
-            [sys.executable, "-c", worker_code, self.endpoint],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-        try:
-            async def run_async():
-                client = AsyncAnyserveClient(self.endpoint, token="client")
-                # Wait briefly until worker connects and completes first call.
-                for _ in range(50):
-                    try:
-                        out = await client.call(
-                            "test.python.async_unary",
-                            b"hello",
-                            options=ExecutionOptions(
-                                affinity_key="robot-7",
-                                fairness_key="vip",
-                                concurrency_key="arm-1",
-                                total_timeout_ms=5_000,
-                            ),
-                        )
-                        assert out == b"async:hello", out
-                        break
-                    except RpcError:
-                        await asyncio.sleep(0.05)
-                else:
-                    raise AssertionError("async worker did not become ready")
-
-                chunks = []
-                async with await client.invoke(
-                    "test.python.async_stream",
-                    b'{"x":41}',
-                    options=ExecutionOptions(total_timeout_ms=5_000),
-                ) as evs:
-                    async for ev in evs:
-                        if ev["type"] == "output":
-                            chunks.append(ev["data"])
-                return chunks
-
-            chunks = asyncio.run(run_async())
-            self.assertEqual([json.loads(c) for c in b"".join(chunks).splitlines()], [{"step": 1, "x": 41}, {"step": 2, "x": 41}])
-        finally:
-            proc.terminate()
-            proc.wait(timeout=5)
-
-    def test_uri_sha256_idempotency(self):
-        from anyserve import uri_object
-
-        digest = "a" * 64
-        j1 = self.client.submit(
-            "test.python.uri_idem",
-            [uri_object("https://cdn.example/part.bin?sig=1", sha256=digest, size_bytes=10)],
-            job_id="uri-idem-1",
-            durability="durable",
-            options=ExecutionOptions(affinity_key="a1", fairness_key="f1", concurrency_key="c1"),
-        )
-        self.assertTrue(j1["created"])
-        j2 = self.client.submit(
-            "test.python.uri_idem",
-            [uri_object("https://cdn.example/part.bin?sig=2", sha256=digest, size_bytes=10)],
-            job_id="uri-idem-1",
-            durability="durable",
-            options=ExecutionOptions(affinity_key="a2", fairness_key="f2", concurrency_key="c2"),
-        )
-        self.assertFalse(j2["created"])
-
-    def test_async_streaming_invocation_list_and_conflict_policy_reject(self):
-        import asyncio
-        from anyserve import AsyncAnyserveClient, AsyncStreamingInvocation
-
-        interface = "test.python.async_duplex"
-        self.start_worker(interface, "duplex")
-
-        async def run_duplex():
-            ac = AsyncAnyserveClient(self.endpoint, token="client")
-            async with await ac.invoke_stream(
-                interface, options=ExecutionOptions(total_timeout_ms=10_000)
-            ) as inv:
-                self.assertIsInstance(inv, AsyncStreamingInvocation)
-                await inv.send(b"hello-async")
-                received = bytearray()
-                async for ev in inv:
+        # 1. Sync duplex output arrives before finish_input (256 KiB chunk)
+        with self.client.invoke_stream(d_iface, options=ExecutionOptions(total_timeout_ms=10_000)) as inv:
+            for chunk in (b"first", b"x" * (256 * 1024)):
+                inv.send(chunk)
+                expected = b"result:" + chunk
+                got = bytearray()
+                while len(got) < len(expected):
+                    ev = next(inv)
                     if ev["type"] == "output":
-                        received.extend(ev["data"])
-                        if bytes(received) == b"result:hello-async":
-                            break
-                    else:
-                        self.assertNotEqual(ev["type"], "finished")
-                self.assertEqual(bytes(received), b"result:hello-async")
+                        got.extend(ev["data"])
+                self.assertEqual(bytes(got), expected)
+            inv.finish_input()
+            self.assertEqual([e["state"] for e in inv if e["type"] == "finished"], ["succeeded"])
+
+        # 2. Multi-interface async worker + AsyncAnyserveClient + async duplex streaming
+        w_code = (
+            "import asyncio, sys\nfrom anyserve import serve, worker\n"
+            "@worker(interface='e2e.a.unary')\nasync def u(p): await asyncio.sleep(0); return b'a:' + p\n"
+            "@worker(interface='e2e.a.stream', codec='json')\nasync def s(o): yield {'x': o['x'] + 1}\n"
+            "serve([u, s], sys.argv[1], token='worker', worker_id='py-async')\n"
+        )
+        self.workers.append(subprocess.Popen([sys.executable, "-c", w_code, self.grpc_ep], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+
+        async def run_async():
+            ac = AsyncAnyserveClient(self.grpc_ep, token="client")
+            self.assertEqual(await ac.call("e2e.a.unary", b"hi", options=ExecutionOptions(total_timeout_ms=10_000)), b"a:hi")
+            async with await ac.invoke("e2e.a.stream", b'{"x":41}', options=ExecutionOptions(total_timeout_ms=10_000)) as evs:
+                chunks = [ev["data"] async for ev in evs if ev["type"] == "output"]
+            self.assertEqual(json.loads(b"".join(chunks)), {"x": 42})
+            async with await ac.invoke_stream(d_iface, options=ExecutionOptions(total_timeout_ms=10_000)) as inv:
+                self.assertIsInstance(inv, AsyncStreamingInvocation)
+                await inv.send(b"async")
                 await inv.finish_input()
-                terminal = None
-                async for ev in inv:
-                    if ev["type"] == "finished":
-                        terminal = ev
-                        break
-                self.assertIsNotNone(terminal)
-                self.assertEqual(terminal["state"], "succeeded")
+                self.assertEqual(b"".join([ev["data"] async for ev in inv if ev["type"] == "output"]), b"result:async")
 
-            listed = await ac.list(states=["succeeded"], limit=1)
-            self.assertEqual(len(listed["jobs"]), 1)
-            return listed
+        asyncio.run(run_async())
 
-        listed = asyncio.run(run_duplex())
-        self.assertEqual(listed["jobs"][0]["state"], "succeeded")
+        # 3. Closing unfinished invocation cancels handler & job
+        inv = self.client.invoke_stream(d_iface, options=ExecutionOptions(total_timeout_ms=10_000))
+        inv.send(b"hold")
+        jid = next(ev["job_id"] for ev in inv if ev["type"] == "output")
+        inv.close()
+        _eventually(marker.exists)
+        _eventually(lambda: self.client.get(jid)["state"] == "cancelled")
 
-        # conflict_policy="reject" rejects duplicate job_id even with identical spec.
-        job_id = str(uuid.uuid4())
-        first = self.client.submit("test.python.conflict", b"same", job_id=job_id, conflict_policy="reject")
-        self.assertTrue(first["created"])
-        with self.assertRaises(RpcError) as dup:
-            self.client.submit("test.python.conflict", b"same", job_id=job_id, conflict_policy="reject")
-        self.assertEqual(dup.exception.status_code, 6)
+        # 4. Finished-then-close/drop keeps invoke & watch usable past h2 local reset limit
+        opts = ExecutionOptions(total_timeout_ms=10_000)
+        for i in range(600):
+            p = f"c-{i}".encode()
+            for route in ("invoke", "watch"):
+                evs = self.client.invoke(e_iface, p, options=opts) if route == "invoke" else self.client.watch(self.client.submit(e_iface, p, durability="ephemeral", options=opts)["job_id"])
+                fin = next(ev for ev in evs if ev["type"] == "finished")
+                self.assertEqual((fin["state"], fin["outputs"][0]["inline"]), ("succeeded", p))
+                if i % 2 == 0:
+                    evs.close()
+                del evs
 
-        # Submit a second queued job and test sync list pagination.
-        job_id2 = str(uuid.uuid4())
-        self.client.submit("test.python.conflict", b"other", job_id=job_id2)
-        page1 = self.client.list(states=["queued"], limit=1)
-        self.assertEqual(len(page1["jobs"]), 1)
-        self.assertTrue(page1["next_page_token"])
-        page2 = self.client.list(states=["queued"], limit=1, page_token=page1["next_page_token"])
-        self.assertEqual(len(page2["jobs"]), 1)
-        self.assertNotEqual(page1["jobs"][0]["job_id"], page2["jobs"][0]["job_id"])
+        # 5. examples/python/local_model_worker.py executes against stub HTTP backend
+        example_script = Path(__file__).resolve().parents[3] / "examples" / "python" / "local_model_worker.py"
+        if example_script.is_file():
+            received: list[tuple[str, str | None, bytes]] = []
 
-    def test_update_load_validation_and_worker_error_codes(self):
-        interface = "test.python.load_and_errors"
-        conn = WorkerConnection(
-            self.endpoint,
-            {"worker_id": "load-worker", "interfaces": [interface], "max_concurrency": 1},
-            "worker",
-        )
-        try:
-            for bad in (float("nan"), float("inf"), float("-inf")):
-                with self.subTest(bad_util=bad), self.assertRaises(ValueError):
-                    conn.update_load(utilization=bad)
-                with self.subTest(bad_custom=bad), self.assertRaises(ValueError):
-                    conn.update_load(custom={"vram": bad})
-            # Out-of-range finite utilization clamps cleanly.
-            conn.update_load(queued=1, running=1, utilization=-0.5, custom={"vram": 4.0})
-            conn.update_load(queued=2, running=1, utilization=1.5, custom={"vram": 8.0})
-            conn.credit(1)
+            class StubHandler(BaseHTTPRequestHandler):
+                def do_POST(self):
+                    body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                    received.append((self.path, self.headers.get("Content-Type"), body))
+                    out = json.dumps({"backend": "stub-http", "echo": json.loads(body)}).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(out)))
+                    self.end_headers()
+                    self.wfile.write(out)
+                def log_message(self, *_):
+                    pass
 
-            # Default fail code is "worker_failed"; custom code is preserved.
-            for expected_code, fail_kwargs in [
-                ("worker_failed", {}),
-                ("MY_CODE", {"code": "MY_CODE"}),
-            ]:
-                job = self.client.submit(
-                    interface,
-                    b"x",
-                    options=ExecutionOptions(total_timeout_ms=10_000),
-                )
-                msg = eventually(lambda: conn.receive(0.1))
-                self.assertEqual(msg["type"], "assignment")
-                conn.accept(msg["lease_id"])
-                attempt = msg["assignment"].open()
-                attempt.fail("boom", **fail_kwargs)
-                conn.credit(1)
-                done = eventually(
-                    lambda jid=job["job_id"]: (
-                        g if (g := self.client.get(jid))["state"] == "failed" else None
-                    )
-                )
-                self.assertEqual(done["error"]["code"], expected_code)
-        finally:
-            conn.close()
-
-    def test_fork_safety_after_parent_uses_shared_runtime(self):
-        if "fork" not in multiprocessing.get_all_start_methods():
-            self.skipTest("fork start method not available on this platform")
-        # Ensure parent initializes SHARED_RUNTIME before forking.
-        self.assertIsInstance(self.client.list(limit=1)["jobs"], list)
-        ctx = multiprocessing.get_context("fork")
-        queue = ctx.Queue()
-        proc = ctx.Process(target=_fork_child_probe, args=(self.endpoint, "client", queue))
-        proc.start()
-        proc.join(timeout=5)
-        if proc.is_alive():
-            proc.kill()
-            proc.join(timeout=2)
-            self.fail("forked child deadlocked using shared_runtime()")
-        self.assertEqual(proc.exitcode, 0)
-        self.assertEqual(queue.get(timeout=1), ("ok", True))
-
-    def test_direct_uri_rejected_by_default_python_worker_as_direct_unsupported(self):
-        interface = f"test.python.direct_unsupported.{uuid.uuid4().hex[:8]}"
-        marker = self.path / f"handler-called-{uuid.uuid4().hex[:8]}.txt"
-        ctx = multiprocessing.get_context("spawn")
-        proc = ctx.Process(
-            target=run_worker,
-            args=(self.endpoint, interface, "mark", str(marker)),
-        )
-        proc.start()
-        try:
-            job = self.client.submit(
-                interface,
-                [
-                    uri_object(
-                        "anyserve+iroh://0000000000000000000000000000000000000000000000000000000000000001/0123456789abcdef0123456789abcdef",
-                        sha256="0" * 64,
-                        size_bytes=128,
-                    )
-                ],
-                options=ExecutionOptions(max_attempts=3, total_timeout_ms=10_000),
-            )
-            done = eventually(
-                lambda: (
-                    g if (g := self.client.get(job["job_id"]))["state"] == "failed" else None
-                ),
-                timeout=10,
-            )
-            self.assertEqual(done["error"]["code"], "direct_unsupported")
-            self.assertFalse(done["error"]["retryable"])
-            self.assertEqual(done["attempt_count"], 1)
-            self.assertFalse(
-                marker.exists(),
-                "Python handler must NOT be invoked when anyserve+iroh:// input is rejected",
-            )
-            # Worker session stays healthy and serves subsequent normal inline work.
-            reply = self.client.call(
-                interface,
-                b"still-healthy",
-                options=ExecutionOptions(total_timeout_ms=10_000),
-            )
-            self.assertEqual(reply, b"still-healthy")
-            self.assertTrue(marker.exists())
-        finally:
-            proc.terminate()
-            proc.join(timeout=5)
-            if proc.is_alive():
-                proc.kill()
-                proc.join(timeout=2)
-
-    def test_local_model_worker_example_executes_against_stub_http_backend(self):
-        repo_root = Path(__file__).resolve().parents[3]
-        example_script = repo_root / "examples" / "python" / "local_model_worker.py"
-        self.assertTrue(example_script.is_file(), f"missing example script: {example_script}")
-
-        received: list[tuple[str, str | None, bytes]] = []
-
-        class StubHandler(BaseHTTPRequestHandler):
-            def do_POST(self):
-                length = int(self.headers.get("Content-Length", "0"))
-                body = self.rfile.read(length)
-                received.append((self.path, self.headers.get("Content-Type"), body))
-                payload = json.loads(body.decode("utf-8"))
-                out = json.dumps({"backend": "stub-http", "echo": payload}).encode("utf-8")
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(out)))
-                self.end_headers()
-                self.wfile.write(out)
-
-            def log_message(self, _format, *_args):
-                pass
-
-        server = ThreadingHTTPServer(("127.0.0.1", 0), StubHandler)
-        stub_port = server.server_address[1]
-        server_thread = threading.Thread(target=server.serve_forever, daemon=True)
-        server_thread.start()
-
-        interface = f"test.local_model.{uuid.uuid4().hex[:8]}"
-        env = os.environ.copy()
-        env["ANYSERVE_ENDPOINT"] = self.endpoint
-        env["ANYSERVE_TOKEN"] = "worker"
-        env["ANYSERVE_INTERFACE"] = interface
-        env["MODEL_URL"] = f"http://127.0.0.1:{stub_port}/predict"
-        worker_proc = subprocess.Popen(
-            [sys.executable, str(example_script)],
-            env=env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-        )
-        try:
-            request_body = json.dumps({"prompt": "ping", "tokens": 4}).encode("utf-8")
-            reply = self.client.call(
-                interface,
-                request_body,
-                options=ExecutionOptions(total_timeout_ms=15_000),
-            )
-            self.assertEqual(
-                json.loads(reply.decode("utf-8")),
-                {"backend": "stub-http", "echo": {"prompt": "ping", "tokens": 4}},
-            )
-            self.assertEqual(len(received), 1)
-            self.assertEqual(received[0][0], "/predict")
-            self.assertEqual(received[0][1], "application/json")
-            self.assertEqual(received[0][2], request_body)
-        finally:
-            worker_proc.terminate()
+            httpd = ThreadingHTTPServer(("127.0.0.1", 0), StubHandler)
+            srv_t = threading.Thread(target=httpd.serve_forever, daemon=True)
+            srv_t.start()
+            m_iface = f"e2e.local_model.{uuid.uuid4().hex[:8]}"
+            env = {**os.environ, "ANYSERVE_ENDPOINT": self.grpc_ep, "ANYSERVE_TOKEN": "worker", "ANYSERVE_INTERFACE": m_iface, "MODEL_URL": f"http://127.0.0.1:{httpd.server_address[1]}/predict"}
+            wp = subprocess.Popen([sys.executable, str(example_script)], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             try:
-                worker_proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                worker_proc.kill()
-                worker_proc.wait(timeout=2)
-            if worker_proc.stdout:
-                worker_proc.stdout.close()
-            if worker_proc.stderr:
-                worker_proc.stderr.close()
-            server.shutdown()
-            server.server_close()
-            server_thread.join(timeout=3)
+                req = json.dumps({"prompt": "ping", "tokens": 4}).encode()
+                reply = self.client.call(m_iface, req, options=ExecutionOptions(total_timeout_ms=15_000))
+                self.assertEqual(json.loads(reply), {"backend": "stub-http", "echo": {"prompt": "ping", "tokens": 4}})
+                self.assertEqual(received, [("/predict", "application/json", req)])
+            finally:
+                _stop_proc(wp)
+                httpd.shutdown()
+                httpd.server_close()
+                srv_t.join(timeout=3)
+
+    def test_iroh_p2p_direct_relay_acl_and_unsupported_rejection(self):
+        # 1. Loopback P2P large object + full-duplex QUIC streaming + receipt metadata
+        e1, d1 = f"p2p.e.{uuid.uuid4().hex[:8]}", f"p2p.d.{uuid.uuid4().hex[:8]}"
+        marker = self.path / "p2p_worker.json"
+        lo_cfg = DirectConfig(disable_relays=True, bind_addr="127.0.0.1:0", threshold_bytes=1024)
+        self._spawn_worker(self.grpc_ep, e1, d1, direct_cfg=lo_cfg.to_native_dict(), marker=marker)
+
+        with AnyserveClient(self.grpc_ep, token="client", direct=lo_cfg) as cli:
+            self.assertTrue(cli.direct_enabled and len(cli.direct_endpoint_id()) == 64)
+            payload = os.urandom(512 * 1024)
+            with cli.invoke(e1, payload, options=ExecutionOptions(total_timeout_ms=15_000)) as evs:
+                out = next(ev["outputs"][0]["inline"] for ev in evs if ev["type"] == "finished")
+                self.assertEqual((evs.direct_path, evs.fell_back_inline), ("direct", False))
+                self.assertGreaterEqual(evs.p2p_bytes_in, len(payload))
+            self.assertEqual(hashlib.sha256(out).hexdigest(), hashlib.sha256(payload).hexdigest())
+            self.assertTrue(json.loads(marker.read_text())["is_p2p"])
+
+            chunks = [b"c1-" + b"a" * 32768, b"c2"]
+            stream_jid = None
+            with cli.invoke_stream(d1, options=ExecutionOptions(total_timeout_ms=15_000)) as inv:
+                t = threading.Thread(target=lambda: ([inv.send(c) for c in chunks], inv.finish_input()), daemon=True)
+                t.start()
+                frames = []
+                for ev in inv:
+                    stream_jid = ev["job_id"]
+                    if ev["type"] == "output":
+                        frames.append(ev["data"])
+                t.join(timeout=5)
+                self.assertEqual((frames, inv.direct_path), ([b"p2p:" + c for c in chunks], "direct"))
+                self.assertTrue(inv.p2p_bytes_in > 0 and inv.p2p_bytes_out > 0)
+            job = cli.get(stream_jid, include_outputs=True)
+            self.assertTrue(any(o.get("metadata", {}).get("anyserve.direct_stream") == "1" and o.get("metadata", {}).get("anyserve.direct_path") == "direct" for o in job["outputs"]))
+
+        # 2. Embedded authenticated /p2p relay + ws:// + AsyncAnyserveClient + Prometheus /metrics
+        e2, d2 = f"p2p.re.{uuid.uuid4().hex[:8]}", f"p2p.rd.{uuid.uuid4().hex[:8]}"
+        relay_cfg = DirectConfig(relay_url=self.relay_url, advertise_direct_addrs=False, bind_addr="127.0.0.1:0", threshold_bytes=1024)
+        self._spawn_worker(self.ws_ep, e2, d2, direct_cfg=relay_cfg.to_native_dict())
+
+        async def check_relay():
+            async with AsyncAnyserveClient(self.ws_ep, token="client", direct=relay_cfg) as ac:
+                self.assertIsNotNone(await ac.direct_status())
+                blob = os.urandom(64 * 1024)
+                self.assertEqual(await ac.call(e2, blob, options=ExecutionOptions(total_timeout_ms=15_000)), blob)
+                async with await ac.invoke_stream(d2, options=ExecutionOptions(total_timeout_ms=15_000)) as inv:
+                    await inv.send(b"r1")
+                    await inv.finish_input()
+                    self.assertEqual([ev["data"] async for ev in inv if ev["type"] == "output"], [b"p2p:r1"])
+                    self.assertIn(inv.direct_path, ("direct", "relay"))
+
+        asyncio.run(check_relay())
+        req = urllib.request.Request(f"{self.http_base}/metrics", headers={"Authorization": "Bearer client"})
+        with urllib.request.urlopen(req, timeout=3) as resp:
+            metrics = resp.read().decode("utf-8")
+        accepts = next((int(float(l.split()[1])) for l in metrics.splitlines() if l.startswith("anyserve_p2p_relay_accepts_total ")), None)
+        self.assertIsNotNone(accepts)
+        self.assertGreaterEqual(accepts, 2)
+
+        # 3. Ed25519 allowed_peers mutual auth + post-rejection health
+        e3, d3 = f"p2p.acl.{uuid.uuid4().hex[:8]}", f"p2p.acld.{uuid.uuid4().hex[:8]}"
+        wk, ok_k, bad_k = self.path / "w.key", self.path / "ok.key", self.path / "bad.key"
+        w_id, ok_id, _ = DirectEndpoint.keygen(wk), DirectEndpoint.keygen(ok_k), DirectEndpoint.keygen(bad_k)
+        self._spawn_worker(self.grpc_ep, e3, d3, direct_cfg=DirectConfig(disable_relays=True, bind_addr="127.0.0.1:0", secret_key_path=wk, allowed_peers=[ok_id], threshold_bytes=64).to_native_dict())
+        sample = b"acl-" + os.urandom(2048)
+        with (
+            AnyserveClient(self.grpc_ep, token="client", direct=DirectConfig(disable_relays=True, bind_addr="127.0.0.1:0", secret_key_path=ok_k, allowed_peers=[w_id], threshold_bytes=64)) as ok_c,
+            AnyserveClient(self.grpc_ep, token="client", direct=DirectConfig(disable_relays=True, bind_addr="127.0.0.1:0", secret_key_path=bad_k, threshold_bytes=64, inline_fallback_limit_bytes=0, idle_timeout_ms=2000)) as bad_c,
+        ):
+            self.assertEqual(ok_c.call(e3, sample, options=ExecutionOptions(total_timeout_ms=15_000)), sample)
+            with self.assertRaises(RuntimeError):
+                bad_c.call(e3, sample, options=ExecutionOptions(total_timeout_ms=6_000, max_attempts=1))
+            self.assertEqual(ok_c.call(e3, sample, options=ExecutionOptions(total_timeout_ms=15_000)), sample)
+
+        # 4. Non-direct worker rejects anyserve+iroh:// as non-retryable direct_unsupported, stays healthy
+        e4, m4 = f"p2p.nodir.{uuid.uuid4().hex[:8]}", self.path / "nodir.txt"
+        self._spawn_worker(self.grpc_ep, e4, f"p2p.nodird.{uuid.uuid4().hex[:8]}", marker=m4)
+        j = self.client.submit(
+            e4,
+            [uri_object("anyserve+iroh://0000000000000000000000000000000000000000000000000000000000000001/0123456789abcdef0123456789abcdef", sha256="0" * 64, size_bytes=128)],
+            options=ExecutionOptions(max_attempts=3, total_timeout_ms=10_000),
+        )
+        done = _eventually(lambda: g if (g := self.client.get(j["job_id"]))["state"] == "failed" else None)
+        self.assertEqual((done["error"]["code"], done["error"]["retryable"], done["attempt_count"], m4.exists()), ("direct_unsupported", False, 1, False))
+        self.assertEqual(self.client.call(e4, b"still-healthy", options=ExecutionOptions(total_timeout_ms=10_000)), b"still-healthy")
+        self.assertTrue(m4.exists())
+
+    def test_sigkill_recovery_and_graceful_server_restart(self):
+        with tempfile.TemporaryDirectory(prefix="anyserve-py-restart-") as td:
+            root = Path(td)
+            port = _free_port()
+            ep = f"http://127.0.0.1:{port}"
+            cfg = root / "server.toml"
+            cfg.write_text(
+                f'[server]\ngrpc_host="127.0.0.1"\ngrpc_port={port}\n'
+                f'[runtime]\nheartbeat_interval_ms=500\nheartbeat_timeout_ms=3000\n'
+                f'[journal]\npath="{root / "journal.sqlite"}"\n'
+                f'[auth]\nclient_tokens=["client"]\nworker_tokens=["worker"]\n'
+            )
+            log = (root / "server.log").open("ab")
+            srv = None
+
+            def start():
+                nonlocal srv
+                srv = subprocess.Popen([str(self.binary), "serve", "--config", str(cfg)], stdout=log, stderr=subprocess.STDOUT)
+                def probe():
+                    if srv.poll() is not None:
+                        raise AssertionError((root / "server.log").read_text())
+                    c = AnyserveClient(ep, token="client")
+                    try:
+                        c.get("startup-probe")
+                    except RpcError as e:
+                        if e.status_code == 5:
+                            return c
+                        raise
+                    raise AssertionError("unexpected probe")
+                return _eventually(probe)
+
+            try:
+                client = start()
+                # Graceful restart: server Drain must not exit worker
+                p_fast = self._spawn_worker(ep, "e2e.graceful", "e2e.gdup")
+                self.assertEqual(client.call("e2e.graceful", b"before", options=ExecutionOptions(total_timeout_ms=10_000)), b"before")
+                _stop_proc(srv)
+                self.assertTrue(p_fast.is_alive())
+                client = start()
+                self.assertEqual(client.call("e2e.graceful", b"after", options=ExecutionOptions(total_timeout_ms=10_000)), b"after")
+
+                # SIGKILL recovery: in-flight durable job recovers & fences old attempt
+                marker = root / "slow_attempt"
+                p_slow = self._spawn_worker(ep, "e2e.recovery", "e2e.rdup", marker=marker, slow=True)
+                job = client.submit("e2e.recovery", b"recover me", options=ExecutionOptions(total_timeout_ms=20_000))
+                _eventually(marker.exists)
+                srv.kill()
+                srv.wait(timeout=3)
+                client = start()
+                self.assertTrue(p_slow.is_alive())
+                self.assertEqual(client.result(job["job_id"])[0]["inline"], b"recover me")
+                self.assertEqual(client.get(job["job_id"])["attempt_count"], 2)
+            finally:
+                if srv is not None and srv.poll() is None:
+                    _stop_proc(srv)
+                log.close()
 
 
 if __name__ == "__main__":

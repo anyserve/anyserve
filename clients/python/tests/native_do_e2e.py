@@ -15,13 +15,7 @@ import unittest
 import urllib.request
 import uuid
 
-from anyserve import (
-    AnyserveClient,
-    ExecutionOptions,
-    RpcError,
-    serve,
-    worker,
-)
+from anyserve import AnyserveClient, ExecutionOptions, RpcError, serve, worker
 
 CLIENT_TOKEN = "py-native-client-tok"
 WORKER_TOKEN = "py-native-worker-tok"
@@ -32,7 +26,7 @@ GATEWAY_SCRIPT = REPO_ROOT / "deploy" / "cloudflare" / "src" / "node-native-gate
 def _run_py_worker(ws_endpoint: str, interface: str, mode: str) -> None:
     if mode == "stream":
         @worker(interface=interface, max_active_leases=2, streaming_input=True)
-        def stream_handler(parts):
+        def handler(parts):
             buf = bytearray()
             for part in parts:
                 if part["parameter_chunk"]:
@@ -41,37 +35,24 @@ def _run_py_worker(ws_endpoint: str, interface: str, mode: str) -> None:
                 if part["object_end"]:
                     yield b"py-stream:" + bytes(buf)
                     buf.clear()
-
-        serve(
-            stream_handler,
-            ws_endpoint,
-            worker_id=f"py-native-stream-{os.getpid()}",
-            token=WORKER_TOKEN,
-            reconnect_interval_secs=0.1,
-        )
     else:
         @worker(interface=interface, max_active_leases=4)
-        def echo_handler(payload: bytes) -> bytes:
+        def handler(payload: bytes) -> bytes:
             return payload
 
-        serve(
-            echo_handler,
-            ws_endpoint,
-            worker_id=f"py-native-echo-{os.getpid()}",
-            token=WORKER_TOKEN,
-            reconnect_interval_secs=0.1,
-        )
+    serve(handler, ws_endpoint, worker_id=f"py-native-{mode}-{os.getpid()}", token=WORKER_TOKEN, reconnect_interval_secs=0.1)
 
 
 class PythonNativeGatewayE2E(unittest.TestCase):
     def setUp(self) -> None:
-        env = os.environ.copy()
-        env["HOST"] = "127.0.0.1"
-        env["PORT"] = "0"
-        env["ANYSERVE_TEST_HOOKS"] = "1"
-        env["ANYSERVE_CLIENT_TOKENS"] = CLIENT_TOKEN
-        env["ANYSERVE_WORKER_TOKENS"] = WORKER_TOKEN
-
+        env = {
+            **os.environ,
+            "HOST": "127.0.0.1",
+            "PORT": "0",
+            "ANYSERVE_TEST_HOOKS": "1",
+            "ANYSERVE_CLIENT_TOKENS": CLIENT_TOKEN,
+            "ANYSERVE_WORKER_TOKENS": WORKER_TOKEN,
+        }
         self.gateway = subprocess.Popen(
             ["node", "--experimental-strip-types", str(GATEWAY_SCRIPT)],
             cwd=str(REPO_ROOT),
@@ -82,8 +63,7 @@ class PythonNativeGatewayE2E(unittest.TestCase):
         )
         assert self.gateway.stdout is not None
         deadline = time.monotonic() + 10.0
-        http_url = None
-        ws_url = None
+        self.http_url = self.ws_url = ""
         while time.monotonic() < deadline:
             line = self.gateway.stdout.readline()
             if not line:
@@ -91,14 +71,10 @@ class PythonNativeGatewayE2E(unittest.TestCase):
                     raise AssertionError("node-native-gateway exited prematurely")
                 continue
             if line.startswith("ANYSERVE_NATIVE_GATEWAY_LISTENING "):
-                parts = line.strip().split()
-                http_url, ws_url = parts[1], parts[2]
+                _, self.http_url, self.ws_url = line.strip().split()[:3]
                 break
-        if not http_url or not ws_url:
+        if not self.http_url or not self.ws_url:
             raise AssertionError("did not receive listening banner from node-native-gateway")
-
-        self.http_url = http_url
-        self.ws_url = ws_url
         self.workers: list[multiprocessing.Process] = []
         self.client = AnyserveClient(self.ws_url, token=CLIENT_TOKEN)
 
@@ -119,12 +95,10 @@ class PythonNativeGatewayE2E(unittest.TestCase):
         if self.gateway.stdout is not None:
             self.gateway.stdout.close()
 
-    def _start_worker(self, interface: str, mode: str = "echo") -> multiprocessing.Process:
-        ctx = multiprocessing.get_context("spawn")
-        proc = ctx.Process(target=_run_py_worker, args=(self.ws_url, interface, mode))
+    def _start_worker(self, interface: str, mode: str = "echo") -> None:
+        proc = multiprocessing.get_context("spawn").Process(target=_run_py_worker, args=(self.ws_url, interface, mode))
         proc.start()
         self.workers.append(proc)
-        return proc
 
     def _stats(self) -> dict:
         with urllib.request.urlopen(f"{self.http_url}/__test/stats", timeout=5) as resp:
@@ -135,24 +109,17 @@ class PythonNativeGatewayE2E(unittest.TestCase):
         self._start_worker("py.native.stream", "stream")
 
         # 1. Auth role errors over ws://
-        bad_client = AnyserveClient(self.ws_url, token=WORKER_TOKEN)
         with self.assertRaises(RpcError) as denied:
-            bad_client.get("missing")
+            AnyserveClient(self.ws_url, token=WORKER_TOKEN).get("missing")
         self.assertEqual(denied.exception.status_code, 7)
 
-        # 2. Unary/streaming `Invoke` (`client.call` & `client.invoke_stream`) over ws://
+        # 2. Unary `call` (512 KiB) & duplex `invoke_stream` over ws://
         invoke_payload = os.urandom(512 * 1024)
-        echoed = self.client.call(
-            "py.native.echo",
+        self.assertEqual(
+            self.client.call("py.native.echo", invoke_payload, options=ExecutionOptions(total_timeout_ms=15_000)),
             invoke_payload,
-            options=ExecutionOptions(total_timeout_ms=15_000),
         )
-        self.assertEqual(echoed, invoke_payload)
-
-        with self.client.invoke_stream(
-            "py.native.stream",
-            options=ExecutionOptions(total_timeout_ms=15_000),
-        ) as inv:
+        with self.client.invoke_stream("py.native.stream", options=ExecutionOptions(total_timeout_ms=15_000)) as inv:
             chunk = b"hello-from-python-ws-" * 1024
             inv.send(chunk)
             expected = b"py-stream:" + chunk
@@ -164,60 +131,27 @@ class PythonNativeGatewayE2E(unittest.TestCase):
             self.assertEqual(bytes(got), expected)
             inv.finish_input()
             fin = [ev for ev in inv if ev["type"] == "finished"]
-            self.assertEqual(len(fin), 1)
-            self.assertEqual(fin[0]["state"], "succeeded")
+            self.assertEqual((len(fin), fin[0]["state"]), (1, "succeeded"))
 
-        # 3. Durable `Submit` + `Watch` + `GetJob(include_outputs=True)` with 2.5 MiB R2 spill!
+        # 3. Durable `submit` + `watch` + `get(include_outputs=True)` + idempotency with 2.5 MiB R2 spill
         before_puts = self._stats()["r2_put_count"]
-        payload_2_5m = os.urandom(2 * 1024 * 1024 + 512 * 1024)
-        expected_sha = hashlib.sha256(payload_2_5m).hexdigest()
+        payload = os.urandom(2 * 1024 * 1024 + 512 * 1024)
+        expected_sha = hashlib.sha256(payload).hexdigest()
         job_id = f"py-r2-{uuid.uuid4()}"
+        opts = ExecutionOptions(total_timeout_ms=20_000)
 
-        submitted = self.client.submit(
-            "py.native.echo",
-            payload_2_5m,
-            job_id=job_id,
-            durability="durable",
-            options=ExecutionOptions(total_timeout_ms=20_000),
-        )
-        self.assertTrue(submitted["created"])
-        self.assertEqual(submitted["durability"], "durable")
+        submitted = self.client.submit("py.native.echo", payload, job_id=job_id, durability="durable", options=opts)
+        self.assertEqual((submitted["created"], submitted["durability"]), (True, "durable"))
 
-        # Watch live events until Finished
-        watched_outputs = None
-        for ev in self.client.watch(job_id):
-            if ev["type"] == "finished":
-                self.assertEqual(ev["state"], "succeeded")
-                watched_outputs = ev["outputs"]
-                break
-        assert watched_outputs is not None
-        self.assertEqual(
-            hashlib.sha256(watched_outputs[0]["inline"]).hexdigest(),
-            expected_sha,
-        )
+        watched = next(ev["outputs"] for ev in self.client.watch(job_id) if ev["type"] == "finished" and ev["state"] == "succeeded")
+        self.assertEqual(hashlib.sha256(watched[0]["inline"]).hexdigest(), expected_sha)
 
-        # Verify GetJob(include_outputs=True) and idempotent duplicate Submit
         fetched = self.client.get(job_id, include_outputs=True)
         self.assertEqual(fetched["state"], "succeeded")
-        self.assertEqual(
-            hashlib.sha256(fetched["outputs"][0]["inline"]).hexdigest(),
-            expected_sha,
-        )
-        dedup = self.client.submit(
-            "py.native.echo",
-            payload_2_5m,
-            job_id=job_id,
-            durability="durable",
-            options=ExecutionOptions(total_timeout_ms=20_000),
-        )
-        self.assertFalse(dedup["created"])
+        self.assertEqual(hashlib.sha256(fetched["outputs"][0]["inline"]).hexdigest(), expected_sha)
+        self.assertFalse(self.client.submit("py.native.echo", payload, job_id=job_id, durability="durable", options=opts)["created"])
 
-        after_puts = self._stats()["r2_put_count"]
-        self.assertGreaterEqual(
-            after_puts,
-            before_puts + 2,
-            "2.5 MiB input and output must spill to R2",
-        )
+        self.assertGreaterEqual(self._stats()["r2_put_count"], before_puts + 2, "2.5 MiB input and output must spill to R2")
 
 
 if __name__ == "__main__":

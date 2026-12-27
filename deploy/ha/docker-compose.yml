@@ -1,3 +1,21 @@
+x-cp: &cp
+  image: ${ANYSERVE_IMAGE:-ghcr.io/anyserve/anyserve:latest}
+  build:
+    context: ../..
+    dockerfile: Dockerfile
+  restart: unless-stopped
+  depends_on:
+    postgres:
+      condition: service_healthy
+  command: ["serve", "--config", "/etc/anyserve/server.toml"]
+  volumes:
+    - ./server.toml:/etc/anyserve/server.toml:ro
+  healthcheck:
+    test: ["CMD-SHELL", "curl -sf http://127.0.0.1:3001/healthz || exit 1"]
+    interval: 5s
+    timeout: 2s
+    retries: 3
+
 services:
   postgres:
     image: postgres:18-bookworm
@@ -15,54 +33,24 @@ services:
       retries: 15
 
   cp1:
-    image: ${ANYSERVE_IMAGE:-ghcr.io/anyserve/anyserve:latest}
-    build:
-      context: ../..
-      dockerfile: Dockerfile
-    restart: unless-stopped
-    depends_on:
-      postgres:
-        condition: service_healthy
-    command: ["serve", "--config", "/etc/anyserve/server.toml"]
+    <<: *cp
     environment:
       ANYSERVE_DATABASE_URL: postgres://anyserve:${ANYSERVE_PG_PASSWORD:-anyserve-dev-ha}@postgres:5432/anyserve
       ANYSERVE_ADVERTISE_ENDPOINT: http://cp1:3001
       ANYSERVE_CLIENT_TOKENS: ${ANYSERVE_CLIENT_TOKENS:-}
       ANYSERVE_WORKER_TOKENS: ${ANYSERVE_WORKER_TOKENS:-}
-    volumes:
-      - ./server.toml:/etc/anyserve/server.toml:ro
     ports:
       - "127.0.0.1:3011:3001"
-    healthcheck:
-      test: ["CMD-SHELL", "curl -sf http://127.0.0.1:3001/healthz || exit 1"]
-      interval: 5s
-      timeout: 2s
-      retries: 3
 
   cp2:
-    image: ${ANYSERVE_IMAGE:-ghcr.io/anyserve/anyserve:latest}
-    build:
-      context: ../..
-      dockerfile: Dockerfile
-    restart: unless-stopped
-    depends_on:
-      postgres:
-        condition: service_healthy
-    command: ["serve", "--config", "/etc/anyserve/server.toml"]
+    <<: *cp
     environment:
       ANYSERVE_DATABASE_URL: postgres://anyserve:${ANYSERVE_PG_PASSWORD:-anyserve-dev-ha}@postgres:5432/anyserve
       ANYSERVE_ADVERTISE_ENDPOINT: http://cp2:3001
       ANYSERVE_CLIENT_TOKENS: ${ANYSERVE_CLIENT_TOKENS:-}
       ANYSERVE_WORKER_TOKENS: ${ANYSERVE_WORKER_TOKENS:-}
-    volumes:
-      - ./server.toml:/etc/anyserve/server.toml:ro
     ports:
       - "127.0.0.1:3012:3001"
-    healthcheck:
-      test: ["CMD-SHELL", "curl -sf http://127.0.0.1:3001/healthz || exit 1"]
-      interval: 5s
-      timeout: 2s
-      retries: 3
 
   proxy:
     image: caddy:2-alpine

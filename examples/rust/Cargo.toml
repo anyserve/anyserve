@@ -8,5 +8,6 @@ repository.workspace = true
 [dependencies]
 anyhow.workspace = true
 anyserve-client = { path = "../../crates/anyserve-client" }
+bytes.workspace = true
 clap.workspace = true
 tokio.workspace = true

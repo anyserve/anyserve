@@ -8,11 +8,12 @@ use anyserve_client::execution::{Attempt, AttemptClient, ExecutionClient, Worker
 use anyserve_core::auth::{SignedTokenClaims, parse_signing_keys, sign_token};
 use clap::Args;
 use serde_json::{Value, json};
-use tokio::sync::{RwLock, mpsc, watch};
+use tokio::sync::{RwLock, watch};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 
 use crate::Result;
+use crate::worker::{credit as send_credit, send as send_msg};
 
 const TOKEN_TTL_SECS: u64 = 24 * 60 * 60;
 const TOKEN_REFRESH_INTERVAL: Duration = Duration::from_secs(12 * 60 * 60);
@@ -122,33 +123,23 @@ fn mint_pair(
     };
     let iat = unix_now_secs();
     let exp = Some(iat.saturating_add(TOKEN_TTL_SECS));
-    let client = sign_token(
-        key,
-        &SignedTokenClaims {
-            jti: format!("fleet-c-{iat}"),
-            ns: namespace.to_owned(),
-            role: "client".to_owned(),
-            sub: format!("demo-fleet:{namespace}:client"),
-            iat,
-            exp,
-            fp: None,
-        },
-    )?;
-    let worker = sign_token(
-        key,
-        &SignedTokenClaims {
-            jti: format!("fleet-w-{iat}"),
-            ns: namespace.to_owned(),
-            role: "worker".to_owned(),
-            sub: format!("demo-fleet:{namespace}:worker"),
-            iat,
-            exp,
-            fp: None,
-        },
-    )?;
+    let mint = |tag: &str, role: &str| {
+        sign_token(
+            key,
+            &SignedTokenClaims {
+                jti: format!("fleet-{tag}-{iat}"),
+                ns: namespace.to_owned(),
+                role: role.to_owned(),
+                sub: format!("demo-fleet:{namespace}:{role}"),
+                iat,
+                exp,
+                fp: None,
+            },
+        )
+    };
     Ok(TokenPair {
-        client: Some(client),
-        worker: Some(worker),
+        client: Some(mint("c", "client")?),
+        worker: Some(mint("w", "worker")?),
     })
 }
 
@@ -924,31 +915,4 @@ async fn execute_sim(
         )
         .await?;
     Ok(())
-}
-
-async fn send_msg(
-    control: &mpsc::Sender<v2::WorkerMessage>,
-    msg: v2::worker_message::Msg,
-) -> Result {
-    control.send(v2::WorkerMessage { msg: Some(msg) }).await?;
-    Ok(())
-}
-
-async fn send_credit(
-    control: &mpsc::Sender<v2::WorkerMessage>,
-    concurrency: u32,
-    active: usize,
-    draining: bool,
-) -> Result {
-    send_msg(
-        control,
-        v2::worker_message::Msg::Credit(v2::Credit {
-            free_slots: if draining {
-                0
-            } else {
-                concurrency.saturating_sub(active as u32)
-            },
-        }),
-    )
-    .await
 }

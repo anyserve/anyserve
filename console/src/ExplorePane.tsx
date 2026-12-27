@@ -7,7 +7,7 @@ import { JobInspector } from "./pane-inspector";
 import { PanelHeader } from "./pane-tables";
 import type { AnalyticsSource, JobDetailResponse } from "./types";
 
-interface Dataset { count: number; bytes: number; limited: boolean; from: number; to: number; source: AnalyticsSource; }
+interface Dataset { count: number; bytes: number; limited: boolean; from: number; to: number; source: AnalyticsSource }
 
 interface ExplorePaneProps {
   journalEnabled: boolean | null;
@@ -21,14 +21,8 @@ interface ExplorePaneProps {
 }
 
 export default function ExplorePane({
-  journalEnabled,
-  onAuthenticationError,
-  lockedNamespace,
-  availableNamespaces = [],
-  onOpenWorker,
-  onOpenInterface,
-  onFilterNamespace,
-  onOpenJobInJobs,
+  journalEnabled, onAuthenticationError, lockedNamespace, availableNamespaces = [],
+  onOpenWorker, onOpenInterface, onFilterNamespace, onOpenJobInJobs,
 }: ExplorePaneProps) {
   const [chosenSource, setSource] = useState<AnalyticsSource | null>(null);
   const source = chosenSource ?? (journalEnabled ? "archive" : "retained");
@@ -39,6 +33,7 @@ export default function ExplorePane({
     if (lockedNamespace) set.add(lockedNamespace);
     return Array.from(set).sort();
   }, [availableNamespaces, lockedNamespace]);
+
   const [windowMinutes, setWindowMinutes] = useState("15");
   const [from, setFrom] = useState(() => toDatetimeLocal(Date.now() - 3600_000));
   const [to, setTo] = useState(() => toDatetimeLocal(Date.now()));
@@ -105,15 +100,7 @@ export default function ExplorePane({
       const cursors = new Set<string>();
       do {
         setStatus(`Loading metadata… ${next.count.toLocaleString()} jobs`);
-        const res = await getAnalyticsJobs(
-          source,
-          start,
-          end,
-          Math.min(250, rowLimit - next.count),
-          cursor,
-          c.signal,
-          effectiveNamespace,
-        );
+        const res = await getAnalyticsJobs(source, start, end, Math.min(250, rowLimit - next.count), cursor, c.signal, effectiveNamespace);
         c.signal.throwIfAborted();
         const accepted = [];
         for (const job of res.jobs) {
@@ -206,16 +193,9 @@ export default function ExplorePane({
               </select>
             </label>
             <label>Namespace
-              <select
-                aria-label="Namespace"
-                value={lockedNamespace ?? namespaceFilter}
-                onChange={(e) => setNamespaceFilter(e.target.value)}
-                disabled={busy || Boolean(lockedNamespace)}
-              >
+              <select aria-label="Namespace" value={lockedNamespace ?? namespaceFilter} onChange={(e) => setNamespaceFilter(e.target.value)} disabled={busy || Boolean(lockedNamespace)}>
                 {lockedNamespace ? null : <option value="all">All namespaces</option>}
-                {nsChoices.map((ns) => (
-                  <option key={ns} value={ns}>{ns}</option>
-                ))}
+                {nsChoices.map((ns) => <option key={ns} value={ns}>{ns}</option>)}
               </select>
             </label>
             <button className="button button--primary" type="submit" disabled={busy || journalEnabled === null}>Load data</button>
@@ -270,37 +250,20 @@ export default function ExplorePane({
                   <tbody>
                     {filtered.slice(page * 50, (page + 1) * 50).map((row, idx) => {
                       const rowNs = nsCol >= 0 ? (row[nsCol] ?? effectiveNamespace) : effectiveNamespace;
-                      const isRowSelected =
-                        jobCol >= 0 &&
-                        selectedJob !== null &&
-                        row[jobCol] === selectedJob.jobId &&
-                        (rowNs ?? "default") === (selectedJob.namespace ?? "default");
+                      const isRowSelected = jobCol >= 0 && selectedJob !== null && row[jobCol] === selectedJob.jobId && (rowNs ?? "default") === (selectedJob.namespace ?? "default");
                       return (
-                      <tr key={idx} className={isRowSelected ? "is-selected" : ""}>
-                        {jobCol >= 0 ? (
-                          <td>
-                            {row[jobCol] ? <button className="button" onClick={() => setSelectedJob({ jobId: row[jobCol]!, namespace: rowNs })}>Inspect</button> : null}
-                          </td>
-                        ) : null}
-                        {row.map((val, col) => {
-                          if (val === null) return <td key={col}><span className="explore__null">NULL</span></td>;
-                          if (col === ifaceCol && onOpenInterface) {
+                        <tr key={idx} className={isRowSelected ? "is-selected" : ""}>
+                          {jobCol >= 0 ? <td>{row[jobCol] ? <button className="button" onClick={() => setSelectedJob({ jobId: row[jobCol]!, namespace: rowNs })}>Inspect</button> : null}</td> : null}
+                          {row.map((val, col) => {
+                            if (val === null) return <td key={col}><span className="explore__null">NULL</span></td>;
+                            const linkAction = col === ifaceCol ? onOpenInterface : col === workerCol ? onOpenWorker : undefined;
                             return (
                               <td key={col} title={val}>
-                                <button type="button" className="cell-link mono" onClick={() => onOpenInterface(val)}>{val}</button>
+                                {linkAction ? <button type="button" className="cell-link mono" onClick={() => linkAction(val)}>{val}</button> : val}
                               </td>
                             );
-                          }
-                          if (col === workerCol && onOpenWorker) {
-                            return (
-                              <td key={col} title={val}>
-                                <button type="button" className="cell-link mono" onClick={() => onOpenWorker(val)}>{val}</button>
-                              </td>
-                            );
-                          }
-                          return <td key={col} title={val}>{val}</td>;
-                        })}
-                      </tr>
+                          })}
+                        </tr>
                       );
                     })}
                   </tbody>
@@ -319,19 +282,10 @@ export default function ExplorePane({
       {selectedJob ? (
         <div className="explore__inspector">
           <div className="explore__inspector-bar">
-            {onOpenJobInJobs ? (
-              <button type="button" className="button" onClick={() => onOpenJobInJobs(selectedJob.jobId, selectedJob.namespace)}>
-                Open in Jobs
-              </button>
-            ) : null}
+            {onOpenJobInJobs ? <button type="button" className="button" onClick={() => onOpenJobInJobs(selectedJob.jobId, selectedJob.namespace)}>Open in Jobs</button> : null}
             <button type="button" className="button explore__close" onClick={() => setSelectedJob(null)}>Close details</button>
           </div>
-          <JobInspector
-            detail={detail}
-            onOpenWorker={onOpenWorker}
-            onOpenInterface={onOpenInterface}
-            onFilterNamespace={onFilterNamespace}
-          />
+          <JobInspector detail={detail} onOpenWorker={onOpenWorker} onOpenInterface={onOpenInterface} onFilterNamespace={onFilterNamespace} />
         </div>
       ) : null}
     </div>

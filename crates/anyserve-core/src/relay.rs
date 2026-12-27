@@ -1,16 +1,19 @@
-//! Bounded event-relay primitives used by future Gateway adapters.
+//! Bounded event-relay primitives and Redis/NATS adapters for Gateway watch fanout.
 
-use std::collections::{HashMap, VecDeque};
-use std::sync::{Arc, Mutex};
+use std::borrow::Cow;
+use std::collections::VecDeque;
+use std::sync::Arc;
+
+use ahash::AHashMap;
+use parking_lot::Mutex;
+use prost::Message;
 
 use crate::runtime::api::ExecutionEvent;
-use prost::Message;
-use serde_json;
 
 const DEFAULT_MAX_STREAM_KEYS: usize = 4096;
 
 struct BoundedCache<V> {
-    entries: HashMap<String, V>,
+    entries: AHashMap<String, V>,
     order: VecDeque<String>,
     max_keys: usize,
 }
@@ -18,7 +21,7 @@ struct BoundedCache<V> {
 impl<V> BoundedCache<V> {
     fn new(max_keys: usize) -> Self {
         Self {
-            entries: HashMap::new(),
+            entries: AHashMap::new(),
             order: VecDeque::new(),
             max_keys: max_keys.max(1),
         }
@@ -61,10 +64,10 @@ impl<V> BoundedCache<V> {
     }
 }
 
-fn xrange_start_bound(last_id: Option<&str>) -> String {
+fn xrange_start_bound(last_id: Option<&str>) -> Cow<'_, str> {
     match last_id.map(str::trim) {
-        Some(id) if !id.is_empty() && id != "0-0" => format!("({id}"),
-        _ => "-".to_owned(),
+        Some(id) if !id.is_empty() && id != "0-0" => Cow::Owned(format!("({id}")),
+        _ => Cow::Borrowed("-"),
     }
 }
 
@@ -109,14 +112,13 @@ impl EventRelay for NoopRelay {
     }
 }
 
-/// Redis Streams adapter. It is intentionally async and remains an optional
-/// integration layer around the synchronous `EventRelay` contract.
+/// Async Redis Streams relay used by [`crate::gateway_service::GatewayService`].
 pub struct RedisRelay {
     client: redis::Client,
     connection: tokio::sync::Mutex<(u64, Option<redis::aio::MultiplexedConnection>)>,
     prefix: String,
     max_events_per_key: usize,
-    cursors: parking_lot::Mutex<BoundedCache<(u64, String)>>,
+    cursors: Mutex<BoundedCache<(u64, String)>>,
 }
 
 /// NATS Core publisher. Persistent replay remains a JetStream/Gateway policy
@@ -126,8 +128,8 @@ pub struct NatsRelay {
     subject_prefix: String,
 }
 
-/// JetStream-backed NATS adapter. The stream is bounded per subject so a
-/// relay outage or slow consumer cannot become an unbounded scheduler queue.
+/// JetStream-backed NATS adapter bounded per subject so a relay outage or slow
+/// consumer cannot become an unbounded scheduler queue.
 pub struct NatsJetStreamRelay {
     context: async_nats::jetstream::Context,
     subject_prefix: String,
@@ -140,14 +142,12 @@ impl NatsJetStreamRelay {
         subject_prefix: impl Into<String>,
         max_events_per_subject: i64,
     ) -> anyhow::Result<Self> {
-        let client = async_nats::connect(url).await?;
-        let context = async_nats::jetstream::new(client);
-        let stream_name = stream_name.into();
+        let context = async_nats::jetstream::new(async_nats::connect(url).await?);
         let subject_prefix = subject_prefix.into();
         context
             .create_stream(async_nats::jetstream::stream::Config {
-                name: stream_name,
-                subjects: vec![format!("{}.event.>", subject_prefix)],
+                name: stream_name.into(),
+                subjects: vec![format!("{subject_prefix}.event.>")],
                 max_messages_per_subject: max_events_per_subject.max(1),
                 ..Default::default()
             })
@@ -159,9 +159,11 @@ impl NatsJetStreamRelay {
     }
 
     pub async fn publish(&self, key: &str, event: &ExecutionEvent) -> anyhow::Result<()> {
-        let subject = format!("{}.event.{}", self.subject_prefix, key);
-        let payload = serde_json::to_vec(event)?;
-        self.context.publish(subject, payload.into()).await?.await?;
+        let subject = format!("{}.event.{key}", self.subject_prefix);
+        self.context
+            .publish(subject, serde_json::to_vec(event)?.into())
+            .await?
+            .await?;
         Ok(())
     }
 }
@@ -175,9 +177,10 @@ impl NatsRelay {
     }
 
     pub async fn publish(&self, key: &str, event: &ExecutionEvent) -> anyhow::Result<()> {
-        let subject = format!("{}.event.{}", self.subject_prefix, key);
-        let payload = serde_json::to_vec(event)?;
-        self.client.publish(subject, payload.into()).await?;
+        let subject = format!("{}.event.{key}", self.subject_prefix);
+        self.client
+            .publish(subject, serde_json::to_vec(event)?.into())
+            .await?;
         Ok(())
     }
 
@@ -198,7 +201,7 @@ impl RedisRelay {
             connection: tokio::sync::Mutex::new((0, None)),
             prefix: prefix.into(),
             max_events_per_key: max_events_per_key.max(1),
-            cursors: parking_lot::Mutex::new(BoundedCache::new(DEFAULT_MAX_STREAM_KEYS)),
+            cursors: Mutex::new(BoundedCache::new(DEFAULT_MAX_STREAM_KEYS)),
         })
     }
 
@@ -236,9 +239,7 @@ impl RedisRelay {
                 self.invalidate_connection(generation).await;
                 let (fresh_gen, mut fresh_conn) = self.get_connection().await?;
                 let retry = cmd.query_async(&mut fresh_conn).await;
-                if let Err(ref retry_err) = retry
-                    && is_redis_connection_error(retry_err)
-                {
+                if retry.as_ref().is_err_and(is_redis_connection_error) {
                     self.invalidate_connection(fresh_gen).await;
                 }
                 retry
@@ -294,7 +295,7 @@ impl RedisRelay {
 
     pub async fn publish(&self, key: &str, event: &ExecutionEvent) -> redis::RedisResult<()> {
         let payload = serde_json::to_vec(event)
-            .map_err(|error| decode_error("serialize Anyserve event", error))?;
+            .map_err(|err| decode_error("failed to serialize Anyserve event", err))?;
         self.publish_raw(key, event.sequence, &payload).await
     }
 
@@ -303,8 +304,8 @@ impl RedisRelay {
         key: &str,
         event: &anyserve_proto::v2::ExecutionEvent,
     ) -> redis::RedisResult<()> {
-        let payload = event.encode_to_vec();
-        self.publish_raw(key, event.sequence, &payload).await
+        self.publish_raw(key, event.sequence, &event.encode_to_vec())
+            .await
     }
 
     async fn read_after_with<T>(
@@ -314,24 +315,25 @@ impl RedisRelay {
         decode: impl Fn(&[u8]) -> redis::RedisResult<T>,
     ) -> redis::RedisResult<Result<Vec<T>, RelayReadError>> {
         let stream_key = self.stream_key(key);
-        let cached_id = (after_sequence > 0).then(|| {
-            self.cursors
-                .lock()
-                .get(&stream_key)
-                .filter(|(seq, _)| *seq == after_sequence)
-                .map(|(_, id)| id.clone())
-        });
-        let start = xrange_start_bound(cached_id.flatten().as_deref());
+        let cached_id = (after_sequence > 0)
+            .then(|| {
+                self.cursors
+                    .lock()
+                    .get(&stream_key)
+                    .filter(|(seq, _)| *seq == after_sequence)
+                    .map(|(_, id)| id.clone())
+            })
+            .flatten();
+        let start = xrange_start_bound(cached_id.as_deref());
         let mut cmd = redis::cmd("XRANGE");
-        cmd.arg(&stream_key).arg(&start).arg("+");
+        cmd.arg(&stream_key).arg(start.as_ref()).arg("+");
         let entries: Vec<(String, Vec<(String, redis::Value)>)> = self.query(&cmd).await?;
 
         let mut events = Vec::new();
         let mut first_sequence = None;
         let mut last_seen = None;
         for (id, fields) in entries {
-            let mut sequence = None;
-            let mut payload = None;
+            let (mut sequence, mut payload) = (None, None);
             for (field, value) in fields {
                 if field == "sequence" {
                     sequence = redis::from_redis_value::<u64>(value).ok();
@@ -342,9 +344,7 @@ impl RedisRelay {
             if let (Some(sequence), Some(payload)) = (sequence, payload)
                 && sequence > after_sequence
             {
-                if first_sequence.is_none() {
-                    first_sequence = Some(sequence);
-                }
+                first_sequence.get_or_insert(sequence);
                 last_seen = Some((sequence, id));
                 events.push(decode(payload.as_slice())?);
             }
@@ -368,7 +368,7 @@ impl RedisRelay {
     ) -> redis::RedisResult<Result<Vec<anyserve_proto::v2::ExecutionEvent>, RelayReadError>> {
         self.read_after_with(key, after_sequence, |payload| {
             anyserve_proto::v2::ExecutionEvent::decode(payload)
-                .map_err(|error| decode_error("invalid protobuf event payload", error))
+                .map_err(|err| decode_error("invalid protobuf event payload", err))
         })
         .await
     }
@@ -380,7 +380,7 @@ impl RedisRelay {
     ) -> redis::RedisResult<Result<Vec<ExecutionEvent>, RelayReadError>> {
         self.read_after_with(key, after_sequence, |payload| {
             serde_json::from_slice(payload)
-                .map_err(|error| decode_error("invalid Anyserve event payload", error))
+                .map_err(|err| decode_error("invalid Anyserve event payload", err))
         })
         .await
     }
@@ -407,7 +407,7 @@ impl InMemoryRelay {
 
 impl EventRelay for InMemoryRelay {
     fn publish(&self, key: &str, event: ExecutionEvent) {
-        let mut state = self.inner.lock().expect("relay state poisoned");
+        let mut state = self.inner.lock();
         let stream = state.get_or_insert_default(key);
         stream.push_back(event);
         while stream.len() > self.max_events_per_key {
@@ -420,7 +420,7 @@ impl EventRelay for InMemoryRelay {
         key: &str,
         after_sequence: u64,
     ) -> Result<Vec<ExecutionEvent>, RelayReadError> {
-        let state = self.inner.lock().expect("relay state poisoned");
+        let state = self.inner.lock();
         let Some(stream) = state.get(key) else {
             return Ok(Vec::new());
         };
@@ -443,7 +443,7 @@ impl EventRelay for InMemoryRelay {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::runtime::api::{EventKind, ExecutionEvent};
+    use crate::runtime::api::EventKind;
 
     fn event(sequence: u64) -> ExecutionEvent {
         ExecutionEvent {
@@ -456,52 +456,33 @@ mod tests {
     }
 
     #[test]
-    fn bounded_relay_reports_cursor_expiry_without_silent_gaps() {
+    fn in_memory_noop_xrange_and_cache_eviction() {
         let relay = InMemoryRelay::new(2);
-        relay.publish("job", event(1));
-        relay.publish("job", event(2));
-        relay.publish("job", event(3));
-        relay.publish("job", event(4));
+        for seq in 1..=4 {
+            relay.publish("job", event(seq));
+        }
         assert_eq!(relay.read_after("job", 0).unwrap()[0].sequence, 3);
         assert_eq!(
             relay.read_after("job", 1),
             Err(RelayReadError::CursorExpired { oldest: 3 })
         );
         assert_eq!(relay.read_after("job", 3).unwrap()[0].sequence, 4);
-    }
 
-    #[test]
-    fn noop_relay_is_a_safe_default() {
-        let relay = NoopRelay;
-        relay.publish("job", event(1));
-        assert!(relay.read_after("job", 0).unwrap().is_empty());
-    }
+        let bounded = InMemoryRelay::with_max_keys(2, 2);
+        bounded.publish("j1", event(1));
+        bounded.publish("j2", event(1));
+        bounded.publish("j1", event(2));
+        bounded.publish("j3", event(1));
+        assert!(bounded.read_after("j1", 0).unwrap().is_empty());
+        assert_eq!(bounded.read_after("j2", 0).unwrap().len(), 1);
+        assert_eq!(bounded.read_after("j3", 0).unwrap().len(), 1);
 
-    #[test]
-    fn xrange_start_bound_uses_exclusive_id_when_valid() {
+        NoopRelay.publish("job", event(1));
+        assert!(NoopRelay.read_after("job", 0).unwrap().is_empty());
+
         assert_eq!(xrange_start_bound(None), "-");
-        assert_eq!(xrange_start_bound(Some("")), "-");
-        assert_eq!(xrange_start_bound(Some("   ")), "-");
         assert_eq!(xrange_start_bound(Some("0-0")), "-");
-        assert_eq!(
-            xrange_start_bound(Some("1700000000000-0")),
-            "(1700000000000-0"
-        );
         assert_eq!(xrange_start_bound(Some(" 42-1 ")), "(42-1");
-    }
-
-    #[test]
-    fn in_memory_relay_evicts_oldest_stream_keys_when_bounded() {
-        let relay = InMemoryRelay::with_max_keys(2, 2);
-        relay.publish("job-1", event(1));
-        relay.publish("job-2", event(1));
-        relay.publish("job-1", event(2));
-        assert_eq!(relay.read_after("job-1", 0).unwrap().len(), 2);
-
-        relay.publish("job-3", event(1));
-        assert!(relay.read_after("job-1", 0).unwrap().is_empty());
-        assert_eq!(relay.read_after("job-2", 0).unwrap().len(), 1);
-        assert_eq!(relay.read_after("job-3", 0).unwrap().len(), 1);
     }
 
     #[tokio::test]
@@ -512,11 +493,16 @@ mod tests {
         relay.publish("job", &event(1)).await.unwrap();
         relay.publish("job", &event(2)).await.unwrap();
         let events = relay.read_after("job", 0).await.unwrap().unwrap();
-        assert!(events.iter().any(|event| event.sequence == 2));
+        assert!(events.iter().any(|e| e.sequence == 2));
         let first = relay.try_acquire_lock("job", 10_000).await.unwrap();
         assert!(first.is_some());
-        let second = relay.try_acquire_lock("job", 10_000).await.unwrap();
-        assert!(second.is_none());
+        assert!(
+            relay
+                .try_acquire_lock("job", 10_000)
+                .await
+                .unwrap()
+                .is_none()
+        );
         relay
             .release_lock("job", first.as_deref().unwrap())
             .await

@@ -10,6 +10,14 @@ listen = "0.0.0.0:3001"
 # Set ANYSERVE_CONSOLE_AUTH_PORTAL_URL (or uncomment below) when using GitHub Login:
 # auth_portal_url = "https://relay.example.com/tokens"
 
+# Optional embedded authenticated iroh-relay (/p2p/relay, /p2p/ping, /p2p/generate_204).
+# Enable via ANYSERVE_P2P_RELAY_ENABLED=true or uncomment below; Caddy proxies /p2p/* automatically.
+# [p2p]
+# relay_enabled = true
+# relay_url = "https://relay.example.com/p2p"
+# relay_auth_token_env = "ANYSERVE_P2P_RELAY_AUTH_TOKEN"
+# max_relay_clients = 1024
+
 [auth]
 # Leave *_env unset here so ANYSERVE_CLIENT_TOKENS / ANYSERVE_WORKER_TOKENS /
 # ANYSERVE_TOKEN_SIGNING_KEY / ANYSERVE_SCOPED_TOKENS remain optional when using

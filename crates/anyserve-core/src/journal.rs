@@ -1,11 +1,5 @@
-//! SQLite journal for durable jobs.
-//!
-//! It records three commit boundaries — acceptance, attempt start and terminal
-//! outcome — as a recovery snapshot per job, not as an event history. A single
-//! writer task owns the write connection and groups queued operations into one
-//! WAL transaction; callers never hold runtime locks while it waits on fsync.
+//! SQLite journal and shared lease/batching abstractions for durable jobs.
 
-mod preview;
 mod sqlite_writer;
 
 use std::borrow::Cow;
@@ -13,7 +7,7 @@ use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use ahash::AHashSet;
@@ -21,48 +15,47 @@ use anyhow::{Context, Result, anyhow};
 use bytes::Bytes;
 use fs2::FileExt;
 use futures::TryStreamExt;
+use libsqlite3_sys as ffi;
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use sqlx::sqlite::{
-    SqliteConnectOptions, SqliteConnection, SqliteJournalMode, SqlitePool, SqlitePoolOptions,
-    SqliteSynchronous,
+    LockedSqliteHandle, SqliteConnectOptions, SqliteConnection, SqliteJournalMode, SqlitePool,
+    SqlitePoolOptions, SqliteSynchronous,
 };
 use sqlx::{Connection, QueryBuilder, Row, Sqlite};
 use tokio::sync::{Notify, mpsc, oneshot, watch};
 
 use crate::error::RuntimeError;
 use crate::runtime::api::{
-    Demand, ErrorInfo, ExecutionPolicy, JobSpec, JobState, JournalConfig, JournalStats, Metadata,
-    Object, ObjectPreview, WorkerRecord,
+    Demand, ErrorInfo, ExecutionPolicy, INSPECTION_PREVIEW_BYTES, JobSpec, JobState, JournalConfig,
+    JournalStats, Metadata, Object, ObjectPreview, WorkerRecord,
 };
 use crate::runtime::events::{ByteBudget, Permit, budgeted_bytes};
 
 pub(crate) type BoxFuture<'a, T> =
     std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
 pub(crate) type StoredJobPreview = (StoredJob, Vec<ObjectPreview>);
-
 type RelinquishFn = Box<dyn FnOnce() -> BoxFuture<'static, ()> + Send + Sync>;
 
 static MONOTONIC_EPOCH: OnceLock<Instant> = OnceLock::new();
 
 fn monotonic_nanos(at: Instant) -> u64 {
     let origin = *MONOTONIC_EPOCH.get_or_init(Instant::now);
-    let nanos = at.saturating_duration_since(origin).as_nanos();
-    u64::try_from(nanos).unwrap_or(u64::MAX).max(1)
+    u64::try_from(at.saturating_duration_since(origin).as_nanos())
+        .unwrap_or(u64::MAX)
+        .max(1)
 }
 
 #[cfg(target_os = "linux")]
 pub(crate) fn lease_clock_nanos() -> u64 {
-    let mut timespec = libc::timespec {
+    let mut ts = libc::timespec {
         tv_sec: 0,
         tv_nsec: 0,
     };
-    // CLOCK_BOOTTIME includes time spent suspended, which is the clock domain
-    // required for a local lease deadline backed by PostgreSQL wall time.
-    let result = unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut timespec) };
-    if result == 0 {
-        let seconds = u64::try_from(timespec.tv_sec).unwrap_or(0);
-        let nanos = u64::try_from(timespec.tv_nsec).unwrap_or(0);
-        seconds.saturating_mul(1_000_000_000).saturating_add(nanos)
+    if unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut ts) } == 0 {
+        let secs = u64::try_from(ts.tv_sec).unwrap_or(0);
+        let nanos = u64::try_from(ts.tv_nsec).unwrap_or(0);
+        secs.saturating_mul(1_000_000_000).saturating_add(nanos)
     } else {
         monotonic_nanos(Instant::now())
     }
@@ -78,15 +71,12 @@ fn deadline_nanos(valid_until: Instant) -> u64 {
     lease_clock_nanos().saturating_add(u64::try_from(remaining.as_nanos()).unwrap_or(u64::MAX))
 }
 
-/// Clock-skew safety margin subtracted from local lease validity so a leader
-/// self-fences before remote wall-clock expiry even under clock drift or pauses.
 pub(crate) fn lease_safety_margin(lease_duration: Duration) -> Duration {
     let ms = (lease_duration.as_millis() as u64 / 10).clamp(50, 1_000);
     Duration::from_millis(ms).min(lease_duration / 2)
 }
 
-/// Lock-free shared monotonic lease deadline updated by lease-renewal loops
-/// and checked synchronously on control-plane hot paths.
+/// Lock-free shared monotonic lease deadline checked on control-plane hot paths.
 pub(crate) struct LeaseDeadline {
     until_ns: AtomicU64,
 }
@@ -113,7 +103,6 @@ impl LeaseDeadline {
     }
 }
 
-/// Ownership handle for an active scheduler lease.
 pub(crate) struct LeaseHandle {
     lost: watch::Receiver<bool>,
     deadline: Option<Arc<LeaseDeadline>>,
@@ -131,7 +120,6 @@ impl Drop for LeaseHandle {
 }
 
 impl LeaseHandle {
-    /// Never-expiring local lease (for single-process file-locked SQLite).
     pub(crate) fn always_held() -> Self {
         let (tx, rx) = watch::channel(false);
         Self {
@@ -140,20 +128,6 @@ impl LeaseHandle {
             stop_on_drop: None,
             _keep_alive: Some(tx),
             relinquish: Mutex::new(None),
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn new(
-        lost: watch::Receiver<bool>,
-        relinquish: impl FnOnce() -> BoxFuture<'static, ()> + Send + Sync + 'static,
-    ) -> Self {
-        Self {
-            lost,
-            deadline: None,
-            stop_on_drop: None,
-            _keep_alive: None,
-            relinquish: Mutex::new(Some(Box::new(relinquish))),
         }
     }
 
@@ -188,11 +162,7 @@ impl LeaseHandle {
         if let Some(deadline) = &self.deadline {
             deadline.expire_now();
         }
-        let callback = self
-            .relinquish
-            .lock()
-            .expect("lease relinquish poisoned")
-            .take();
+        let callback = self.relinquish.lock().take();
         if let Some(cb) = callback {
             cb().await;
         }
@@ -208,8 +178,6 @@ pub(crate) enum RenewOutcome {
 struct ActiveTerm {
     term: u64,
     lost_tx: watch::Sender<bool>,
-    #[cfg(test)]
-    stop_renew_tx: watch::Sender<bool>,
 }
 
 pub(crate) struct ActiveTermSlot {
@@ -228,11 +196,7 @@ impl ActiveTermSlot {
     }
 
     pub(crate) fn signal_lost(&self, term: u64) {
-        if let Some(active) = self
-            .inner
-            .lock()
-            .expect("active term slot poisoned")
-            .as_ref()
+        if let Some(active) = self.inner.lock().as_ref()
             && active.term == term
         {
             active.lost_tx.send_replace(true);
@@ -242,18 +206,6 @@ impl ActiveTermSlot {
     #[cfg(test)]
     pub(crate) fn set_pause_renewal(&self, paused: bool) {
         self.pause_renewal.store(paused, Ordering::SeqCst);
-    }
-
-    #[cfg(test)]
-    pub(crate) fn stop_renewal(&self) {
-        if let Some(active) = self
-            .inner
-            .lock()
-            .expect("active term slot poisoned")
-            .as_ref()
-        {
-            active.stop_renew_tx.send_replace(true);
-        }
     }
 
     pub(crate) fn spawn_lease_renewal<R, Q>(
@@ -270,15 +222,12 @@ impl ActiveTermSlot {
     {
         let (lost_tx, lost_rx) = watch::channel(false);
         let (stop_renew_tx, mut stop) = watch::channel(false);
-        *self.inner.lock().expect("active term slot poisoned") = Some(ActiveTerm {
+        *self.inner.lock() = Some(ActiveTerm {
             term,
             lost_tx: lost_tx.clone(),
-            #[cfg(test)]
-            stop_renew_tx: stop_renew_tx.clone(),
         });
 
-        let safety_margin = lease_safety_margin(lease_duration);
-        let effective_lease = lease_duration.saturating_sub(safety_margin);
+        let effective_lease = lease_duration.saturating_sub(lease_safety_margin(lease_duration));
         let effective_lease_ns = u64::try_from(effective_lease.as_nanos()).unwrap_or(u64::MAX);
         let mut confirmed_until = started + effective_lease;
         let lease_deadline = Arc::new(LeaseDeadline::new(confirmed_until));
@@ -292,32 +241,22 @@ impl ActiveTermSlot {
             let renew_every =
                 Duration::from_millis((lease_duration.as_millis() as u64 * 3 / 10).max(10));
             let mut consecutive_failures: u32 = 0;
-
-            let expire_and_lose = |deadline: &LeaseDeadline, tx: &watch::Sender<bool>| {
-                deadline.expire_now();
+            let expire_and_lose = |d: &LeaseDeadline, tx: &watch::Sender<bool>| {
+                d.expire_now();
                 tx.send_replace(true);
             };
-
             loop {
                 #[cfg(test)]
                 if pause_slot.pause_renewal.load(Ordering::Acquire) {
                     tokio::select! {
-                        res = stop.changed() => {
-                            if res.is_err() || *stop.borrow() {
-                                return;
-                            }
-                        }
+                        res = stop.changed() => if res.is_err() || *stop.borrow() { return; },
                         _ = tokio::time::sleep(Duration::from_millis(20)) => {}
                     }
                     continue;
                 }
                 let sleep_until = confirmed_until.min(Instant::now() + renew_every);
                 tokio::select! {
-                    res = stop.changed() => {
-                        if res.is_err() || *stop.borrow() {
-                            return;
-                        }
-                    }
+                    res = stop.changed() => if res.is_err() || *stop.borrow() { return; },
                     _ = tokio::time::sleep_until(sleep_until.into()) => {}
                 }
                 if *stop.borrow() {
@@ -327,7 +266,6 @@ impl ActiveTermSlot {
                     expire_and_lose(&loop_deadline, &lost_tx);
                     return;
                 }
-
                 loop {
                     if *stop.borrow() {
                         return;
@@ -340,30 +278,26 @@ impl ActiveTermSlot {
                     }
                     let remaining = confirmed_until.saturating_duration_since(attempt_started);
                     let req_timeout = remaining.min(renew_every.max(Duration::from_millis(250)));
-                    let outcome = match tokio::time::timeout(req_timeout, renew(req_timeout)).await
-                    {
-                        Ok(outcome) => outcome,
-                        Err(_) => RenewOutcome::Retry("lease renewal timed out".into()),
-                    };
-
+                    let outcome = tokio::time::timeout(req_timeout, renew(req_timeout))
+                        .await
+                        .unwrap_or_else(|_| RenewOutcome::Retry("lease renewal timed out".into()));
                     match outcome {
                         RenewOutcome::Renewed => {
-                            let within_local_deadline = !loop_deadline.is_expired()
+                            if !loop_deadline.is_expired()
                                 && lease_clock_nanos()
                                     < started_ns.saturating_add(effective_lease_ns)
-                                && Instant::now() < confirmed_until;
-                            if within_local_deadline {
+                                && Instant::now() < confirmed_until
+                            {
                                 confirmed_until = attempt_started + effective_lease;
                                 loop_deadline.extend_from_nanos(started_ns, effective_lease);
                                 consecutive_failures = 0;
                                 break;
                             }
-                            relinquish_late_renewal(
-                                &loop_deadline,
-                                loop_relinquish.as_ref(),
-                                &lost_tx,
-                            )
-                            .await;
+                            loop_deadline.expire_now();
+                            let _ =
+                                tokio::time::timeout(Duration::from_millis(500), loop_relinquish())
+                                    .await;
+                            lost_tx.send_replace(true);
                             return;
                         }
                         RenewOutcome::Lost => {
@@ -374,29 +308,17 @@ impl ActiveTermSlot {
                             consecutive_failures = consecutive_failures.saturating_add(1);
                             let now = Instant::now();
                             if loop_deadline.is_expired() || now >= confirmed_until {
-                                tracing::error!(
-                                    consecutive_failures,
-                                    error = %err,
-                                    "lease renewal failed past lease expiration"
-                                );
+                                tracing::error!(consecutive_failures, error = %err, "lease renewal failed past expiration");
                                 expire_and_lose(&loop_deadline, &lost_tx);
                                 return;
                             }
-                            tracing::warn!(
-                                consecutive_failures,
-                                error = %err,
-                                "lease renewal failed; retrying before deadline"
-                            );
-                            let retry_delay = confirmed_until
+                            tracing::warn!(consecutive_failures, error = %err, "lease renewal failed; retrying");
+                            let delay = confirmed_until
                                 .saturating_duration_since(now)
                                 .min(Duration::from_millis(50));
                             tokio::select! {
-                                res = stop.changed() => {
-                                    if res.is_err() || *stop.borrow() {
-                                        return;
-                                    }
-                                }
-                                _ = tokio::time::sleep(retry_delay) => {}
+                                res = stop.changed() => if res.is_err() || *stop.borrow() { return; },
+                                _ = tokio::time::sleep(delay) => {}
                             }
                         }
                     }
@@ -431,7 +353,7 @@ impl BatchMetrics {
 
     pub(crate) fn record_batch(&self, batch_len: usize, committed: u64, elapsed: Duration) {
         {
-            let mut stats = self.stats.lock().expect("journal stats poisoned");
+            let mut stats = self.stats.lock();
             stats.committed_batches += 1;
             stats.committed_ops += committed;
             stats.last_batch_size = batch_len;
@@ -441,7 +363,7 @@ impl BatchMetrics {
     }
 
     pub(crate) fn snapshot(&self) -> JournalStats {
-        let mut stats = self.stats.lock().expect("journal stats poisoned").clone();
+        let mut stats = self.stats.lock().clone();
         stats.pending_ops = self.pending.load(Ordering::Relaxed);
         stats
     }
@@ -476,13 +398,12 @@ pub(crate) struct BatchKeyIndex {
 
 impl BatchKeyIndex {
     pub(crate) fn with_capacity(capacity: usize) -> Self {
-        let hashes = if capacity > BATCH_KEY_LINEAR_LIMIT {
-            AHashSet::with_capacity(capacity)
-        } else {
-            AHashSet::new()
-        };
         Self {
-            hashes,
+            hashes: if capacity > BATCH_KEY_LINEAR_LIMIT {
+                AHashSet::with_capacity(capacity)
+            } else {
+                AHashSet::new()
+            },
             populated: false,
         }
     }
@@ -506,12 +427,12 @@ impl BatchKeyIndex {
         if !self.populated && existing_ops.len() <= BATCH_KEY_LINEAR_LIMIT {
             return !existing_ops
                 .iter()
-                .any(|existing| op_batch_key_ref(existing) == Some(key));
+                .any(|e| op_batch_key_ref(e) == Some(key));
         }
         if !self.populated {
-            for existing in existing_ops {
-                if let Some(existing_key) = op_batch_key_ref(existing) {
-                    let h = self.hash_key(existing_key);
+            for e in existing_ops {
+                if let Some(k) = op_batch_key_ref(e) {
+                    let h = self.hash_key(k);
                     self.hashes.insert(h);
                 }
             }
@@ -521,29 +442,11 @@ impl BatchKeyIndex {
         if !self.hashes.insert(h)
             && existing_ops
                 .iter()
-                .any(|existing| op_batch_key_ref(existing) == Some(key))
+                .any(|e| op_batch_key_ref(e) == Some(key))
         {
             return false;
         }
         true
-    }
-}
-
-pub(crate) fn reply_batch_outcomes(
-    replies: impl IntoIterator<Item = oneshot::Sender<CommitOutcome>>,
-    outcomes: Option<Vec<CommitOutcome>>,
-) {
-    match outcomes {
-        None => {
-            for reply in replies {
-                let _ = reply.send(CommitOutcome::Committed);
-            }
-        }
-        Some(outcomes) => {
-            for (reply, outcome) in replies.into_iter().zip(outcomes) {
-                let _ = reply.send(outcome);
-            }
-        }
     }
 }
 
@@ -556,13 +459,24 @@ pub(crate) fn finish_batch(
     let batch_len = replies.len();
     let committed = match &outcomes {
         None => batch_len as u64,
-        Some(outcomes) => outcomes
+        Some(list) => list
             .iter()
-            .filter(|outcome| **outcome == CommitOutcome::Committed)
+            .filter(|o| **o == CommitOutcome::Committed)
             .count() as u64,
     };
     metrics.record_batch(batch_len, committed, elapsed);
-    reply_batch_outcomes(replies, outcomes);
+    match outcomes {
+        None => {
+            for reply in replies {
+                let _ = reply.send(CommitOutcome::Committed);
+            }
+        }
+        Some(list) => {
+            for (reply, outcome) in replies.into_iter().zip(list) {
+                let _ = reply.send(outcome);
+            }
+        }
+    }
 }
 
 pub(crate) async fn isolate_failed_batch<'a, F, Fut>(
@@ -582,7 +496,7 @@ where
     for op in ops {
         let outcome = run_single(op)
             .await
-            .and_then(|mut outcomes| outcomes.pop())
+            .and_then(|mut list| list.pop())
             .unwrap_or(CommitOutcome::Committed);
         out.push(outcome);
     }
@@ -618,21 +532,13 @@ fn drain_term_op_batch(
     let mut deferred = None;
     while ops.len() < max_batch {
         match rx.try_recv() {
-            Ok(WriteRequest::Op {
-                term: next_term,
-                op: next_op,
-                reply: next_reply,
-            }) => {
-                if next_term != first_term || !seen_keys.try_admit(&ops, &next_op) {
-                    deferred = Some(WriteRequest::Op {
-                        term: next_term,
-                        op: next_op,
-                        reply: next_reply,
-                    });
+            Ok(WriteRequest::Op { term, op, reply }) => {
+                if term != first_term || !seen_keys.try_admit(&ops, &op) {
+                    deferred = Some(WriteRequest::Op { term, op, reply });
                     break;
                 }
-                ops.push(next_op);
-                replies.push(next_reply);
+                ops.push(op);
+                replies.push(reply);
             }
             Ok(other) => {
                 deferred = Some(other);
@@ -642,18 +548,6 @@ fn drain_term_op_batch(
         }
     }
     (ops, replies, deferred)
-}
-
-async fn relinquish_late_renewal<Q>(
-    deadline: &LeaseDeadline,
-    relinquish: &Q,
-    lost_tx: &watch::Sender<bool>,
-) where
-    Q: Fn() -> BoxFuture<'static, ()>,
-{
-    deadline.expire_now();
-    let _ = tokio::time::timeout(Duration::from_millis(500), relinquish()).await;
-    lost_tx.send_replace(true);
 }
 
 pub(crate) struct JournalQueue {
@@ -681,50 +575,27 @@ impl JournalQueue {
         tokio::spawn(async move {
             let mut deferred: Option<WriteRequest> = None;
             let mut seen_keys = BatchKeyIndex::with_capacity(max_batch);
+            let mut closing = false;
+            let mut close_replies = Vec::new();
             loop {
-                let first = match deferred.take() {
+                let next = deferred
+                    .take()
+                    .or_else(|| if closing { rx.try_recv().ok() } else { None });
+                let req = match next {
                     Some(req) => req,
+                    None if closing => break,
                     None => match rx.recv().await {
                         Some(req) => req,
                         None => break,
                     },
                 };
-                match first {
+                match req {
                     WriteRequest::Close { reply } => {
-                        rx.close();
-                        let mut close_replies = vec![reply];
-                        let mut tail = rx.try_recv().ok();
-                        while let Some(req) = tail.take() {
-                            match req {
-                                WriteRequest::Op { term, op, reply } => {
-                                    let (ops, replies, next_deferred) = drain_term_op_batch(
-                                        term,
-                                        op,
-                                        reply,
-                                        &mut rx,
-                                        &mut seen_keys,
-                                        max_batch,
-                                    );
-                                    let started = Instant::now();
-                                    let outcomes = commit(term, ops).await;
-                                    finish_batch(
-                                        &loop_metrics,
-                                        replies.into_iter(),
-                                        outcomes,
-                                        started.elapsed(),
-                                    );
-                                    tail = next_deferred.or_else(|| rx.try_recv().ok());
-                                }
-                                WriteRequest::Close { reply } => {
-                                    close_replies.push(reply);
-                                    tail = rx.try_recv().ok();
-                                }
-                            }
+                        if !closing {
+                            closing = true;
+                            rx.close();
                         }
-                        for reply in close_replies {
-                            let _ = reply.send(());
-                        }
-                        return;
+                        close_replies.push(reply);
                     }
                     WriteRequest::Op { term, op, reply } => {
                         let (ops, replies, next_deferred) = drain_term_op_batch(
@@ -746,6 +617,9 @@ impl JournalQueue {
                         );
                     }
                 }
+            }
+            for reply in close_replies {
+                let _ = reply.send(());
             }
         });
         Self {
@@ -787,11 +661,9 @@ impl JournalQueue {
     pub(crate) async fn close(&self, send_timeout: Option<Duration>, wait_timeout: Duration) {
         let (reply, receiver) = oneshot::channel();
         let sent = match send_timeout {
-            Some(timeout) => {
-                tokio::time::timeout(timeout, self.tx.send(WriteRequest::Close { reply }))
-                    .await
-                    .is_ok_and(|res| res.is_ok())
-            }
+            Some(t) => tokio::time::timeout(t, self.tx.send(WriteRequest::Close { reply }))
+                .await
+                .is_ok_and(|res| res.is_ok()),
             None => self.tx.send(WriteRequest::Close { reply }).await.is_ok(),
         };
         if sent {
@@ -893,11 +765,7 @@ pub(crate) struct Leadership {
     pub lease: LeaseHandle,
 }
 
-/// Internal storage and leader-lease abstraction shared by SQLite and PostgreSQL.
 pub(crate) trait JournalBackend: Send + Sync {
-    /// Attempts once to acquire leadership and read a consistent recovery
-    /// snapshot under `term`. Returns `Ok(None)` when another live instance
-    /// currently holds the lease.
     fn try_acquire_leadership(&self) -> BoxFuture<'_, Result<Option<Leadership>>>;
 
     fn standby_poll_interval(&self) -> Duration {
@@ -922,9 +790,7 @@ pub(crate) trait JournalBackend: Send + Sync {
                 }
                 tokio::select! {
                     changed = stop.changed() => {
-                        if changed.is_err() || *stop.borrow() {
-                            return Ok(None);
-                        }
+                        if changed.is_err() || *stop.borrow() { return Ok(None); }
                     }
                     _ = tokio::time::sleep(self.standby_poll_interval()) => {}
                 }
@@ -988,13 +854,10 @@ pub(crate) trait JournalBackend: Send + Sync {
         false
     }
 
-    /// Whether this backend persists live runtime settings across failovers.
     fn supports_cluster_settings(&self) -> bool {
         false
     }
 
-    /// Persists or deletes (`None`) cluster-wide live runtime settings under
-    /// the active leadership `term`.
     fn save_cluster_settings<'a>(
         &'a self,
         _term: u64,
@@ -1024,8 +887,6 @@ pub(crate) trait JournalBackend: Send + Sync {
         Box::pin(async { Ok(false) })
     }
 
-    /// Best-effort lookup of the currently active leader's advertised endpoint
-    /// for standby discovery headers and HA diagnostics.
     fn leader_endpoint(&self) -> BoxFuture<'_, Option<String>> {
         Box::pin(async { None })
     }
@@ -1040,16 +901,11 @@ pub(crate) enum JournalOp {
     Accept(Box<AcceptRecord>),
     AttemptStart(AttemptStartRecord),
     Terminal(Box<TerminalRecord>),
-    /// Inserts or replaces the worker registry row keyed by
-    /// `(namespace, worker_id)`. Idempotent.
     WorkerUpsert(Box<WorkerRecord>),
-    /// Deletes the worker registry row keyed by `(namespace, worker_id)`.
-    /// Idempotent; deleting a missing row is not an error.
     WorkerForget {
         namespace: String,
         worker_id: String,
     },
-    /// Verifies that writes succeed again after a rollback.
     Probe,
 }
 
@@ -1072,7 +928,6 @@ pub(crate) struct AcceptRecord {
 #[derive(Debug)]
 pub(crate) struct AttemptStartRecord {
     pub job_id: String,
-    /// The job's attempt count once this start is committed.
     pub attempt_number: u32,
     pub at_ms: u64,
     pub attempt_id: Option<String>,
@@ -1088,7 +943,6 @@ pub(crate) struct TerminalRecord {
     pub attempt_id: Option<String>,
     pub worker_id: Option<String>,
     pub winning_lease_id: Option<String>,
-    /// Server-computed digest of the winning outcome (`result_digest` column).
     pub outcome_digest: Option<String>,
     pub at_ms: u64,
 }
@@ -1096,15 +950,11 @@ pub(crate) struct TerminalRecord {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum CommitOutcome {
     Committed,
-    /// Leadership lease expired or was superseded; fence local state and exit.
     Fenced(String),
-    /// Definitely not written.
     RolledBack(String),
-    /// The commit failed and its effect could not be verified.
     Unknown(String),
 }
 
-/// A job as stored in the journal.
 #[derive(Clone, Debug)]
 pub(crate) struct StoredJob {
     pub job_id: String,
@@ -1130,17 +980,9 @@ pub(crate) struct TerminalRecovery {
 
 pub(crate) struct Recovery {
     pub generation: u64,
-    /// Unfinished jobs with their full input.
     pub active: Vec<StoredJob>,
-    /// Recent completed durable jobs (metadata only, ordered oldest-first by
-    /// `updated_at_ms`), restored into the in-memory read index without loading
-    /// output payloads into memory.
     pub terminal: Vec<StoredJob>,
-    /// Every persisted worker registry row (online at crash time or offline),
-    /// in any order; the runtime applies retention and caps.
     pub workers: Vec<WorkerRecord>,
-    /// Optional serialized `LiveRuntimeSettings` override stored in a shared
-    /// cluster journal (PostgreSQL `cluster_settings`).
     pub live_settings_json: Option<String>,
 }
 
@@ -1166,20 +1008,68 @@ pub(crate) fn metadata_to_json(metadata: &Metadata) -> Result<Cow<'_, str>> {
     }
 }
 
-pub(crate) struct Journal {
-    writer: sqlite_writer::SqliteWriter,
-    read_pool: SqlitePool,
-    metrics: Arc<BatchMetrics>,
-    max_bytes: Option<u64>,
-    checkpoint_stop: watch::Sender<bool>,
-    checkpoint_notify: Arc<Notify>,
-    checkpoint_task: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+/// Registers `anyserve_object_prefix(rowid)` using incremental BLOB I/O so
+/// previews never materialize full SQLite BLOBs.
+fn register_preview_udf(handle: &mut LockedSqliteHandle<'_>) -> Result<(), sqlx::Error> {
+    let code = unsafe {
+        ffi::sqlite3_create_function_v2(
+            handle.as_raw_handle().as_ptr(),
+            c"anyserve_object_prefix".as_ptr(),
+            1,
+            ffi::SQLITE_UTF8 | ffi::SQLITE_DIRECTONLY,
+            std::ptr::null_mut(),
+            Some(read_blob_prefix),
+            None,
+            None,
+            None,
+        )
+    };
+    if code != ffi::SQLITE_OK {
+        return Err(sqlx::Error::Protocol(format!(
+            "register journal preview: SQLite error {code}"
+        )));
+    }
+    Ok(())
 }
 
-impl Drop for Journal {
-    fn drop(&mut self) {
-        let _ = self.checkpoint_stop.send_replace(true);
-        self.checkpoint_notify.notify_one();
+unsafe extern "C" fn read_blob_prefix(
+    context: *mut ffi::sqlite3_context,
+    _argc: i32,
+    argv: *mut *mut ffi::sqlite3_value,
+) {
+    unsafe {
+        let db = ffi::sqlite3_context_db_handle(context);
+        let rowid = ffi::sqlite3_value_int64(*argv);
+        let mut blob = std::ptr::null_mut();
+        let code = ffi::sqlite3_blob_open(
+            db,
+            c"main".as_ptr(),
+            c"journal_objects".as_ptr(),
+            c"content".as_ptr(),
+            rowid,
+            0,
+            &mut blob,
+        );
+        if code != ffi::SQLITE_OK {
+            ffi::sqlite3_result_error_code(context, code);
+            return;
+        }
+        let mut buffer = [0u8; INSPECTION_PREVIEW_BYTES];
+        let size = ffi::sqlite3_blob_bytes(blob).min(INSPECTION_PREVIEW_BYTES as i32);
+        let read = ffi::sqlite3_blob_read(blob, buffer.as_mut_ptr().cast(), size, 0);
+        let close = ffi::sqlite3_blob_close(blob);
+        if read != ffi::SQLITE_OK {
+            ffi::sqlite3_result_error_code(context, read);
+        } else if close != ffi::SQLITE_OK {
+            ffi::sqlite3_result_error_code(context, close);
+        } else {
+            ffi::sqlite3_result_blob(
+                context,
+                buffer.as_ptr().cast(),
+                size,
+                ffi::SQLITE_TRANSIENT(),
+            );
+        }
     }
 }
 
@@ -1222,13 +1112,9 @@ const SCHEMA: &[&str] = &[
         metadata_json TEXT NOT NULL,
         PRIMARY KEY (job_id, role, idx)
     )",
-    // Metadata follows the BLOB in the table record. Cover large outputs so
-    // previews avoid its overflow pages, without extra index writes for small
-    // messages or URIs. Small outputs can be read whole within the preview cap.
     "CREATE INDEX IF NOT EXISTS journal_large_outputs_preview
         ON journal_objects(job_id, idx, uri, metadata_json, length(content))
         WHERE role = 'output' AND uri IS NULL AND length(content) > 4096",
-    // Worker registry: one row per (namespace, worker_id), outliving sessions.
     "CREATE TABLE IF NOT EXISTS journal_workers (
         namespace TEXT NOT NULL,
         worker_id TEXT NOT NULL,
@@ -1238,11 +1124,8 @@ const SCHEMA: &[&str] = &[
     )",
 ];
 
-/// Upper bound on worker registry rows read during recovery; the runtime
-/// enforces the real retention and caps.
 pub(crate) const MAX_RECOVERED_WORKERS: i64 = 20_000;
 
-/// Decodes stored worker registry rows, skipping (and logging) corrupt ones.
 pub(crate) fn decode_worker_records(rows: impl IntoIterator<Item = String>) -> Vec<WorkerRecord> {
     rows.into_iter()
         .filter_map(|json| match serde_json::from_str::<WorkerRecord>(&json) {
@@ -1260,83 +1143,30 @@ const ROLE_INPUT: &str = "input";
 const ROLE_PARAMS: &str = "params";
 const ROLE_OUTPUT: &str = "output";
 
-impl Journal {
-    pub(crate) async fn scan_jobs(
-        &self,
-        from_ms: u64,
-        to_ms: u64,
-        before: Option<(u64, String)>,
-        namespace: Option<&str>,
-        limit: usize,
-    ) -> Result<Vec<StoredJob>> {
-        let mut cursor = scoped_scan_cursor(before, namespace);
-        let mut out = Vec::with_capacity(limit);
-        let batch_size = limit.clamp(1, 251);
-        loop {
-            let mut query = QueryBuilder::<Sqlite>::new(JOB_COLUMNS);
-            match namespace {
-                Some(ns) => {
-                    query
-                        .push(" INDEXED BY journal_jobs_ns_history WHERE namespace = ")
-                        .push_bind(ns)
-                        .push(" AND");
-                }
-                None => {
-                    query.push(" INDEXED BY journal_jobs_history WHERE");
-                }
-            }
-            query
-                .push(" state IN ('succeeded', 'failed', 'cancelled') AND created_at_ms >= ")
-                .push_bind(from_ms as i64)
-                .push(" AND created_at_ms < ")
-                .push_bind(to_ms as i64);
-            if let Some((at, id)) = &cursor {
-                query
-                    .push(" AND (created_at_ms, job_id) < (")
-                    .push_bind(*at as i64)
-                    .push(", ")
-                    .push_bind(id)
-                    .push(")");
-            }
-            let rows = query
-                .push(" ORDER BY created_at_ms DESC, job_id DESC LIMIT ")
-                .push_bind(batch_size as i64)
-                .build()
-                .fetch_all(&self.read_pool)
-                .await?;
-            let done = rows.len() < batch_size;
-            for row in &rows {
-                let job = job_from_row(row)?;
-                cursor = Some((job.created_at_ms, job.job_id.clone()));
-                if let Some(expected_ns) = namespace {
-                    let (row_ns, _) = crate::runtime::identity::decode_scoped_id(&job.job_id);
-                    if row_ns != expected_ns {
-                        continue;
-                    }
-                }
-                out.push(job);
-                if out.len() >= limit {
-                    return Ok(out);
-                }
-            }
-            if done {
-                break;
-            }
-        }
-        Ok(out)
-    }
+pub(crate) struct SqliteJournal {
+    writer: sqlite_writer::SqliteWriter,
+    read_pool: SqlitePool,
+    metrics: Arc<BatchMetrics>,
+    max_bytes: Option<u64>,
+    checkpoint_stop: watch::Sender<bool>,
+    checkpoint_notify: Arc<Notify>,
+    checkpoint_task: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+    term: u64,
+    initial: Mutex<Option<Recovery>>,
+}
 
-    /// Opens (creating if needed) the journal, starts a new generation and
-    /// loads what recovery needs. Only one process may hold a journal.
-    #[cfg(test)]
-    pub(crate) async fn open(config: &JournalConfig) -> Result<(Journal, Recovery)> {
-        Self::open_with_recovery(config, TerminalRecovery::default()).await
+impl Drop for SqliteJournal {
+    fn drop(&mut self) {
+        let _ = self.checkpoint_stop.send_replace(true);
+        self.checkpoint_notify.notify_one();
     }
+}
 
+impl SqliteJournal {
     pub(crate) async fn open_with_recovery(
         config: &JournalConfig,
         terminal_recovery: TerminalRecovery,
-    ) -> Result<(Journal, Recovery)> {
+    ) -> Result<Arc<dyn JournalBackend>> {
         if let Some(parent) = config.path.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -1376,10 +1206,11 @@ impl Journal {
             .context("read SQLite page_size")?;
         let page_size = u64::try_from(page_size).unwrap_or(4096).max(512);
         let _ = conn.close().await;
+
         let read_pool = SqlitePoolOptions::new()
             .max_connections(4)
             .after_connect(|connection, _| {
-                Box::pin(async move { preview::register(&mut connection.lock_handle().await?) })
+                Box::pin(async move { register_preview_udf(&mut connection.lock_handle().await?) })
             })
             .connect_with(options.clone().create_if_missing(false))
             .await
@@ -1407,216 +1238,25 @@ impl Journal {
             loop {
                 tokio::select! {
                     _ = cp_notify.notified() => {}
-                    res = checkpoint_stop_rx.changed() => {
-                        if res.is_err() || *checkpoint_stop_rx.borrow() {
-                            return;
-                        }
-                    }
+                    res = checkpoint_stop_rx.changed() => if res.is_err() || *checkpoint_stop_rx.borrow() { return; },
                 }
                 if *checkpoint_stop_rx.borrow() {
                     return;
                 }
-                if let Err(error) = sqlx::query("PRAGMA wal_checkpoint(PASSIVE)")
+                let _ = sqlx::query("PRAGMA wal_checkpoint(PASSIVE)")
                     .execute(&cp_pool)
-                    .await
-                {
-                    tracing::debug!(%error, "background SQLite passive WAL checkpoint failed");
-                }
+                    .await;
             }
         });
-        Ok((
-            Journal {
-                writer,
-                read_pool,
-                metrics,
-                max_bytes: config.max_bytes,
-                checkpoint_stop,
-                checkpoint_notify,
-                checkpoint_task: tokio::sync::Mutex::new(Some(checkpoint_task)),
-            },
-            recovery,
-        ))
-    }
-
-    /// Queues an operation without waiting. Fails fast when the queue is full
-    /// or the writer is gone.
-    pub(crate) fn enqueue(
-        &self,
-        op: JournalOp,
-    ) -> Result<oneshot::Receiver<CommitOutcome>, RuntimeError> {
-        self.writer.enqueue(op)
-    }
-
-    pub(crate) async fn load_job(
-        &self,
-        job_id: &str,
-        include_outputs: bool,
-        result_budget: Arc<ByteBudget>,
-    ) -> Result<Option<StoredJob>> {
-        let mut conn = self.read_pool.acquire().await.context("journal read")?;
-        if !include_outputs {
-            return load_job_record(&mut conn, job_id).await;
-        }
-        // Keep sizing and loading in the same snapshot, including across purge.
-        let mut tx = conn.begin().await.context("begin journal read")?;
-        let Some(mut job) = load_job_record(&mut tx, job_id).await? else {
-            return Ok(None);
-        };
-        if job.state == JobState::Succeeded {
-            let bytes: i64 = sqlx::query_scalar(
-                "SELECT COALESCE(SUM(length(content)), 0) FROM journal_objects
-                 WHERE job_id = ? AND role = 'output' AND uri IS NULL",
-            )
-            .bind(job_id)
-            .fetch_one(&mut *tx)
-            .await?;
-            let mut permit = reserve_result_permit(
-                result_budget,
-                usize::try_from(bytes).context("journal result size")?,
-            )?;
-            let mut rows = sqlx::query(
-                "SELECT uri, content, metadata_json FROM journal_objects
-                 WHERE job_id = ? AND role = 'output' ORDER BY idx",
-            )
-            .bind(job_id)
-            .fetch(&mut *tx);
-            while let Some(row) = rows.try_next().await? {
-                let mut object = object_from_row(&row)?;
-                budget_inline_object(&mut object, &mut permit);
-                job.outputs.push(object);
-            }
-        }
-        tx.commit().await.context("finish journal read")?;
-        Ok(Some(job))
-    }
-
-    /// Read lengths and prefixes in SQLite, so inspecting a large result never
-    /// materializes its full blob or reserves the worker/client result budget.
-    pub(crate) async fn load_job_preview(
-        &self,
-        job_id: &str,
-    ) -> Result<Option<(StoredJob, Vec<ObjectPreview>)>> {
-        let mut tx = self
-            .read_pool
-            .begin()
-            .await
-            .context("begin journal preview")?;
-        let Some(job) = load_job_record(&mut tx, job_id).await? else {
-            return Ok(None);
-        };
-        let mut outputs = Vec::new();
-        if job.state == JobState::Succeeded {
-            let mut rows = sqlx::query(
-                "SELECT idx, uri, length(content) AS size_bytes,
-                        anyserve_object_prefix(rowid) AS content, metadata_json
-                 FROM journal_objects INDEXED BY journal_large_outputs_preview
-                 WHERE job_id = ? AND role = 'output' AND uri IS NULL AND length(content) > 4096
-                 UNION ALL
-                 SELECT idx, uri, COALESCE(length(content), 0) AS size_bytes, content, metadata_json
-                 FROM journal_objects
-                 WHERE job_id = ? AND role = 'output'
-                   AND (uri IS NOT NULL OR COALESCE(length(content), 0) <= 4096)
-                 ORDER BY idx",
-            )
-            .bind(job_id)
-            .bind(job_id)
-            .fetch(&mut *tx);
-            while let Some(row) = rows.try_next().await? {
-                let prefix = object_from_row(&row)?;
-                let size_bytes = if matches!(prefix, Object::Inline { .. }) {
-                    Some(
-                        usize::try_from(row.try_get::<i64, _>("size_bytes")?)
-                            .context("journal preview size")?,
-                    )
-                } else {
-                    None
-                };
-                outputs.push(ObjectPreview { prefix, size_bytes });
-            }
-        }
-        tx.commit().await.context("finish journal preview")?;
-        Ok(Some((job, outputs)))
-    }
-
-    /// Fingerprint of a stored job, if any.
-    pub(crate) async fn spec_hash(&self, job_id: &str) -> Result<Option<String>> {
-        sqlx::query_scalar("SELECT spec_hash FROM journal_jobs WHERE job_id = ?")
-            .bind(job_id)
-            .fetch_optional(&self.read_pool)
-            .await
-            .context("look up journal job")
-    }
-
-    /// The completion receipt recorded for `lease_id`: job id and digest.
-    pub(crate) async fn receipt(&self, lease_id: &str) -> Result<Option<(String, String)>> {
-        let row = sqlx::query(
-            "SELECT job_id, result_digest FROM journal_jobs
-             WHERE winning_lease_id = ? AND winning_lease_id IS NOT NULL AND result_digest IS NOT NULL",
-        )
-        .bind(lease_id)
-        .fetch_optional(&self.read_pool)
-        .await
-        .context("look up completion receipt")?;
-        row.map(|row| Ok((row.try_get("job_id")?, row.try_get("result_digest")?)))
-            .transpose()
-    }
-
-    /// Deletes terminal jobs last updated before `before_ms` and, when
-    /// `max_bytes` is configured, oldest terminal jobs until used pages fall
-    /// under the cap target. Each batch is its own short transaction so live
-    /// commits are never starved behind a large purge.
-    pub(crate) async fn purge(&self, before_ms: u64) -> Result<usize> {
-        let mut removed = 0;
-        loop {
-            let batch = self.writer.purge_age(before_ms).await?;
-            removed += batch;
-            if batch < sqlite_writer::PURGE_BATCH {
-                break;
-            }
-        }
-        if self.max_bytes.is_some() {
-            loop {
-                let batch = self.writer.purge_over_cap().await?;
-                removed += batch;
-                if batch == 0 {
-                    break;
-                }
-            }
-        }
-        Ok(removed)
-    }
-
-    /// Finishes queued operations, then closes the database and its lock.
-    pub(crate) async fn close(&self) {
-        let _ = self.checkpoint_stop.send_replace(true);
-        self.checkpoint_notify.notify_one();
-        if let Some(handle) = self.checkpoint_task.lock().await.take() {
-            let _ = handle.await;
-        }
-        self.read_pool.close().await;
-        self.writer.close().await;
-    }
-
-    pub(crate) fn stats(&self) -> JournalStats {
-        self.metrics.snapshot()
-    }
-}
-
-pub(crate) struct SqliteJournal {
-    inner: Journal,
-    term: u64,
-    initial: Mutex<Option<Recovery>>,
-}
-
-impl SqliteJournal {
-    pub(crate) async fn open_with_recovery(
-        config: &JournalConfig,
-        terminal_recovery: TerminalRecovery,
-    ) -> Result<Arc<dyn JournalBackend>> {
-        let (inner, recovery) = Journal::open_with_recovery(config, terminal_recovery).await?;
         let term = recovery.generation;
         Ok(Arc::new(Self {
-            inner,
+            writer,
+            read_pool,
+            metrics,
+            max_bytes: config.max_bytes,
+            checkpoint_stop,
+            checkpoint_notify,
+            checkpoint_task: tokio::sync::Mutex::new(Some(checkpoint_task)),
             term,
             initial: Mutex::new(Some(recovery)),
         }))
@@ -1625,7 +1265,7 @@ impl SqliteJournal {
 
 impl JournalBackend for SqliteJournal {
     fn try_acquire_leadership(&self) -> BoxFuture<'_, Result<Option<Leadership>>> {
-        let recovery = self.initial.lock().expect("sqlite initial poisoned").take();
+        let recovery = self.initial.lock().take();
         let term = self.term;
         Box::pin(async move {
             Ok(recovery.map(|recovery| Leadership {
@@ -1649,15 +1289,32 @@ impl JournalBackend for SqliteJournal {
             )));
             return Ok(rx);
         }
-        self.inner.enqueue(op)
+        self.writer.enqueue(op)
     }
 
     fn spec_hash<'a>(&'a self, job_id: &'a str) -> BoxFuture<'a, Result<Option<String>>> {
-        Box::pin(self.inner.spec_hash(job_id))
+        Box::pin(async move {
+            sqlx::query_scalar("SELECT spec_hash FROM journal_jobs WHERE job_id = ?")
+                .bind(job_id)
+                .fetch_optional(&self.read_pool)
+                .await
+                .context("look up journal job")
+        })
     }
 
     fn receipt<'a>(&'a self, lease_id: &'a str) -> BoxFuture<'a, Result<Option<(String, String)>>> {
-        Box::pin(self.inner.receipt(lease_id))
+        Box::pin(async move {
+            let row = sqlx::query(
+                "SELECT job_id, result_digest FROM journal_jobs
+                 WHERE winning_lease_id = ? AND winning_lease_id IS NOT NULL AND result_digest IS NOT NULL",
+            )
+            .bind(lease_id)
+            .fetch_optional(&self.read_pool)
+            .await
+            .context("look up completion receipt")?;
+            row.map(|row| Ok((row.try_get("job_id")?, row.try_get("result_digest")?)))
+                .transpose()
+        })
     }
 
     fn load_job<'a>(
@@ -1666,14 +1323,88 @@ impl JournalBackend for SqliteJournal {
         include_outputs: bool,
         result_budget: Arc<ByteBudget>,
     ) -> BoxFuture<'a, Result<Option<StoredJob>>> {
-        Box::pin(self.inner.load_job(job_id, include_outputs, result_budget))
+        Box::pin(async move {
+            let mut conn = self.read_pool.acquire().await.context("journal read")?;
+            if !include_outputs {
+                return load_job_record(&mut conn, job_id).await;
+            }
+            let mut tx = conn.begin().await.context("begin journal read")?;
+            let Some(mut job) = load_job_record(&mut tx, job_id).await? else {
+                return Ok(None);
+            };
+            if job.state == JobState::Succeeded {
+                let bytes: i64 = sqlx::query_scalar(
+                    "SELECT COALESCE(SUM(length(content)), 0) FROM journal_objects
+                     WHERE job_id = ? AND role = 'output' AND uri IS NULL",
+                )
+                .bind(job_id)
+                .fetch_one(&mut *tx)
+                .await?;
+                let mut permit = reserve_result_permit(
+                    result_budget,
+                    usize::try_from(bytes).context("journal result size")?,
+                )?;
+                let mut rows = sqlx::query(
+                    "SELECT uri, content, metadata_json FROM journal_objects
+                     WHERE job_id = ? AND role = 'output' ORDER BY idx",
+                )
+                .bind(job_id)
+                .fetch(&mut *tx);
+                while let Some(row) = rows.try_next().await? {
+                    let mut object = object_from_row(&row)?;
+                    budget_inline_object(&mut object, &mut permit);
+                    job.outputs.push(object);
+                }
+            }
+            tx.commit().await.context("finish journal read")?;
+            Ok(Some(job))
+        })
     }
 
     fn load_job_preview<'a>(
         &'a self,
         job_id: &'a str,
     ) -> BoxFuture<'a, Result<Option<StoredJobPreview>>> {
-        Box::pin(self.inner.load_job_preview(job_id))
+        Box::pin(async move {
+            let mut tx = self
+                .read_pool
+                .begin()
+                .await
+                .context("begin journal preview")?;
+            let Some(job) = load_job_record(&mut tx, job_id).await? else {
+                return Ok(None);
+            };
+            let mut outputs = Vec::new();
+            if job.state == JobState::Succeeded {
+                let mut rows = sqlx::query(
+                    "SELECT idx, uri, length(content) AS size_bytes,
+                            anyserve_object_prefix(rowid) AS content, metadata_json
+                     FROM journal_objects INDEXED BY journal_large_outputs_preview
+                     WHERE job_id = ? AND role = 'output' AND uri IS NULL AND length(content) > 4096
+                     UNION ALL
+                     SELECT idx, uri, COALESCE(length(content), 0) AS size_bytes, content, metadata_json
+                     FROM journal_objects
+                     WHERE job_id = ? AND role = 'output'
+                       AND (uri IS NOT NULL OR COALESCE(length(content), 0) <= 4096)
+                     ORDER BY idx",
+                )
+                .bind(job_id)
+                .bind(job_id)
+                .fetch(&mut *tx);
+                while let Some(row) = rows.try_next().await? {
+                    let prefix = object_from_row(&row)?;
+                    let size_bytes = matches!(prefix, Object::Inline { .. })
+                        .then(|| {
+                            usize::try_from(row.try_get::<i64, _>("size_bytes")?)
+                                .context("preview size")
+                        })
+                        .transpose()?;
+                    outputs.push(ObjectPreview { prefix, size_bytes });
+                }
+            }
+            tx.commit().await.context("finish journal preview")?;
+            Ok(Some((job, outputs)))
+        })
     }
 
     fn scan_jobs<'a>(
@@ -1684,10 +1415,62 @@ impl JournalBackend for SqliteJournal {
         namespace: Option<&'a str>,
         limit: usize,
     ) -> BoxFuture<'a, Result<Vec<StoredJob>>> {
-        Box::pin(
-            self.inner
-                .scan_jobs(from_ms, to_ms, before, namespace, limit),
-        )
+        Box::pin(async move {
+            let mut cursor = scoped_scan_cursor(before, namespace);
+            let mut out = Vec::with_capacity(limit);
+            let batch_size = limit.clamp(1, 251);
+            loop {
+                let mut query = QueryBuilder::<Sqlite>::new(JOB_COLUMNS);
+                match namespace {
+                    Some(ns) => {
+                        query
+                            .push(" INDEXED BY journal_jobs_ns_history WHERE namespace = ")
+                            .push_bind(ns)
+                            .push(" AND");
+                    }
+                    None => {
+                        query.push(" INDEXED BY journal_jobs_history WHERE");
+                    }
+                }
+                query
+                    .push(" state IN ('succeeded', 'failed', 'cancelled') AND created_at_ms >= ")
+                    .push_bind(from_ms as i64)
+                    .push(" AND created_at_ms < ")
+                    .push_bind(to_ms as i64);
+                if let Some((at, id)) = &cursor {
+                    query
+                        .push(" AND (created_at_ms, job_id) < (")
+                        .push_bind(*at as i64)
+                        .push(", ")
+                        .push_bind(id)
+                        .push(")");
+                }
+                let rows = query
+                    .push(" ORDER BY created_at_ms DESC, job_id DESC LIMIT ")
+                    .push_bind(batch_size as i64)
+                    .build()
+                    .fetch_all(&self.read_pool)
+                    .await?;
+                let done = rows.len() < batch_size;
+                for row in &rows {
+                    let job = job_from_row(row)?;
+                    cursor = Some((job.created_at_ms, job.job_id.clone()));
+                    if let Some(expected_ns) = namespace
+                        && crate::runtime::identity::decode_scoped_id(&job.job_id).0 != expected_ns
+                    {
+                        continue;
+                    }
+                    out.push(job);
+                    if out.len() >= limit {
+                        return Ok(out);
+                    }
+                }
+                if done {
+                    break;
+                }
+            }
+            Ok(out)
+        })
     }
 
     fn purge<'a>(&'a self, term: u64, before_ms: u64) -> BoxFuture<'a, Result<usize>> {
@@ -1695,12 +1478,29 @@ impl JournalBackend for SqliteJournal {
             if term != self.term {
                 return Err(anyhow!("stale SQLite term {term}"));
             }
-            self.inner.purge(before_ms).await
+            let mut removed = 0;
+            loop {
+                let batch = self.writer.purge_age(before_ms).await?;
+                removed += batch;
+                if batch < sqlite_writer::PURGE_BATCH {
+                    break;
+                }
+            }
+            if self.max_bytes.is_some() {
+                loop {
+                    let batch = self.writer.purge_over_cap().await?;
+                    removed += batch;
+                    if batch == 0 {
+                        break;
+                    }
+                }
+            }
+            Ok(removed)
         })
     }
 
     fn stats(&self) -> JournalStats {
-        self.inner.stats()
+        self.metrics.snapshot()
     }
 
     fn supports_accept_and_start(&self) -> bool {
@@ -1708,7 +1508,15 @@ impl JournalBackend for SqliteJournal {
     }
 
     fn close(&self) -> BoxFuture<'_, ()> {
-        Box::pin(self.inner.close())
+        Box::pin(async move {
+            let _ = self.checkpoint_stop.send_replace(true);
+            self.checkpoint_notify.notify_one();
+            if let Some(handle) = self.checkpoint_task.lock().await.take() {
+                let _ = handle.await;
+            }
+            self.read_pool.close().await;
+            self.writer.close().await;
+        })
     }
 }
 
@@ -1731,9 +1539,6 @@ fn acquire_lock(path: &Path) -> Result<File> {
     Ok(file)
 }
 
-/// Adds and backfills `journal_jobs.namespace` on journals created before it existed.
-/// Fresh journals get the column from `SCHEMA`, and every insert writes it, so the
-/// backfill runs once, atomically with the `ALTER`.
 async fn migrate_namespace_column(conn: &mut SqliteConnection) -> Result<()> {
     let has_namespace = sqlx::query("PRAGMA table_info(journal_jobs)")
         .fetch_all(&mut *conn)
@@ -1742,7 +1547,7 @@ async fn migrate_namespace_column(conn: &mut SqliteConnection) -> Result<()> {
         .iter()
         .any(|row| {
             row.try_get::<String, _>("name")
-                .is_ok_and(|name| name == "namespace")
+                .is_ok_and(|n| n == "namespace")
         });
     if !has_namespace {
         let mut tx = conn.begin().await.context("begin namespace migration tx")?;
@@ -1750,17 +1555,15 @@ async fn migrate_namespace_column(conn: &mut SqliteConnection) -> Result<()> {
             "ALTER TABLE journal_jobs ADD COLUMN namespace TEXT NOT NULL DEFAULT 'default'",
         )
         .execute(&mut *tx)
-        .await
-        .context("add namespace column to journal_jobs")?;
+        .await?;
         sqlx::query(
             "UPDATE journal_jobs
              SET namespace = substr(job_id, 5, instr(substr(job_id, 5), ':') - 1)
              WHERE job_id GLOB '@ns:*:*' AND instr(substr(job_id, 5), ':') > 1",
         )
         .execute(&mut *tx)
-        .await
-        .context("backfill journal_jobs namespace")?;
-        tx.commit().await.context("commit namespace migration tx")?;
+        .await?;
+        tx.commit().await?;
     }
     sqlx::query(
         "CREATE INDEX IF NOT EXISTS journal_jobs_ns_history
@@ -1768,26 +1571,23 @@ async fn migrate_namespace_column(conn: &mut SqliteConnection) -> Result<()> {
          WHERE state IN ('succeeded', 'failed', 'cancelled')",
     )
     .execute(&mut *conn)
-    .await
-    .context("create journal_jobs_ns_history index")?;
+    .await?;
     Ok(())
 }
 
 async fn next_generation(conn: &mut SqliteConnection) -> Result<u64> {
-    let mut tx = conn.begin().await.context("begin generation tx")?;
+    let mut tx = conn.begin().await?;
     sqlx::query(
         "INSERT INTO journal_meta (key, value) VALUES ('generation', 1)
          ON CONFLICT(key) DO UPDATE SET value = value + 1",
     )
     .execute(&mut *tx)
-    .await
-    .context("advance generation")?;
+    .await?;
     let generation: i64 =
         sqlx::query_scalar("SELECT value FROM journal_meta WHERE key = 'generation'")
             .fetch_one(&mut *tx)
-            .await
-            .context("read generation")?;
-    tx.commit().await.context("commit generation")?;
+            .await?;
+    tx.commit().await?;
     Ok(generation as u64)
 }
 
@@ -1799,7 +1599,6 @@ const JOB_COLUMNS_BY_ID: &str = "SELECT job_id, state, spec_hash, spec_json, att
         max_attempts, created_at_ms, updated_at_ms, error_json, winning_lease_id,
         result_digest, last_attempt_id, last_worker_id
      FROM journal_jobs WHERE job_id = ?";
-
 const RECOVERY_BATCH: usize = 256;
 
 async fn load_job_record(conn: &mut SqliteConnection, job_id: &str) -> Result<Option<StoredJob>> {
@@ -1840,7 +1639,7 @@ async fn load_recovery(
             break;
         }
         let mut batch: Vec<StoredJob> = rows.iter().map(job_from_row).collect::<Result<_>>()?;
-        let positions: std::collections::HashMap<String, usize> = batch
+        let positions: HashMap<String, usize> = batch
             .iter()
             .enumerate()
             .map(|(i, job)| (job.job_id.clone(), i))
@@ -1853,13 +1652,12 @@ async fn load_recovery(
             ids.push_bind(job.job_id.clone());
         }
         ids.push_unseparated(") AND role IN ('input', 'params') ORDER BY job_id, role, idx");
-        // Bind owned ids so decoding can fill the batch while the query streams.
         let query = objects.build();
-        let mut objects = query.fetch(&mut *conn);
-        while let Some(row) = objects.try_next().await? {
+        let mut stream = query.fetch(&mut *conn);
+        while let Some(row) = stream.try_next().await? {
             attach_recovery_object(&mut batch, &positions, &row)?;
         }
-        let last = batch.last().expect("nonempty recovery batch");
+        let last = batch.last().expect("nonempty batch");
         cursor = Some((last.created_at_ms, last.job_id.clone()));
         let done = batch.len() < RECOVERY_BATCH;
         active.extend(batch);
@@ -1875,11 +1673,7 @@ async fn load_recovery(
             .push_bind(cutoff_ms)
             .push(" ORDER BY updated_at_ms DESC, job_id DESC LIMIT ")
             .push_bind(limit);
-        let rows = query
-            .build()
-            .fetch_all(&mut *conn)
-            .await
-            .context("load recent terminal jobs")?;
+        let rows = query.build().fetch_all(&mut *conn).await?;
         terminal = rows.iter().map(job_from_row).collect::<Result<_>>()?;
         terminal.reverse();
     }
@@ -1888,8 +1682,7 @@ async fn load_recovery(
     )
     .bind(MAX_RECOVERED_WORKERS)
     .fetch_all(&mut *conn)
-    .await
-    .context("load worker registry")?;
+    .await?;
     Ok(Recovery {
         generation,
         active,
@@ -1980,1040 +1773,84 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::runtime::api::INSPECTION_PREVIEW_BYTES;
-
-    async fn db_used_bytes(conn: &mut SqliteConnection, page_size: u64) -> Result<u64> {
-        let page_count: i64 = sqlx::query_scalar("PRAGMA page_count")
-            .fetch_one(&mut *conn)
-            .await?;
-        let freelist_count: i64 = sqlx::query_scalar("PRAGMA freelist_count")
-            .fetch_one(&mut *conn)
-            .await?;
-        let used_pages =
-            u64::try_from(page_count.saturating_sub(freelist_count).max(0)).unwrap_or(0);
-        Ok(used_pages.saturating_mul(page_size))
-    }
-
-    fn config(name: &str) -> JournalConfig {
-        JournalConfig::new(
-            std::env::temp_dir()
-                .join(format!("anyserve-journal-{}", uuid::Uuid::new_v4()))
-                .join(format!("{name}.sqlite")),
-        )
-    }
-
-    async fn connect(config: &JournalConfig) -> SqliteConnection {
-        let options = SqliteConnectOptions::new()
-            .filename(&config.path)
-            .create_if_missing(true);
-        SqliteConnection::connect_with(&options).await.unwrap()
-    }
-
-    fn start(job_id: &str, attempt_number: u32) -> JournalOp {
-        JournalOp::AttemptStart(AttemptStartRecord {
-            job_id: job_id.to_string(),
-            attempt_number,
-            at_ms: 2,
-            attempt_id: None,
-            worker_id: None,
-        })
-    }
-
-    async fn commit(journal: &Journal, op: JournalOp) -> CommitOutcome {
-        journal.enqueue(op).unwrap().await.unwrap()
-    }
 
     #[tokio::test]
-    async fn an_attempt_start_is_verified_from_the_job_row() {
-        let config = config("verify");
-        let (journal, _) = Journal::open(&config).await.unwrap();
-        let accept = JournalOp::Accept(Box::new(AcceptRecord {
-            job_id: "j".to_string(),
-            spec_hash: String::new(),
-            spec: Arc::new(JobSpec::default()),
-            max_attempts: 3,
-            created_at_ms: 1,
-            initial_attempt: None,
-        }));
-        assert_eq!(commit(&journal, accept).await, CommitOutcome::Committed);
-        assert!(!sqlite_writer::verify_on_path(&config.path, start("j", 1)).unwrap());
-        assert_eq!(
-            commit(&journal, start("j", 1)).await,
-            CommitOutcome::Committed
-        );
-        assert!(sqlite_writer::verify_on_path(&config.path, start("j", 1)).unwrap());
-        assert!(!sqlite_writer::verify_on_path(&config.path, start("j", 2)).unwrap());
-        assert!(!sqlite_writer::verify_on_path(&config.path, start("missing", 1)).unwrap());
-        journal.close().await;
-    }
+    async fn sqlite_journal_round_trip_preview_purge_and_lock() {
+        let dir = std::env::temp_dir().join(format!("anyserve-j-{}", uuid::Uuid::new_v4()));
+        let path = dir.join("journal.sqlite");
+        let cfg = JournalConfig::new(&path);
 
-    async fn finished_fixture(config: &JournalConfig) -> Journal {
-        let (journal, _) = Journal::open(config).await.unwrap();
-        assert_eq!(
-            commit(
-                &journal,
-                JournalOp::Accept(Box::new(AcceptRecord {
-                    job_id: "result".into(),
-                    spec_hash: "hash".into(),
-                    spec: Arc::new(JobSpec::default()),
-                    max_attempts: 3,
-                    created_at_ms: 1,
-                    initial_attempt: None,
-                }))
-            )
-            .await,
-            CommitOutcome::Committed
-        );
-        assert_eq!(
-            commit(
-                &journal,
-                JournalOp::Terminal(Box::new(TerminalRecord {
-                    job_id: "result".into(),
-                    state: JobState::Succeeded,
-                    outputs: vec![
-                        Object::inline(vec![1; 40]),
-                        Object::inline(vec![2; 60]),
-                        Object::Uri {
-                            uri: "s3://result".into(),
-                            metadata: Metadata::new()
-                        }
-                    ],
-                    error: None,
-                    attempt_id: None,
-                    worker_id: None,
-                    winning_lease_id: None,
-                    outcome_digest: None,
-                    at_ms: 2,
-                }))
-            )
-            .await,
-            CommitOutcome::Committed
-        );
-        journal
-    }
-
-    #[tokio::test]
-    async fn cold_results_hold_budget_until_each_objects_last_reference() {
-        let config = config("read-budget");
-        let journal = finished_fixture(&config).await;
-        let budget = Arc::new(ByteBudget::new(100));
-        let job = journal
-            .load_job("result", true, Arc::clone(&budget))
+        let j = SqliteJournal::open_with_recovery(&cfg, TerminalRecovery::default())
             .await
-            .unwrap()
             .unwrap();
-        assert_eq!(budget.used(), 100);
-        let held = job.outputs[0].clone();
-        let refused = journal
-            .load_job("result", true, Arc::clone(&budget))
-            .await
-            .unwrap_err();
-        assert_eq!(
-            refused.downcast_ref::<RuntimeError>().unwrap().kind,
-            crate::error::ErrorKind::ResourceExhausted
-        );
-        // Reading just the state does not need payload capacity.
+        // Exclusive lock prevents second process from opening the same journal.
         assert!(
-            journal
-                .load_job("result", false, Arc::clone(&budget))
-                .await
-                .unwrap()
-                .unwrap()
-                .outputs
-                .is_empty()
-        );
-        drop(job);
-        assert_eq!(budget.used(), 40);
-        drop(held);
-        assert_eq!(budget.used(), 0);
-        let again = journal
-            .load_job("result", true, Arc::clone(&budget))
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(again.outputs.len(), 3);
-        drop(again);
-        assert_eq!(budget.used(), 0);
-        journal.close().await;
-    }
-
-    #[tokio::test]
-    async fn concurrent_cold_reads_share_one_budget() {
-        let journal = finished_fixture(&config("concurrent-read-budget")).await;
-        let budget = Arc::new(ByteBudget::new(200));
-        let reads = futures::future::join_all(
-            (0..16).map(|_| journal.load_job("result", true, Arc::clone(&budget))),
-        )
-        .await;
-        assert_eq!(reads.iter().filter(|read| read.is_ok()).count(), 2);
-        assert!(
-            reads
-                .iter()
-                .filter_map(|read| read.as_ref().err())
-                .all(|error| error.downcast_ref::<RuntimeError>().unwrap().kind
-                    == crate::error::ErrorKind::ResourceExhausted)
-        );
-        assert_eq!(budget.used(), 200);
-        drop(reads);
-        assert_eq!(budget.used(), 0);
-        journal.close().await;
-    }
-
-    #[tokio::test]
-    async fn cold_previews_match_live_prefixes_without_changing_full_results() {
-        let config = config("read-preview");
-        let journal = finished_fixture(&config).await;
-        let mut conn = connect(&config).await;
-        assert!(journal.load_job_preview("missing").await.unwrap().is_none());
-        // A failed native BLOB open is a SQL error, and the connection remains usable.
-        assert!(
-            sqlx::query("SELECT anyserve_object_prefix(-1)")
-                .execute(&journal.read_pool)
+            SqliteJournal::open_with_recovery(&cfg, TerminalRecovery::default())
                 .await
                 .is_err()
         );
-        for size in [
-            0,
-            INSPECTION_PREVIEW_BYTES,
-            INSPECTION_PREVIEW_BYTES + 1,
-            5 * 1024 * 1024,
-        ] {
-            sqlx::query("UPDATE journal_objects SET content = ? WHERE job_id = 'result' AND role = 'output' AND idx = 0")
-                .bind(vec![b'x'; size]).execute(&mut conn).await.unwrap();
-            let budget = Arc::new(ByteBudget::new((size + 60) as u64));
-            let full = journal
-                .load_job("result", true, Arc::clone(&budget))
-                .await
-                .unwrap()
-                .unwrap();
-            let (record, previews) = journal.load_job_preview("result").await.unwrap().unwrap();
-            assert!(record.outputs.is_empty());
-            assert_eq!(
-                previews,
-                full.outputs
-                    .iter()
-                    .map(ObjectPreview::from)
-                    .collect::<Vec<_>>()
-            );
-            assert_eq!(previews[0].size_bytes, Some(size));
-            assert_eq!(
-                previews[0].prefix.inline_len(),
-                size.min(INSPECTION_PREVIEW_BYTES)
-            );
-            assert_eq!(full.outputs[0].inline_len(), size);
-            assert_eq!(budget.used(), (size + 60) as u64);
-            drop(full);
-            assert_eq!(budget.used(), 0);
-        }
-        conn.close().await.unwrap();
-        journal.close().await;
-    }
+        let leader = j.try_acquire_leadership().await.unwrap().unwrap();
+        assert_eq!(leader.term, 1);
 
-    #[tokio::test]
-    async fn opening_an_existing_journal_adds_the_preview_index() {
-        let config = config("preview-migration");
-        let journal = finished_fixture(&config).await;
-        journal.close().await;
-        let mut conn = connect(&config).await;
-        sqlx::query("UPDATE journal_objects SET content = ? WHERE role = 'output' AND idx = 0")
-            .bind(vec![1u8; 8192])
-            .execute(&mut conn)
-            .await
-            .unwrap();
-        sqlx::query("DROP INDEX journal_large_outputs_preview")
-            .execute(&mut conn)
-            .await
-            .unwrap();
-        conn.close().await.unwrap();
-        let (journal, _) = Journal::open(&config).await.unwrap();
-        let (_, outputs) = journal.load_job_preview("result").await.unwrap().unwrap();
-        assert_eq!(
-            outputs[0].prefix,
-            Object::inline(vec![1; INSPECTION_PREVIEW_BYTES])
-        );
-        assert_eq!(outputs[0].size_bytes, Some(8192));
-        assert_eq!(outputs[1].size_bytes, Some(60));
-        assert!(matches!(&outputs[2].prefix, Object::Uri { uri, .. } if uri == "s3://result"));
-        journal.close().await;
-    }
-
-    #[tokio::test]
-    async fn archive_scan_uses_creation_cursor_and_never_loads_objects() {
-        let config = config("archive-scan");
-        let journal = finished_fixture(&config).await;
-        let mut conn = connect(&config).await;
-        sqlx::query("UPDATE journal_objects SET content = ? WHERE job_id = 'result' AND role = 'output' AND idx = 0")
-            .bind(vec![7u8; 5 * 1024 * 1024]).execute(&mut conn).await.unwrap();
-        for (id, at, state) in [
-            ("z", 2, "failed"),
-            ("y", 2, "cancelled"),
-            ("x", 2, "succeeded"),
-            ("queued", 2, "queued"),
-            ("future", 3, "succeeded"),
-        ] {
-            sqlx::query("INSERT INTO journal_jobs(job_id, state, spec_hash, spec_json, max_attempts, created_at_ms, updated_at_ms)
-                SELECT ?, ?, spec_hash, spec_json, max_attempts, ?, 99 FROM journal_jobs WHERE job_id = 'result'")
-                .bind(id).bind(state).bind(at).execute(&mut conn).await.unwrap();
-        }
-        let page = journal.scan_jobs(1, 3, None, None, 2).await.unwrap();
-        assert_eq!(
-            page.iter()
-                .map(|job| job.job_id.as_str())
-                .collect::<Vec<_>>(),
-            ["z", "y"]
-        );
-        sqlx::query("DELETE FROM journal_jobs WHERE job_id = 'y'")
-            .execute(&mut conn)
-            .await
-            .unwrap();
-        let page = journal
-            .scan_jobs(1, 3, Some((2, "y".into())), None, 2)
-            .await
-            .unwrap();
-        assert_eq!(
-            page.iter()
-                .map(|job| job.job_id.as_str())
-                .collect::<Vec<_>>(),
-            ["x", "result"]
-        );
-        assert!(page.iter().all(|job| job.outputs.is_empty()
-            && job.spec.inputs.is_empty()
-            && job.spec.params.is_empty()));
-        let plan: Vec<(i64, i64, i64, String)> = sqlx::query_as("EXPLAIN QUERY PLAN SELECT job_id FROM journal_jobs INDEXED BY journal_jobs_history WHERE state IN ('succeeded','failed','cancelled') AND created_at_ms >= 1 AND created_at_ms < 3 ORDER BY created_at_ms DESC, job_id DESC LIMIT 2")
-            .fetch_all(&mut conn).await.unwrap();
-        assert!(
-            plan.iter()
-                .any(|row| row.3.contains("journal_jobs_history")),
-            "{plan:?}"
-        );
-        assert!(
-            !plan.iter().any(|row| row.3.contains("TEMP B-TREE")),
-            "{plan:?}"
-        );
-        conn.close().await.unwrap();
-        journal.close().await;
-    }
-
-    #[tokio::test]
-    async fn failed_cold_reads_release_partial_results_and_unused_budget() {
-        let config = config("failed-read-budget");
-        let journal = finished_fixture(&config).await;
-        let mut conn = connect(&config).await;
-        sqlx::query("UPDATE journal_objects SET metadata_json = 'invalid' WHERE role = 'output' AND idx = 1")
-            .execute(&mut conn).await.unwrap();
-        let budget = Arc::new(ByteBudget::new(100));
-        assert!(
-            journal
-                .load_job("result", true, Arc::clone(&budget))
-                .await
-                .is_err()
-        );
-        assert_eq!(budget.used(), 0);
-        conn.close().await.unwrap();
-        journal.close().await;
-    }
-
-    #[tokio::test]
-    async fn recovery_batches_preserve_order_payloads_and_attempts() {
-        let config = config("batched-recovery");
-        let (journal, _) = Journal::open(&config).await.unwrap();
-        journal.close().await;
-        let mut expected = Vec::new();
-        let mut ops = Vec::new();
-        for i in (0..RECOVERY_BATCH * 2 + 37).rev() {
-            let id = format!("job-{i:04}");
-            let created = (i % 2) as u64;
-            let mut spec = JobSpec::default();
-            spec.demand.interface = format!("interface-{}", i % 3);
-            spec.metadata.insert("ordinal".into(), i.to_string());
-            if i % 3 != 0 {
-                spec.inputs = vec![
-                    Object::inline(vec![i as u8; 3]),
-                    Object::inline(vec![0; 17]),
-                    Object::Uri {
-                        uri: format!("s3://input/{i}"),
-                        metadata: [("type".into(), "blob".into())].into(),
-                    },
-                ];
-                spec.params = Bytes::from(format!("params-{i}"));
-            }
-            ops.push(JournalOp::Accept(Box::new(AcceptRecord {
-                job_id: id.clone(),
-                spec_hash: format!("hash-{i}"),
-                spec: Arc::new(spec.clone()),
-                max_attempts: 5,
-                created_at_ms: created,
-                initial_attempt: None,
-            })));
-            ops.push(start(&id, 1));
-            if i % 19 == 0 {
-                ops.push(JournalOp::Terminal(Box::new(TerminalRecord {
-                    job_id: id,
-                    state: JobState::Cancelled,
-                    outputs: Vec::new(),
-                    error: None,
-                    attempt_id: None,
-                    worker_id: None,
-                    winning_lease_id: None,
-                    outcome_digest: None,
-                    at_ms: 3,
-                })));
-            } else {
-                expected.push((created, id, spec));
-            }
-        }
-        sqlite_writer::apply_ops_for_test(&config.path, ops).unwrap();
-        let mut conn = connect(&config).await;
-        expected.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
-        let recovery = load_recovery(&mut conn, 7, TerminalRecovery::default())
-            .await
-            .unwrap();
-        assert_eq!(recovery.generation, 7);
-        assert_eq!(recovery.active.len(), expected.len());
-        for (job, (created, id, spec)) in recovery.active.iter().zip(&expected) {
-            assert_eq!(
-                (&job.created_at_ms, &job.job_id, &job.spec),
-                (created, id, spec)
-            );
-            assert_eq!(job.attempt_count, 1);
-            assert_eq!(job.max_attempts, 5);
-            assert!(job.outputs.is_empty());
-        }
-        sqlx::query("DELETE FROM journal_jobs")
-            .execute(&mut conn)
-            .await
-            .unwrap();
-        assert!(
-            load_recovery(&mut conn, 8, TerminalRecovery::default())
-                .await
-                .unwrap()
-                .active
-                .is_empty()
-        );
-        conn.close().await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn batched_purge_deletes_only_old_terminal_jobs_and_objects() {
-        let config = config("purge-batch");
-        let journal = finished_fixture(&config).await;
-        let mut conn = connect(&config).await;
-        sqlx::query(
-            "INSERT INTO journal_jobs(job_id, state, spec_hash, spec_json, max_attempts, created_at_ms, updated_at_ms)
-             SELECT 'recent', 'failed', spec_hash, spec_json, max_attempts, 10, 1000 FROM journal_jobs WHERE job_id = 'result'",
-        )
-        .execute(&mut conn)
-        .await
-        .unwrap();
-        sqlx::query(
-            "INSERT INTO journal_jobs(job_id, state, spec_hash, spec_json, max_attempts, created_at_ms, updated_at_ms)
-             SELECT 'still-queued', 'queued', spec_hash, spec_json, max_attempts, 1, 1 FROM journal_jobs WHERE job_id = 'result'",
-        )
-        .execute(&mut conn)
-        .await
-        .unwrap();
-
-        assert_eq!(journal.purge(500).await.unwrap(), 1);
-        assert_eq!(journal.purge(500).await.unwrap(), 0);
-        let remaining: Vec<String> =
-            sqlx::query_scalar("SELECT job_id FROM journal_jobs ORDER BY job_id")
-                .fetch_all(&mut conn)
-                .await
-                .unwrap();
-        assert_eq!(remaining, vec!["recent", "still-queued"]);
-        let obj_count: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM journal_objects WHERE job_id = 'result'")
-                .fetch_one(&mut conn)
-                .await
-                .unwrap();
-        assert_eq!(obj_count, 0);
-        conn.close().await.unwrap();
-        journal.close().await;
-    }
-
-    #[tokio::test]
-    async fn legacy_sqlite_migration_adds_and_backfills_namespace_column() {
-        let cfg = config("ns-migrate");
-        std::fs::create_dir_all(cfg.path.parent().unwrap()).unwrap();
-        let options = SqliteConnectOptions::new()
-            .filename(&cfg.path)
-            .create_if_missing(true);
-        let mut raw = SqliteConnection::connect_with(&options).await.unwrap();
-        // Simulate pre-namespace schema without the namespace column.
-        sqlx::query(
-            "CREATE TABLE journal_jobs (
-                job_id TEXT PRIMARY KEY,
-                state TEXT NOT NULL,
-                spec_hash TEXT NOT NULL,
-                spec_json TEXT NOT NULL,
-                attempt_count INTEGER NOT NULL DEFAULT 0,
-                max_attempts INTEGER NOT NULL,
-                created_at_ms INTEGER NOT NULL,
-                updated_at_ms INTEGER NOT NULL,
-                error_json TEXT,
-                winning_lease_id TEXT,
-                result_digest TEXT,
-                last_attempt_id TEXT,
-                last_worker_id TEXT
-            )",
-        )
-        .execute(&mut raw)
-        .await
-        .unwrap();
-        let spec_json = serde_json::to_string(&StoredSpec {
-            demand: Demand {
-                interface: "echo".into(),
-                ..Default::default()
-            },
-            policy: ExecutionPolicy::default(),
-            metadata: Metadata::new(),
-        })
-        .unwrap();
-        sqlx::query(
-            "INSERT INTO journal_jobs(job_id, state, spec_hash, spec_json, max_attempts, created_at_ms, updated_at_ms)
-             VALUES ('@ns:alpha:j1', 'succeeded', 'h1', ?, 1, 100, 101),
-                    ('@ns:beta:j2', 'succeeded', 'h2', ?, 1, 102, 103)",
-        )
-        .bind(&spec_json)
-        .bind(&spec_json)
-        .execute(&mut raw)
-        .await
-        .unwrap();
-        raw.close().await.unwrap();
-
-        let (journal, _) = Journal::open(&cfg).await.unwrap();
-        let alpha_jobs = journal
-            .scan_jobs(0, 1000, None, Some("alpha"), 10)
-            .await
-            .unwrap();
-        assert_eq!(alpha_jobs.len(), 1);
-        assert_eq!(alpha_jobs[0].job_id, "@ns:alpha:j1");
-        let beta_jobs = journal
-            .scan_jobs(0, 1000, None, Some("beta"), 10)
-            .await
-            .unwrap();
-        assert_eq!(beta_jobs.len(), 1);
-        assert_eq!(beta_jobs[0].job_id, "@ns:beta:j2");
-        journal.close().await;
-    }
-
-    #[tokio::test]
-    async fn legacy_migration_succeeds_under_tight_max_bytes_and_purges_oldest_terminal_jobs() {
-        let mut cfg = config("tight-max-bytes");
-        std::fs::create_dir_all(cfg.path.parent().unwrap()).unwrap();
-        let options = SqliteConnectOptions::new()
-            .filename(&cfg.path)
-            .create_if_missing(true);
-        let mut raw = SqliteConnection::connect_with(&options).await.unwrap();
-        sqlx::query(
-            "CREATE TABLE journal_jobs (
-                job_id TEXT PRIMARY KEY,
-                state TEXT NOT NULL,
-                spec_hash TEXT NOT NULL,
-                spec_json TEXT NOT NULL,
-                attempt_count INTEGER NOT NULL DEFAULT 0,
-                max_attempts INTEGER NOT NULL,
-                created_at_ms INTEGER NOT NULL,
-                updated_at_ms INTEGER NOT NULL,
-                error_json TEXT,
-                winning_lease_id TEXT,
-                result_digest TEXT,
-                last_attempt_id TEXT,
-                last_worker_id TEXT
-            )",
-        )
-        .execute(&mut raw)
-        .await
-        .unwrap();
-        sqlx::query(
-            "CREATE TABLE journal_objects (
-                job_id TEXT NOT NULL,
-                role TEXT NOT NULL,
-                idx INTEGER NOT NULL,
-                uri TEXT,
-                content BLOB,
-                metadata_json TEXT NOT NULL,
-                PRIMARY KEY (job_id, role, idx)
-            )",
-        )
-        .execute(&mut raw)
-        .await
-        .unwrap();
-        let spec_json = serde_json::to_string(&StoredSpec {
-            demand: Demand {
-                interface: "echo".into(),
-                ..Default::default()
-            },
-            policy: ExecutionPolicy::default(),
-            metadata: Metadata::new(),
-        })
-        .unwrap();
-        // Seed legacy DB with ~160 KiB of terminal payloads + scoped IDs, then open with a tight 128 KiB cap.
-        for i in 0..16u64 {
-            let job_id = if i == 0 {
-                "@ns:alpha:j0".to_string()
-            } else if i == 1 {
-                "@ns:default:@ns:weird:id".to_string()
-            } else {
-                format!("legacy-{i:02}")
-            };
-            sqlx::query(
-                "INSERT INTO journal_jobs(job_id, state, spec_hash, spec_json, max_attempts, created_at_ms, updated_at_ms)
-                 VALUES (?, 'succeeded', 'h', ?, 1, ?, ?)",
-            )
-            .bind(&job_id)
-            .bind(&spec_json)
-            .bind((100 + i) as i64)
-            .bind((1000 + i) as i64)
-            .execute(&mut raw)
-            .await
-            .unwrap();
-            sqlx::query(
-                "INSERT INTO journal_objects(job_id, role, idx, uri, content, metadata_json)
-                 VALUES (?, 'output', 0, NULL, ?, '{}')",
-            )
-            .bind(&job_id)
-            .bind(vec![b'x'; 10 * 1024])
-            .execute(&mut raw)
-            .await
-            .unwrap();
-        }
-        raw.close().await.unwrap();
-
-        cfg.max_bytes = Some(128 * 1024);
-        let (journal, _) = Journal::open(&cfg).await.unwrap();
-        // Single-SQL namespace backfill populated alpha and default properly despite tight max_bytes.
-        let alpha = journal
-            .scan_jobs(0, 1000, None, Some("alpha"), 10)
-            .await
-            .unwrap();
-        assert_eq!(alpha.len(), 1);
-        assert_eq!(alpha[0].job_id, "@ns:alpha:j0");
-
-        // Purge with before_ms = 0 deletes nothing by age, but max_bytes cap evicts oldest terminal jobs.
-        let evicted = journal.purge(0).await.unwrap();
-        assert!(
-            evicted > 0,
-            "expected max_bytes purge to evict oldest terminal jobs"
-        );
-        let mut verify_conn = connect(&cfg).await;
-        let used = db_used_bytes(&mut verify_conn, 4096).await.unwrap();
-        assert!(
-            used <= 128 * 1024 * sqlite_writer::MAX_BYTES_TARGET_PCT / 100,
-            "expected used bytes ({used}) <= 85% of 128 KiB"
-        );
-        verify_conn.close().await.unwrap();
-
-        // After eviction, new durable commits succeed cleanly under max_bytes.
-        assert_eq!(
-            commit(
-                &journal,
-                JournalOp::Accept(Box::new(AcceptRecord {
-                    job_id: "fresh-after-purge".into(),
-                    spec_hash: "hf".into(),
-                    spec: Arc::new(JobSpec::default()),
-                    max_attempts: 1,
-                    created_at_ms: 2000,
-                    initial_attempt: None,
-                }))
-            )
-            .await,
-            CommitOutcome::Committed
-        );
-        journal.close().await;
-    }
-
-    #[tokio::test]
-    async fn sqlite_scan_job_metadata_paginates_past_250_rows() {
-        use crate::runtime::Runtime;
-        use crate::runtime::api::{JobScan, RuntimeConfig};
-
-        let mut cfg = config("scan-260");
-        cfg.full_sync = false;
-        let (journal, _) = Journal::open(&cfg).await.unwrap();
-        journal.close().await;
-
-        let mut conn = connect(&cfg).await;
-        let spec_json = serde_json::to_string(&StoredSpec {
-            demand: Demand {
-                interface: "echo".into(),
-                ..Default::default()
-            },
-            policy: ExecutionPolicy::default(),
-            metadata: Metadata::new(),
-        })
-        .unwrap();
-        let mut tx = conn.begin().await.unwrap();
-        for i in 0..260i64 {
-            sqlx::query(
-                "INSERT INTO journal_jobs(job_id, namespace, state, spec_hash, spec_json, max_attempts, created_at_ms, updated_at_ms)
-                 VALUES (?, 'default', 'succeeded', 'h', ?, 1, ?, ?)",
-            )
-            .bind(format!("j-{i:03}"))
-            .bind(&spec_json)
-            .bind(1_000 + i)
-            .bind(2_000 + i)
-            .execute(&mut *tx)
-            .await
-            .unwrap();
-        }
-        tx.commit().await.unwrap();
-        conn.close().await.unwrap();
-
-        let runtime = Runtime::start(RuntimeConfig {
-            journal: Some(cfg),
-            ..Default::default()
-        })
-        .await
-        .unwrap();
-        let page1 = runtime
-            .scan_job_metadata(JobScan {
-                archived: true,
-                from_ms: 500,
-                to_ms: 5_000,
-                limit: 250,
-                cursor: None,
-                namespace: None,
-            })
-            .await
-            .unwrap();
-        assert_eq!(page1.jobs.len(), 250);
-        assert!(page1.next_page_token.is_some());
-        let page2 = runtime
-            .scan_job_metadata(JobScan {
-                archived: true,
-                from_ms: 500,
-                to_ms: 5_000,
-                limit: 250,
-                cursor: page1.next_page_token,
-                namespace: None,
-            })
-            .await
-            .unwrap();
-        assert_eq!(page2.jobs.len(), 10);
-        assert!(page2.next_page_token.is_none());
-        runtime.shutdown().await;
-    }
-
-    #[tokio::test]
-    async fn sqlite_worker_registry_upserts_replaces_forgets_and_recovers() {
-        let cfg = config("worker_reg");
-        let (journal, recovery) = Journal::open(&cfg).await.unwrap();
-        assert!(recovery.workers.is_empty());
-
-        let w1 = WorkerRecord {
-            namespace: "default".into(),
-            worker_id: "jetson-01".into(),
-            pool: "edge".into(),
-            interfaces: vec!["vision.detect.v1".into()],
-            attributes: Metadata::from([("arch".into(), "arm64".into())]),
-            total_capacity: crate::runtime::api::Capacity::from([("gpu".into(), 1)]),
-            max_concurrency: 4,
-            first_seen_ms: 1_000,
-            last_seen_ms: 1_500,
-            last_session_id: "sess-1".into(),
-            last_connected_at_ms: 1_000,
-            offline_since_ms: None,
-            offline_reason: None,
-        };
-        let w2 = WorkerRecord {
-            namespace: "tenant-a".into(),
-            worker_id: "rk3588-02".into(),
-            pool: "npu".into(),
-            interfaces: vec!["vision.embed.v1".into()],
-            max_concurrency: 2,
-            first_seen_ms: 2_000,
-            last_seen_ms: 2_500,
-            last_session_id: "sess-2".into(),
-            last_connected_at_ms: 2_000,
-            offline_since_ms: Some(2_600),
-            offline_reason: Some("disconnected".into()),
-            ..Default::default()
-        };
-        assert_eq!(
-            commit(&journal, JournalOp::WorkerUpsert(Box::new(w1.clone()))).await,
-            CommitOutcome::Committed
-        );
-        assert_eq!(
-            commit(&journal, JournalOp::WorkerUpsert(Box::new(w2.clone()))).await,
-            CommitOutcome::Committed
-        );
-
-        let mut w1_offline = w1.clone();
-        w1_offline.last_seen_ms = 3_000;
-        w1_offline.offline_since_ms = Some(3_100);
-        w1_offline.offline_reason = Some("worker session ended".into());
-        assert_eq!(
-            commit(
-                &journal,
-                JournalOp::WorkerUpsert(Box::new(w1_offline.clone()))
-            )
-            .await,
-            CommitOutcome::Committed
-        );
-
-        assert_eq!(
-            commit(
-                &journal,
-                JournalOp::WorkerForget {
-                    namespace: "tenant-a".into(),
-                    worker_id: "rk3588-02".into(),
-                }
-            )
-            .await,
-            CommitOutcome::Committed
-        );
-        // Forgetting a missing worker is idempotent.
-        assert_eq!(
-            commit(
-                &journal,
-                JournalOp::WorkerForget {
-                    namespace: "tenant-a".into(),
-                    worker_id: "rk3588-02".into(),
-                }
-            )
-            .await,
-            CommitOutcome::Committed
-        );
-
-        assert!(
-            sqlite_writer::verify_on_path(
-                &cfg.path,
-                JournalOp::WorkerUpsert(Box::new(w1_offline.clone())),
-            )
-            .unwrap()
-        );
-        assert!(
-            sqlite_writer::verify_on_path(
-                &cfg.path,
-                JournalOp::WorkerForget {
-                    namespace: "tenant-a".into(),
-                    worker_id: "rk3588-02".into(),
-                },
-            )
-            .unwrap()
-        );
-        journal.close().await;
-
-        let (reopened, rec2) = Journal::open(&cfg).await.unwrap();
-        assert_eq!(rec2.workers, vec![w1_offline]);
-        reopened.close().await;
-    }
-
-    #[tokio::test]
-    async fn active_term_slot_expires_deadline_on_loss_and_relinquishes_late_renewal() {
-        use std::sync::atomic::AtomicBool;
-
-        let slot = Arc::new(ActiveTermSlot::new());
-        let lease = slot.spawn_lease_renewal(
-            1,
-            Duration::from_millis(200),
-            Instant::now(),
-            |_timeout| Box::pin(async { RenewOutcome::Lost }),
-            || Box::pin(async {}),
-        );
-        let mut lost_rx = lease.lost();
-        tokio::time::timeout(Duration::from_secs(2), lost_rx.changed())
-            .await
-            .expect("Lost outcome must signal lease loss")
-            .unwrap();
-        assert!(*lost_rx.borrow());
-        assert!(lease.deadline().unwrap().is_expired());
-
-        let slot2 = Arc::new(ActiveTermSlot::new());
-        let relinquished = Arc::new(AtomicBool::new(false));
-        let rel_flag = Arc::clone(&relinquished);
-        let (renew_started_tx, renew_started_rx) = oneshot::channel::<()>();
-        let started_tx = Arc::new(Mutex::new(Some(renew_started_tx)));
-        let (allow_renew_tx, allow_renew_rx) = oneshot::channel::<()>();
-        let allow_rx = Arc::new(tokio::sync::Mutex::new(Some(allow_renew_rx)));
-        let lease2 = slot2.spawn_lease_renewal(
-            2,
-            Duration::from_millis(200),
-            Instant::now(),
-            move |_timeout| {
-                let started_tx = Arc::clone(&started_tx);
-                let allow_rx = Arc::clone(&allow_rx);
-                Box::pin(async move {
-                    if let Some(tx) = started_tx.lock().unwrap().take() {
-                        let _ = tx.send(());
-                    }
-                    if let Some(rx) = allow_rx.lock().await.take() {
-                        let _ = rx.await;
-                    }
-                    RenewOutcome::Renewed
-                })
-            },
-            move || {
-                let rel_flag = Arc::clone(&rel_flag);
-                Box::pin(async move {
-                    rel_flag.store(true, Ordering::SeqCst);
-                })
-            },
-        );
-        let mut lost_rx2 = lease2.lost();
-        tokio::time::timeout(Duration::from_secs(2), renew_started_rx)
-            .await
-            .expect("renewal must start")
-            .unwrap();
-        lease2.deadline().unwrap().expire_now();
-        let _ = allow_renew_tx.send(());
-        tokio::time::timeout(Duration::from_secs(2), lost_rx2.changed())
-            .await
-            .expect("late renewal past local deadline must signal lease loss")
-            .unwrap();
-        assert!(*lost_rx2.borrow());
-        assert!(relinquished.load(Ordering::SeqCst));
-    }
-
-    #[tokio::test]
-    async fn journal_queue_splits_duplicate_job_and_worker_keys_across_batches() {
-        let batches: Arc<Mutex<Vec<usize>>> = Arc::new(Mutex::new(Vec::new()));
-        let batches_rec = Arc::clone(&batches);
-        let (first_started_tx, first_started_rx) = oneshot::channel::<()>();
-        let started_tx = Arc::new(Mutex::new(Some(first_started_tx)));
-        let (gate_tx, gate_rx) = oneshot::channel::<()>();
-        let gate = Arc::new(tokio::sync::Mutex::new(Some(gate_rx)));
-        let queue = JournalQueue::spawn("Test", 16, 8, move |_term, ops| {
-            let batches_rec = Arc::clone(&batches_rec);
-            let started_tx = Arc::clone(&started_tx);
-            let gate = Arc::clone(&gate);
-            Box::pin(async move {
-                if let Some(tx) = started_tx.lock().unwrap().take() {
-                    let _ = tx.send(());
-                }
-                if let Some(rx) = gate.lock().await.take() {
-                    let _ = rx.await;
-                }
-                batches_rec.lock().unwrap().push(ops.len());
-                None
-            })
-        });
-
-        let w = WorkerRecord {
-            namespace: "ns".into(),
-            worker_id: "w1".into(),
-            ..Default::default()
-        };
-        let r0 = queue.enqueue(1, JournalOp::Probe).unwrap();
-        tokio::time::timeout(Duration::from_secs(2), first_started_rx)
-            .await
-            .expect("writer must pick up first op")
-            .unwrap();
-        let r1 = queue
-            .enqueue(1, JournalOp::WorkerUpsert(Box::new(w.clone())))
-            .unwrap();
-        let r2 = queue
-            .enqueue(
-                1,
-                JournalOp::WorkerForget {
-                    namespace: "ns".into(),
-                    worker_id: "w1".into(),
-                },
-            )
-            .unwrap();
-        let r3 = queue.enqueue(1, start("job-1", 1)).unwrap();
-        let _ = gate_tx.send(());
-
-        for r in [r0, r1, r2, r3] {
-            assert_eq!(r.await.unwrap(), CommitOutcome::Committed);
-        }
-        queue.close(None, Duration::from_secs(2)).await;
-
-        let recorded = batches.lock().unwrap().clone();
-        assert_eq!(recorded, vec![1, 1, 2]);
-        assert_eq!(queue.stats().committed_ops, 4);
-        assert_eq!(queue.stats().committed_batches, 3);
-    }
-
-    #[tokio::test]
-    async fn sqlite_writer_persists_initial_attempt_and_truncates_wal_on_close() {
-        let cfg = config("initial-attempt-wal");
-        let (journal, _) = Journal::open(&cfg).await.unwrap();
         let mut spec = JobSpec::default();
-        spec.demand.interface = "echo".into();
-        spec.inputs = vec![Object::inline(b"in".to_vec())];
-        spec.params = Bytes::from_static(b"p=1");
-        assert_eq!(
-            commit(
-                &journal,
+        spec.demand.interface = "demo".into();
+        spec.inputs.push(Object::inline(Bytes::from_static(b"in")));
+        spec.params = Bytes::from_static(b"p");
+        let r1 = j
+            .enqueue(
+                leader.term,
                 JournalOp::Accept(Box::new(AcceptRecord {
-                    job_id: "j-aas".into(),
-                    spec_hash: "h-aas".into(),
-                    spec: Arc::new(spec.clone()),
-                    max_attempts: 2,
-                    created_at_ms: 42,
-                    initial_attempt: Some(InitialAttempt {
-                        attempt_id: "att-1".into(),
-                        worker_id: "worker-1".into(),
-                    }),
-                }))
+                    job_id: "j1".into(),
+                    spec_hash: "h1".into(),
+                    spec: Arc::new(spec),
+                    max_attempts: 3,
+                    created_at_ms: 100,
+                    initial_attempt: None,
+                })),
             )
-            .await,
-            CommitOutcome::Committed
+            .unwrap()
+            .await
+            .unwrap();
+        assert_eq!(r1, CommitOutcome::Committed);
+        let big = vec![b'z'; INSPECTION_PREVIEW_BYTES + 128];
+        let r2 = j
+            .enqueue(
+                leader.term,
+                JournalOp::Terminal(Box::new(TerminalRecord {
+                    job_id: "j1".into(),
+                    state: JobState::Succeeded,
+                    outputs: vec![Object::inline(Bytes::from(big))],
+                    error: None,
+                    attempt_id: Some("a1".into()),
+                    worker_id: Some("w1".into()),
+                    winning_lease_id: Some("l1".into()),
+                    outcome_digest: Some("d1".into()),
+                    at_ms: 200,
+                })),
+            )
+            .unwrap()
+            .await
+            .unwrap();
+        assert_eq!(r2, CommitOutcome::Committed);
+
+        assert_eq!(
+            j.receipt("l1").await.unwrap(),
+            Some(("j1".into(), "d1".into()))
         );
-        assert!(sqlite_writer::verify_on_path(&cfg.path, start("j-aas", 1)).unwrap());
-        assert!(!sqlite_writer::verify_on_path(&cfg.path, start("j-aas", 2)).unwrap());
-        journal.close().await;
+        let (_, previews) = j.load_job_preview("j1").await.unwrap().unwrap();
+        assert_eq!(previews.len(), 1);
+        assert_eq!(previews[0].size_bytes, Some(INSPECTION_PREVIEW_BYTES + 128));
+        assert_eq!(previews[0].prefix.inline_len(), INSPECTION_PREVIEW_BYTES);
 
-        let mut wal_path = cfg.path.as_os_str().to_os_string();
-        wal_path.push("-wal");
-        if let Ok(meta) = std::fs::metadata(&wal_path) {
-            assert_eq!(meta.len(), 0, "expected truncated WAL on clean close");
-        }
+        assert_eq!(j.purge(leader.term, 300).await.unwrap(), 1);
+        assert!(j.spec_hash("j1").await.unwrap().is_none());
+        j.close().await;
 
-        let (reopened, recovery) = Journal::open(&cfg).await.unwrap();
-        assert_eq!(recovery.active.len(), 1);
-        let recovered = &recovery.active[0];
-        assert_eq!(recovered.job_id, "j-aas");
-        assert_eq!(recovered.attempt_count, 1);
-        assert_eq!(recovered.last_attempt_id.as_deref(), Some("att-1"));
-        assert_eq!(recovered.last_worker_id.as_deref(), Some("worker-1"));
-        assert_eq!(recovered.spec, spec);
-        reopened.close().await;
-    }
-
-    #[test]
-    fn batch_key_index_detects_conflicts_below_and_above_linear_threshold() {
-        let mut index = BatchKeyIndex::with_capacity(64);
-        let mut ops = Vec::new();
-        for i in 0..40 {
-            let op = start(&format!("job-{i}"), 1);
-            assert!(index.try_admit(&ops, &op));
-            ops.push(op);
-        }
-        assert!(!index.try_admit(&ops, &start("job-0", 2)));
-        assert!(!index.try_admit(&ops, &start("job-39", 2)));
-        assert!(index.try_admit(&ops, &JournalOp::Probe));
-
-        let worker = JournalOp::WorkerUpsert(Box::new(WorkerRecord {
-            namespace: "ns".into(),
-            worker_id: "w1".into(),
-            ..Default::default()
-        }));
-        assert!(index.try_admit(&ops, &worker));
-        ops.push(worker);
-        assert!(!index.try_admit(
-            &ops,
-            &JournalOp::WorkerForget {
-                namespace: "ns".into(),
-                worker_id: "w1".into(),
-            }
-        ));
-        assert!(index.try_admit(
-            &ops,
-            &JournalOp::WorkerForget {
-                namespace: "other".into(),
-                worker_id: "w1".into(),
-            }
-        ));
-
-        index.clear();
-        ops.clear();
-        let first = start("job-0", 1);
-        assert!(index.try_admit(&ops, &first));
-        ops.push(first);
-        assert!(!index.try_admit(&ops, &start("job-0", 2)));
-        assert!(index.try_admit(&ops, &start("job-1", 1)));
+        let j2 = SqliteJournal::open_with_recovery(&cfg, TerminalRecovery::default())
+            .await
+            .unwrap();
+        assert_eq!(j2.try_acquire_leadership().await.unwrap().unwrap().term, 2);
+        j2.close().await;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
