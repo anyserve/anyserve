@@ -382,7 +382,7 @@ impl P2pClientSender {
     }
 
     pub async fn send_cancel(&mut self, reason: &str) {
-        let bytes = &reason.as_bytes()[..reason.len().min(1024)];
+        let bytes = truncate_utf8_bytes(reason, 1024);
         let mut buf = [0u8; 3 + 1024];
         buf[0] = TAG_CANCEL;
         buf[1..3].copy_from_slice(&(bytes.len() as u16).to_be_bytes());
@@ -700,8 +700,8 @@ impl P2pWorkerStream {
             return;
         }
         self.finished = true;
-        let code_b = &code.as_bytes()[..code.len().min(MAX_ERROR_CODE_LEN)];
-        let msg_b = &message.as_bytes()[..message.len().min(MAX_ERROR_MSG_LEN)];
+        let code_b = truncate_utf8_bytes(code, MAX_ERROR_CODE_LEN);
+        let msg_b = truncate_utf8_bytes(message, MAX_ERROR_MSG_LEN);
         let mut buf = Vec::with_capacity(8 + code_b.len() + msg_b.len());
         buf.push(TAG_STREAM_ERROR);
         buf.push(u8::from(retryable));
@@ -718,6 +718,14 @@ impl P2pWorkerStream {
         let _ = self.send.reset(CANCEL_VARINT_CODE.into());
         let _ = self.recv.stop(CANCEL_VARINT_CODE.into());
     }
+}
+
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &[u8] {
+    let mut end = s.len().min(max_bytes);
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s.as_bytes()[..end]
 }
 
 #[allow(clippy::too_many_arguments)]

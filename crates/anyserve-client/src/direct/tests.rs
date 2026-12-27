@@ -202,6 +202,65 @@ async fn direct_objects_sha256_limits_ack_eviction_cancel_and_ping() {
     let ping = cli.ping_peer(srv.addr(), &cancel).await.unwrap();
     assert_eq!((ping.peer_id, ping.path), (srv.id(), DirectPath::Direct));
 
+    // Failing local AsyncWrite must fail immediately without triggering offset-resume retry or double-writing.
+    struct FailAfterBytes {
+        written: usize,
+        limit: usize,
+    }
+    impl tokio::io::AsyncWrite for FailAfterBytes {
+        fn poll_write(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            let rem = self.limit.saturating_sub(self.written);
+            if rem == 0 {
+                return std::task::Poll::Ready(Err(std::io::Error::other("disk full")));
+            }
+            let n = buf.len().min(rem);
+            self.written += n;
+            std::task::Poll::Ready(Ok(n))
+        }
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+    let big = Bytes::from(vec![0x5Au8; 256 * 1024]);
+    let (w_uri, w_sha, w_sz, _wg) = srv.stage_input(big.clone(), 2).unwrap();
+    let mut bad_writer = FailAfterBytes {
+        written: 0,
+        limit: 16 * 1024,
+    };
+    let w_err = cli
+        .fetch_object_to_writer(
+            &w_uri,
+            &obj_meta(w_sha.clone(), w_sz),
+            &cancel,
+            &mut bad_writer,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&w_err, DirectError::Protocol(m) if m.contains("disk full")),
+        "unexpected error: {w_err:?}"
+    );
+    assert_eq!(bad_writer.written, 16 * 1024);
+    // Remaining fetch #2 must still be available (proves failing write consumed only 1 fetch, 0 retries).
+    let (verified, _) = cli
+        .fetch_object(&w_uri, &obj_meta(w_sha, w_sz), &cancel)
+        .await
+        .unwrap();
+    assert_eq!(verified, big);
+
     srv.close().await;
     cli.close().await;
 }

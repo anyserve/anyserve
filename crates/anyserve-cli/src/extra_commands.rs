@@ -395,7 +395,7 @@ async fn run_invoke_to_writer<W: io::Write>(
                     .await?;
                 drain_events!(evs, false, out_writer)
             };
-            if let Ok(Some(ep)) = client.direct_endpoint().await {
+            if let Some(ep) = client.direct_endpoint_if_initialized() {
                 ep.close().await;
             }
             return res;

@@ -282,6 +282,7 @@ export async function invokeWebRtcOrFallback(options: RtcInvokeOptions): Promise
         if (settled) return;
         settled = true;
         closeRtc();
+        closeWsQuiet();
         options.signal?.removeEventListener("abort", onAbort);
         reject(err);
       };

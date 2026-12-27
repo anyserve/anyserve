@@ -62,3 +62,29 @@ it("bounds result rows and safely encodes CSV exports", () => {
   expect(resultCsv({ columns: ["value"], rows: [["=1+1"], ['a,"b'], [null]], elapsedMs: 0, truncated: false, clippedCells: 0 }))
     .toBe('"value"\r\n"\'=1+1"\r\n"a,""b"\r\n""');
 });
+
+it("redacts anyserve+iroh:// capability tokens and peer IPs in jobs and job_metadata Arrow tables", () => {
+  const rawIroh = "anyserve+iroh://ep999node/cap_secret_xyz?relay=https://relay.example.com/p2p&addr=192.168.1.9:7777";
+  const redactedIroh = "anyserve+iroh://ep999node/[redacted]?relay=https://relay.example.com/p2p&addr=[redacted]";
+  const rawS3 = "s3://bucket/key?sig=abc";
+  const p2pJob: AnalyticsJob = {
+    ...job("P2P-1"),
+    metadata: { "anyserve.direct_stream_uri": rawIroh, artifact: rawS3 },
+  };
+  connection.insertArrowFromIPCStream(jobsToIPC([p2pJob]), { name: "jobs", create: false });
+  connection.insertArrowFromIPCStream(metadataToIPC([p2pJob])!, { name: "job_metadata", create: false });
+
+  const jobRow = connection.query("SELECT metadata FROM jobs WHERE job_id = 'P2P-1'").get(0)!;
+  expect(JSON.parse(jobRow.metadata)).toEqual({
+    "anyserve.direct_stream_uri": redactedIroh,
+    artifact: rawS3,
+  });
+  const metaRows = connection
+    .query("SELECT key, value FROM job_metadata WHERE job_id = 'P2P-1' ORDER BY key")
+    .toArray()
+    .map((r) => [r.key, r.value]);
+  expect(metaRows).toEqual([
+    ["anyserve.direct_stream_uri", redactedIroh],
+    ["artifact", rawS3],
+  ]);
+});

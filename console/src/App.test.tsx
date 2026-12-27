@@ -1731,3 +1731,29 @@ it("renders anonymous read-only Live Demo banner without auth gate, hides mutati
   expect(await screen.findByText(/Browser Worker Playground/i)).toBeTruthy();
   expect(screen.queryByText("Live Demo")).toBeNull();
 });
+
+it("resolves ConnectWorkerModal P2P relay fallback to an absolute http(s)://.../p2p URL instead of relative /p2p", async () => {
+  window.history.replaceState(null, "", "/workers");
+  vi.mocked(getOverview).mockResolvedValue({
+    ...richOverview(),
+    control_plane: {
+      ...richOverview().control_plane!,
+      p2p_relay_enabled: true,
+      p2p_relay_url: null,
+    },
+  });
+  vi.mocked(getWorkers).mockResolvedValue(richWorkers());
+
+  render(<App />);
+  fireEvent.click(await screen.findByRole("button", { name: "Connect Worker" }));
+  const expectedRelay = `${window.location.origin}/p2p`;
+  expect(await screen.findByText(`P2P relay: ${expectedRelay}`)).toBeTruthy();
+  const pyCode = screen.getByText((content) => content.includes("DirectConfig(relay_url="));
+  expect(pyCode.textContent).toContain(`DirectConfig(relay_url="${expectedRelay}")`);
+  expect(pyCode.textContent).not.toContain('relay_url="/p2p"');
+
+  fireEvent.click(screen.getByRole("tab", { name: "Rust SDK" }));
+  const rustCode = screen.getByText((content) => content.includes("--direct-relay-url"));
+  expect(rustCode.textContent).toContain(`--direct-relay-url "${expectedRelay}"`);
+  expect(rustCode.textContent).not.toContain('--direct-relay-url "/p2p"');
+});

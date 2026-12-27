@@ -250,7 +250,23 @@ impl ReplayBuffer {
         }
     }
 
-    fn push(&mut self, data: &Bytes, meta: &HashMap<String, String>) {
+    fn can_buffer_pre_attach(&self) -> bool {
+        !self.overflowed && self.total < self.budget
+    }
+
+    /// Buffers an unsent Phase-A chunk without ever dropping it. If this chunk pushes
+    /// buffered bytes past `budget`, marks `overflowed = true` while keeping `chunks`
+    /// intact until flushed to the first worker.
+    fn push_pre_attach(&mut self, data: Bytes, meta: HashMap<String, String>) {
+        self.total = self.total.saturating_add(data.len());
+        if self.total > self.budget {
+            self.overflowed = true;
+        }
+        self.chunks.push((data, meta));
+    }
+
+    /// Records a chunk already being transmitted to an attached worker in Phase B.
+    fn record_sent(&mut self, data: &Bytes, meta: &HashMap<String, String>) {
         if self.overflowed {
             return;
         }
@@ -286,11 +302,13 @@ async fn drive_direct_stream(mut ctx: DriverCtx) {
 
     loop {
         // Phase A: wait for a worker to attach via QUIC P2P while buffering inputs and control events.
+        // Pause reading `input_rx` once buffered bytes reach `replay_budget` so bounded `mpsc`
+        // applies natural backpressure without ever dropping unsent pre-attach chunks.
         let attached = loop {
             tokio::select! {
                 _ = ctx.cancel.cancelled() => return,
-                cmd = ctx.input_rx.recv(), if !input_finished && !input_closed => match cmd {
-                    Some(DirectStreamCmd::Input { data, metadata }) => replay.push(&data, &metadata),
+                cmd = ctx.input_rx.recv(), if !input_finished && !input_closed && replay.can_buffer_pre_attach() => match cmd {
+                    Some(DirectStreamCmd::Input { data, metadata }) => replay.push_pre_attach(data, metadata),
                     Some(DirectStreamCmd::FinishInput) => input_finished = true,
                     None => input_closed = true,
                 },
@@ -357,18 +375,21 @@ async fn drive_direct_stream(mut ctx: DriverCtx) {
         if flush_err {
             p2p_send.reset_abort();
             p2p_recv.stop_abort();
-            if exposed_output {
-                emit_interrupted(
-                    &ctx.events_tx,
-                    &job_id,
-                    &attempt_id,
-                    last_seq + 1,
-                    "P2P peer stream dropped while sending input after output started",
-                )
-                .await;
+            if exposed_output || replay.overflowed {
+                ctx.rendezvous_guard.revoke_now();
+                let msg = if exposed_output {
+                    "P2P peer stream dropped while sending input after output started"
+                } else {
+                    "P2P peer stream dropped after input exceeded replay budget; cannot retry without truncated input"
+                };
+                emit_interrupted(&ctx.events_tx, &job_id, &attempt_id, last_seq + 1, msg).await;
                 return;
             }
             continue;
+        }
+        // Release unsent pre-attach chunks that pushed past the replay budget only AFTER sending.
+        if replay.overflowed {
+            replay.clear();
         }
 
         let mut p2p_input_closed = input_finished || input_closed;
@@ -384,7 +405,7 @@ async fn drive_direct_stream(mut ctx: DriverCtx) {
                 }
                 cmd = ctx.input_rx.recv(), if !p2p_input_closed => match cmd {
                     Some(DirectStreamCmd::Input { data, metadata }) => {
-                        if !exposed_output { replay.push(&data, &metadata); }
+                        if !exposed_output { replay.record_sent(&data, &metadata); }
                         let len = data.len() as u64;
                         if p2p_send.send_input(data, &metadata, &ctx.cancel).await.is_err() {
                             p2p_input_closed = true;
@@ -430,10 +451,15 @@ async fn drive_direct_stream(mut ctx: DriverCtx) {
                     Ok(Some(DirectStreamFrame::Error { code, message, retryable })) => {
                         p2p_send.reset_abort();
                         p2p_recv.stop_abort();
-                        if !exposed_output && retryable { retry_outer = true; break; }
-                        if exposed_output {
-                            emit_interrupted(&ctx.events_tx, &job_id, &attempt_id, last_seq + 1,
-                                &format!("worker failed after streaming started ({code}): {message}")).await;
+                        if !exposed_output && !replay.overflowed && retryable { retry_outer = true; break; }
+                        if exposed_output || (retryable && replay.overflowed) {
+                            ctx.rendezvous_guard.revoke_now();
+                            let detail = if exposed_output {
+                                format!("worker failed after streaming started ({code}): {message}")
+                            } else {
+                                format!("worker failed after input exceeded replay budget ({code}): {message}")
+                            };
+                            emit_interrupted(&ctx.events_tx, &job_id, &attempt_id, last_seq + 1, &detail).await;
                             return;
                         }
                         p2p_done = true;
@@ -441,9 +467,14 @@ async fn drive_direct_stream(mut ctx: DriverCtx) {
                     Ok(None) | Err(_) => {
                         p2p_send.reset_abort();
                         p2p_recv.stop_abort();
-                        if exposed_output {
-                            emit_interrupted(&ctx.events_tx, &job_id, &attempt_id, last_seq + 1,
-                                "P2P worker disconnected before StreamDone after output was exposed").await;
+                        if exposed_output || replay.overflowed {
+                            ctx.rendezvous_guard.revoke_now();
+                            let msg = if exposed_output {
+                                "P2P worker disconnected before StreamDone after output was exposed"
+                            } else {
+                                "P2P worker disconnected after input exceeded replay budget; cannot retry without truncated input"
+                            };
+                            emit_interrupted(&ctx.events_tx, &job_id, &attempt_id, last_seq + 1, msg).await;
                             return;
                         }
                         retry_outer = true;

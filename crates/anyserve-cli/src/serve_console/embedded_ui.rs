@@ -27,9 +27,11 @@ pub(crate) async fn fallback_handler(request: Request<Body>) -> Response {
 }
 
 fn is_control_plane_path(path: &str) -> bool {
-    ["/healthz", "/readyz", "/metrics", "/api", "/rpc", "/ws"]
-        .into_iter()
-        .any(|p| path == p || path.strip_prefix(p).is_some_and(|r| r.starts_with('/')))
+    [
+        "/healthz", "/readyz", "/leaderz", "/metrics", "/api", "/rpc", "/ws", "/p2p",
+    ]
+    .into_iter()
+    .any(|p| path == p || path.strip_prefix(p).is_some_and(|r| r.starts_with('/')))
 }
 
 fn asset_response(asset: &EmbeddedAsset, head_only: bool) -> Response {
@@ -151,7 +153,11 @@ mod tests {
             "/ws/v2",
             "/healthz/",
             "/readyz",
+            "/leaderz",
             "/metrics/",
+            "/p2p",
+            "/p2p/ping",
+            "/p2p/relay",
             "/assets/missing.js",
             "/assets/../index.html",
         ] {

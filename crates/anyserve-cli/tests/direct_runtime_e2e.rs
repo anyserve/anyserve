@@ -515,3 +515,171 @@ async fn full_duplex_p2p_streaming_and_receipt_telemetry() {
         .close()
         .await;
 }
+
+#[tokio::test]
+async fn direct_stream_pre_attach_over_replay_budget_preserves_bytes_and_forbids_truncated_retry() {
+    let server = start_runtime(RuntimeConfig::default()).await;
+
+    // Part A: stream > replay_budget (1 MiB floor) BEFORE any worker connects; 100% of bytes must arrive.
+    let mut c_cfg = direct_cfg();
+    c_cfg.inline_fallback_limit_bytes = 1024 * 1024;
+    let mut client = ExecutionClient::connect(&server.url)
+        .await
+        .unwrap()
+        .with_direct(c_cfg);
+
+    let mut inv = client
+        .invoke_stream_direct(make_spec("p2p.bigpre", None, 0))
+        .await
+        .unwrap();
+    let chunk1 = Bytes::from(vec![0xA1u8; 768 * 1024]);
+    let chunk2 = Bytes::from(vec![0xB2u8; 768 * 1024]);
+    let chunk3 = Bytes::from(vec![0xC3u8; 256 * 1024]);
+    let expected: Vec<u8> = [chunk1.as_ref(), chunk2.as_ref(), chunk3.as_ref()].concat();
+
+    let sender = inv.sender();
+    let (c1, c2, c3) = (chunk1.clone(), chunk2.clone(), chunk3.clone());
+    let send_task = tokio::spawn(async move {
+        sender.send(c1).await.unwrap();
+        sender.send(c2).await.unwrap();
+        sender.send(c3).await.unwrap();
+        sender.finish_input().await.unwrap();
+    });
+
+    // Give Phase A time to pull the first chunk past replay_budget and pause on backpressure.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let w_ep = DirectEndpoint::bind(direct_cfg()).await.unwrap();
+    let mut ws = DirectWorkerSession::connect(
+        &server.url,
+        None,
+        v2::Hello {
+            worker_id: "w-bigpre".into(),
+            interfaces: vec!["p2p.bigpre".into()],
+            max_concurrency: 2,
+            ..Default::default()
+        },
+        Arc::clone(&w_ep),
+    )
+    .await
+    .unwrap();
+    let limits = welcome_and_credit(&mut ws.session, 2).await;
+    let w_task = tokio::spawn(async move {
+        let assign = next_assign(&mut ws.session).await.unwrap();
+        let mut att = ws
+            .open_stream_attempt(
+                &assign,
+                &limits,
+                Duration::from_secs(5),
+                &DirectCancel::new(),
+            )
+            .await
+            .unwrap();
+        let mut got = Vec::new();
+        while let Some(chunk) = att.input_chunk().await.unwrap() {
+            got.extend_from_slice(&chunk.data);
+        }
+        att.frame(Bytes::from(got), HashMap::new(), false)
+            .await
+            .unwrap();
+        att.finish_succeeded(Vec::new()).await.unwrap();
+    });
+
+    let mut echoed = Vec::new();
+    while let Some(ev) = inv.message().await.unwrap() {
+        match ev.event {
+            Some(v2::execution_event::Event::Output(out)) if !out.progress => {
+                echoed.extend_from_slice(&out.data);
+            }
+            Some(v2::execution_event::Event::Finished(fin)) => {
+                assert_eq!(fin.state, v2::JobState::Succeeded as i32);
+                break;
+            }
+            _ => {}
+        }
+    }
+    send_task.await.unwrap();
+    w_task.await.unwrap();
+    assert_eq!(
+        echoed, expected,
+        "pre-attach >replay_budget bytes were lost"
+    );
+
+    // Part B: post-overflow retryable failure before exposed output must NOT retry with truncated input.
+    let opened_attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let opened_bg = Arc::clone(&opened_attempts);
+    let mut ws2 = DirectWorkerSession::connect(
+        &server.url,
+        None,
+        v2::Hello {
+            worker_id: "w-overflow-fail".into(),
+            interfaces: vec!["p2p.overflow.fail".into()],
+            max_concurrency: 2,
+            ..Default::default()
+        },
+        Arc::clone(&w_ep),
+    )
+    .await
+    .unwrap();
+    let limits2 = welcome_and_credit(&mut ws2.session, 4).await;
+    let w2_task = tokio::spawn(async move {
+        while let Some(assign) = next_assign(&mut ws2.session).await {
+            if let Ok(mut att) = ws2
+                .open_stream_attempt(
+                    &assign,
+                    &limits2,
+                    Duration::from_secs(2),
+                    &DirectCancel::new(),
+                )
+                .await
+            {
+                opened_bg.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                while let Ok(Some(_)) = att.input_chunk().await {}
+                let _ = att
+                    .finish_failed(v2::ErrorInfo {
+                        code: "retryable_worker_err".into(),
+                        message: "boom".into(),
+                        retryable: true,
+                    })
+                    .await;
+            }
+        }
+    });
+
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let mut spec = make_spec("p2p.overflow.fail", None, 0);
+    spec.policy = Some(v2::ExecutionPolicy {
+        max_attempts: 2,
+        ..Default::default()
+    });
+    let mut inv2 = client.invoke_stream_direct(spec).await.unwrap();
+    inv2.send(chunk1).await.unwrap();
+    inv2.send(chunk2).await.unwrap();
+    inv2.finish_input().await.unwrap();
+
+    let mut finished = None;
+    while let Some(ev) = inv2.message().await.unwrap() {
+        if let Some(v2::execution_event::Event::Finished(fin)) = ev.event {
+            finished = Some(fin);
+            break;
+        }
+    }
+    let fin = finished.expect("expected terminal interrupted finish after overflow");
+    assert_eq!(fin.state, v2::JobState::Failed as i32);
+    assert_eq!(
+        fin.error.as_ref().map(|e| e.code.as_str()),
+        Some(anyserve_client::ERROR_CODE_OUTPUT_INTERRUPTED)
+    );
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(
+        opened_attempts.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "must not allow attempt #2 with truncated input after replay buffer overflow"
+    );
+
+    w2_task.abort();
+    w_ep.close().await;
+    if let Some(ep) = client.direct_endpoint_if_initialized() {
+        ep.close().await;
+    }
+}

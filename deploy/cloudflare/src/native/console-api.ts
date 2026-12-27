@@ -125,18 +125,48 @@ const metaVal = (m: Record<string, string>, k: string) => (m[k]?.trim() ? m[k]! 
 const durFromMs = (ms: number | null) => (ms !== null && ms > 0 ? { secs: Math.floor(ms / 1000), nanos: (ms % 1000) * 1_000_000 } : null);
 const escProm = (v: string) => v.replace(/\\/g, "\\\\").replace(/\n/g, "\\n").replace(/"/g, '\\"');
 
+function redactDirectUri(uri: string): string {
+  if (!uri.startsWith("anyserve+iroh://")) return uri;
+  const rest = uri.slice("anyserve+iroh://".length);
+  const fragIdx = rest.indexOf("#");
+  const withoutFrag = fragIdx >= 0 ? rest.slice(0, fragIdx) : rest;
+  const frag = fragIdx >= 0 ? rest.slice(fragIdx) : "";
+  const queryIdx = withoutFrag.indexOf("?");
+  const authPath = queryIdx >= 0 ? withoutFrag.slice(0, queryIdx) : withoutFrag;
+  const query = queryIdx >= 0 ? withoutFrag.slice(queryIdx + 1) : null;
+  const slashIdx = authPath.indexOf("/");
+  const redactedPath = slashIdx >= 0 && slashIdx < authPath.length - 1 ? `${authPath.slice(0, slashIdx)}/[redacted]` : authPath;
+  const redactedQuery = query ? query.split("&").map((p) => (p.startsWith("addr=") ? "addr=[redacted]" : p)).join("&") : null;
+  return `anyserve+iroh://${redactedPath}${redactedQuery ? `?${redactedQuery}` : ""}${frag}`;
+}
+
+function redactMetadata(meta: Record<string, string>): Record<string, string> {
+  let needsRedaction = false;
+  for (const k in meta) {
+    if (meta[k]!.startsWith("anyserve+iroh://")) { needsRedaction = true; break; }
+  }
+  if (!needsRedaction) return meta;
+  const out: Record<string, string> = {};
+  for (const k in meta) {
+    const v = meta[k]!;
+    out[k] = v.startsWith("anyserve+iroh://") ? redactDirectUri(v) : v;
+  }
+  return out;
+}
+
 export function buildJobSummary(p: {
   jobId: string; namespace: string; state: JobStateName; durability: DurabilityName; interfaceName: string;
   createdAtMs: number; updatedAtMs: number; currentAttemptId: string | null; latestWorkerId: string | null;
   attemptCount: number; error: StoredErrorInfo | null; metadata: Record<string, string>;
 }): ConsoleJobSummaryData {
   const term = p.state === "succeeded" || p.state === "failed" || p.state === "cancelled";
+  const metadata = redactMetadata(p.metadata);
   return {
     job_id: p.jobId, namespace: p.namespace, state: p.state, durability: p.durability, interface_name: p.interfaceName,
-    source: metaVal(p.metadata, "source"), created_at_ms: p.createdAtMs, updated_at_ms: p.updatedAtMs,
+    source: metaVal(metadata, "source"), created_at_ms: p.createdAtMs, updated_at_ms: p.updatedAtMs,
     duration_ms: term ? Math.max(0, p.updatedAtMs - p.createdAtMs) : null,
     current_attempt_id: p.currentAttemptId, latest_worker_id: p.latestWorkerId, attempt_count: p.attemptCount,
-    last_error: p.error?.message ?? null, error_code: p.error?.code ?? null, error_retryable: p.error?.retryable ?? null, metadata: p.metadata,
+    last_error: p.error?.message ?? null, error_code: p.error?.code ?? null, error_retryable: p.error?.retryable ?? null, metadata,
   };
 }
 
@@ -357,9 +387,10 @@ async function dispatchRoute(req: Request, url: URL, path: string, method: strin
 }
 
 function formatObjectPreview(p: ObjectPreviewData) {
-  if (p.kind === "uri") return { kind: "uri" as const, size_bytes: null, uri: p.uri, content_type: metaVal(p.metadata, "content_type"), preview: null, truncated: false, metadata: p.metadata };
+  const metadata = redactMetadata(p.metadata);
+  if (p.kind === "uri") return { kind: "uri" as const, size_bytes: null, uri: p.uri ? redactDirectUri(p.uri) : p.uri, content_type: metaVal(metadata, "content_type"), preview: null, truncated: false, metadata };
   const size = p.sizeBytes ?? 0;
-  return { kind: "inline" as const, size_bytes: size, uri: null, content_type: metaVal(p.metadata, "content_type"), preview: formatInlinePreview(p.headBytes, PREVIEW_MAX_BYTES), truncated: size > PREVIEW_MAX_BYTES, metadata: p.metadata };
+  return { kind: "inline" as const, size_bytes: size, uri: null, content_type: metaVal(metadata, "content_type"), preview: formatInlinePreview(p.headBytes, PREVIEW_MAX_BYTES), truncated: size > PREVIEW_MAX_BYTES, metadata };
 }
 
 function formatJobDetailResponse(d: ConsoleJobDetailResult) {

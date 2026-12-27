@@ -567,6 +567,11 @@ impl ExecutionClient {
     }
 
     #[cfg(feature = "direct")]
+    pub fn direct_endpoint_if_initialized(&self) -> Option<Arc<crate::direct::DirectEndpoint>> {
+        self.direct.as_ref().and_then(|d| d.get_if_initialized())
+    }
+
+    #[cfg(feature = "direct")]
     async fn require_direct_endpoint(&self) -> Result<Arc<crate::direct::DirectEndpoint>, Status> {
         let lazy = self.direct.as_ref().ok_or_else(|| {
             Status::failed_precondition(

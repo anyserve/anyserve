@@ -236,13 +236,17 @@ QUIC (`anyserve/p2p-stream/1`).
     `iroh`'s Ed25519 TLS `EndpointHooks` cryptographically reject any peer outside
     the allowlist (both inbound and outbound), including the control-plane operator.
 - *Redaction, journal retention, & IP privacy*: Rust SDK logging/debug
-  formatting (`redact_direct_uri`) and the Console UI display layer
-  (`redactDirectUri` across `ObjectRefList` and `KeyValueGrid`) redact `<token>` and
-  `addr=` values (`anyserve+iroh://<endpoint-id>/[redacted]?relay=...&addr=[redacted]`).
-  Console redaction is **display-layer only** — raw `/api/jobs` responses still carry
-  the stored URI. Ephemeral `Invoke` URIs are never written to the durable journal.
-  Setting `advertise_direct_addrs = false` omits `addr=` IP candidates from generated
-  URIs (hole-punching and relay traversal still work via `relay=`).
+  formatting (`redact_direct_uri`), server-side Console HTTP APIs (`/api/jobs`,
+  `/api/analytics/jobs`, `/api/jobs/:id`, and `/api/jobs/:id/cancel` on both Rust
+  and Cloudflare Native DO), and the Console UI / DuckDB Explore layer
+  (`redactDirectUri` across `ObjectRefList`, `KeyValueGrid`, and Explore
+  `jobs`/`job_metadata` tables) redact `<token>` and `addr=` values on
+  `anyserve+iroh://` URIs
+  (`anyserve+iroh://<endpoint-id>/[redacted]?relay=...&addr=[redacted]`) while
+  leaving non-`anyserve+iroh://` URIs intact. Ephemeral `Invoke` URIs are never
+  written to the durable journal. Setting `advertise_direct_addrs = false` omits
+  `addr=` IP candidates from generated URIs (hole-punching and relay traversal
+  still work via `relay=`).
 - *Public n0 relay protection & fallback semantics*: n0's free public relay
   (`*.relay.n0.iroh.link`) is rate-limited (~0.12 MB/s measured). When a connection
   remains on a public n0 relay past `upgrade_window` (`1.5 s`), `open_with_direct` /

@@ -284,6 +284,82 @@ async fn console_auth_tenant_isolation_redaction_jobs_workers_metrics_and_settin
         .await;
     assert_eq!(cancelled["job"]["state"], "cancelled");
 
+    // 3b. Server-side redaction of anyserve+iroh:// URIs across /api/jobs, /api/analytics/jobs, /api/jobs/:id, and /cancel.
+    let raw_iroh = "anyserve+iroh://ep123node/secret_cap_tok?relay=https://r.example.com/p2p&addr=10.0.0.5:9999";
+    let expected_iroh =
+        "anyserve+iroh://ep123node/[redacted]?relay=https://r.example.com/p2p&addr=[redacted]";
+    let raw_s3 = "s3://bucket/path?sig=keepme";
+    let mut p2p_spec = spec("echo.v1");
+    p2p_spec
+        .metadata
+        .insert("anyserve.direct_stream_uri".into(), raw_iroh.into());
+    p2p_spec
+        .metadata
+        .insert("artifact_url".into(), raw_s3.into());
+    p2p_spec.inputs = vec![
+        Object::Uri {
+            uri: raw_iroh.into(),
+            metadata: BTreeMap::from([("ref".into(), raw_iroh.into())]),
+        },
+        Object::Uri {
+            uri: raw_s3.into(),
+            metadata: BTreeMap::new(),
+        },
+    ];
+    let p2p_job = submit_in(&rt, "tenant-a", p2p_spec).await;
+    let p2p_detail = c
+        .json(
+            Method::GET,
+            &format!("/api/jobs/{p2p_job}?namespace=tenant-a"),
+            Some("ta-tok"),
+        )
+        .await;
+    assert_eq!(
+        p2p_detail["job"]["metadata"]["anyserve.direct_stream_uri"],
+        expected_iroh
+    );
+    assert_eq!(p2p_detail["job"]["metadata"]["artifact_url"], raw_s3);
+    assert_eq!(p2p_detail["job"]["inputs"][0]["uri"], expected_iroh);
+    assert_eq!(
+        p2p_detail["job"]["inputs"][0]["metadata"]["ref"],
+        expected_iroh
+    );
+    assert_eq!(p2p_detail["job"]["inputs"][1]["uri"], raw_s3);
+    let analytics_path = format!(
+        "/api/analytics/jobs?namespace=tenant-a&source=retained&from_ms={}&to_ms={}&limit=10",
+        now.saturating_sub(60_000),
+        now + 60_000
+    );
+    for path in [
+        "/api/jobs?namespace=tenant-a&limit=10",
+        analytics_path.as_str(),
+    ] {
+        let body = c
+            .send(Method::GET, path, Some("ta-tok"))
+            .await
+            .text()
+            .await
+            .unwrap();
+        assert!(
+            body.contains(expected_iroh)
+                && body.contains(raw_s3)
+                && !body.contains("secret_cap_tok")
+                && !body.contains("10.0.0.5:9999"),
+            "redaction failed on {path}: {body}"
+        );
+    }
+    let p2p_cancelled = c
+        .json(
+            Method::POST,
+            &format!("/api/jobs/{p2p_job}/cancel?namespace=tenant-a"),
+            Some("ta-tok"),
+        )
+        .await;
+    assert_eq!(
+        p2p_cancelled["job"]["metadata"]["anyserve.direct_stream_uri"],
+        expected_iroh
+    );
+
     // 4. Workers + drain + forget via mounted WS transport.
     let ws_url = c.base.replace("http://", "ws://");
     let mut w = WorkerSession::connect(

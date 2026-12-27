@@ -59,6 +59,8 @@ pub async fn run_server_with_router(
         .map(|local| local.to_string())
         .unwrap_or(config.listen);
 
+    #[cfg(feature = "direct")]
+    let relay_for_shutdown = control_plane.p2p_relay.clone();
     let state = AppState {
         router,
         auth,
@@ -91,6 +93,10 @@ pub async fn run_server_with_router(
     serve(listener, handlers::router(state))
         .with_graceful_shutdown(async move {
             let _ = shutdown.changed().await;
+            #[cfg(feature = "direct")]
+            if let Some(relay) = relay_for_shutdown {
+                relay.shutdown().await;
+            }
         })
         .await
         .context("run console http server")

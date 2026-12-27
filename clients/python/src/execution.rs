@@ -100,6 +100,8 @@ pub struct ExecutionTransport {
     client: Client,
     #[pyo3(get)]
     direct_enabled: bool,
+    #[cfg(feature = "direct")]
+    owns_direct: bool,
 }
 
 impl ExecutionTransport {
@@ -160,6 +162,8 @@ impl ExecutionTransport {
         crate::direct::ensure_direct_not_requested(direct)?;
         #[cfg(feature = "direct")]
         let direct_enabled = direct_opt.is_some();
+        #[cfg(feature = "direct")]
+        let owns_direct = matches!(direct_opt, Some(DirectOption::Config(_)));
         #[cfg(not(feature = "direct"))]
         let direct_enabled = false;
 
@@ -183,6 +187,8 @@ impl ExecutionTransport {
                 runtime,
                 client,
                 direct_enabled,
+                #[cfg(feature = "direct")]
+                owns_direct,
             })
         })
     }
@@ -217,14 +223,11 @@ impl ExecutionTransport {
 
     fn close_direct(&self, py: Python<'_>) -> PyResult<()> {
         #[cfg(feature = "direct")]
-        if self.direct_enabled {
-            let client = self.client.clone();
+        if self.owns_direct
+            && let Some(ep) = self.client.direct_endpoint_if_initialized()
+        {
             py.detach(|| {
-                self.runtime.block_on(async {
-                    if let Ok(Some(ep)) = client.direct_endpoint().await {
-                        ep.close().await;
-                    }
-                });
+                self.runtime.block_on(ep.close());
             });
         }
         #[cfg(not(feature = "direct"))]

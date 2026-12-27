@@ -36,6 +36,16 @@ export function deriveEndpoint(controlPlane?: ControlPlaneSummary): string {
   return `${controlPlane?.grpc_tls_enabled ? "https" : "http"}://${resolveWildcardHost(controlPlane?.grpc_listen?.trim() || "127.0.0.1:50052", host)}`;
 }
 
+export function deriveP2pRelayUrl(controlPlane?: ControlPlaneSummary): string | null {
+  const explicit = controlPlane?.p2p_relay_url?.trim();
+  if (explicit) return explicit;
+  if (!controlPlane?.p2p_relay_enabled) return null;
+  const origin = typeof window !== "undefined" ? window.location.origin : "";
+  if (/^https?:\/\//i.test(origin)) return `${origin.replace(/\/+$/, "")}/p2p`;
+  const host = typeof window !== "undefined" && window.location.hostname ? window.location.hostname : "127.0.0.1";
+  return `http://${resolveWildcardHost(controlPlane.console_listen?.trim() || `${host}:3001`, host)}/p2p`;
+}
+
 const CopyableBlock = ({ title, code }: { title: string; code: string }) => (
   <div className="snippet-card">
     <div className="snippet-card__head"><span>{title}</span><CopyButton text={code} /></div>
@@ -59,7 +69,7 @@ export function ConnectWorkerModal({ open, controlPlane, onClose }: ConnectWorke
   const grpcDisabled = controlPlane?.grpc_enabled === false;
   const isWebSocket = grpcDisabled || endpoint.startsWith("wss://") || endpoint.startsWith("ws://");
   const authEnabled = Boolean(controlPlane?.auth_enabled);
-  const p2pRelayUrl = controlPlane?.p2p_relay_url?.trim() || (controlPlane?.p2p_relay_enabled ? "/p2p" : null);
+  const p2pRelayUrl = deriveP2pRelayUrl(controlPlane);
   const tokenLine = authEnabled ? 'export ANYSERVE_TOKEN="<worker-token>"\n' : "";
   const clientTokenLine = authEnabled ? 'export ANYSERVE_TOKEN="<client-token>"\n' : "";
   const pyDirect = p2pRelayUrl ? `    serve(echo, endpoint="${endpoint}", direct=DirectConfig(relay_url="${p2pRelayUrl}"))` : `    serve(echo, endpoint="${endpoint}")  # pass direct=True for iroh P2P`;

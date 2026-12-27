@@ -285,7 +285,7 @@ impl DirectEndpoint {
                             accept_bounded(
                                 conn,
                                 max_streams,
-                                STATUS_CONCURRENCY_LIMIT_EXCEEDED,
+                                Some(STATUS_CONCURRENCY_LIMIT_EXCEEDED),
                                 move |s, r| {
                                     let store = store.clone();
                                     async move { serve_object_stream(s, r, store, idle).await }
@@ -298,7 +298,7 @@ impl DirectEndpoint {
                             accept_bounded(
                                 conn,
                                 max_streams,
-                                super::stream::STREAM_STATUS_CONCURRENCY_LIMIT,
+                                Some(super::stream::STREAM_STATUS_CONCURRENCY_LIMIT),
                                 move |s, r| {
                                     let streams = streams.clone();
                                     async move {
@@ -309,15 +309,19 @@ impl DirectEndpoint {
                             .await;
                         }
                         DIRECT_PING_ALPN => {
-                            while let Ok((mut s, mut r)) = conn.accept_bi().await {
-                                tokio::spawn(async move {
+                            accept_bounded(
+                                conn,
+                                max_streams,
+                                None,
+                                move |mut s, mut r| async move {
                                     let mut n = [0u8; 8];
                                     if io_ok(r.read_exact(&mut n), idle).await {
                                         let _ = io_ok(s.write_all(&n), idle).await;
                                         let _ = s.finish();
                                     }
-                                });
-                            }
+                                },
+                            )
+                            .await;
                         }
                         _ => conn.close(0u32.into(), b"unknown_alpn"),
                     }
@@ -583,20 +587,23 @@ impl DirectEndpoint {
                         total_len.or(expected_size),
                         cancel,
                     )
-                    .await?;
+                    .await
+                    .map_err(SegmentReadError::Peer)?;
                 total_len = Some(total);
                 sink.read_segment(&mut recv, &mut received, total, &mut hasher, idle, cancel)
                     .await?;
                 let mut extra = [0u8; 1];
-                if let Some(n) = io_checked(recv.read(&mut extra), idle, cancel).await?
+                if let Some(n) = io_checked(recv.read(&mut extra), idle, cancel)
+                    .await
+                    .map_err(SegmentReadError::Peer)?
                     && n > 0
                 {
-                    return Err(DirectError::SizeMismatch {
+                    return Err(SegmentReadError::Peer(DirectError::SizeMismatch {
                         expected: total,
                         actual: total.saturating_add(n as u64),
-                    });
+                    }));
                 }
-                Ok::<u64, DirectError>(total)
+                Ok::<u64, SegmentReadError>(total)
             }
             .await;
 
@@ -621,14 +628,14 @@ impl DirectEndpoint {
                         sha256: sha,
                     });
                 }
-                Err(DirectError::Protocol(_) | DirectError::IdleTimeout)
-                    if attempt == 0 && received > 0 && total_len.is_some_and(|t| received < t) =>
-                {
+                Err(SegmentReadError::Peer(
+                    DirectError::Protocol(_) | DirectError::IdleTimeout,
+                )) if attempt == 0 && received > 0 && total_len.is_some_and(|t| received < t) => {
                     let _ = send.reset(CANCEL_VARINT_CODE.into());
                     let _ = recv.stop(CANCEL_VARINT_CODE.into());
                     self.pool.remove((addr.id, DIRECT_ALPN));
                 }
-                Err(err) => {
+                Err(SegmentReadError::Peer(err) | SegmentReadError::LocalSink(err)) => {
                     let _ = send.reset(CANCEL_VARINT_CODE.into());
                     let _ = recv.stop(CANCEL_VARINT_CODE.into());
                     return Err(err);
@@ -823,6 +830,11 @@ impl Drop for DirectEndpoint {
     }
 }
 
+enum SegmentReadError {
+    Peer(DirectError),
+    LocalSink(DirectError),
+}
+
 enum FetchSink<'a, W: AsyncWrite + Unpin> {
     Vec(&'a mut Vec<u8>),
     Writer(&'a mut W),
@@ -837,7 +849,7 @@ impl<W: AsyncWrite + Unpin> FetchSink<'_, W> {
         hasher: &mut Sha256,
         idle: Duration,
         cancel: &DirectCancel,
-    ) -> Result<(), DirectError> {
+    ) -> Result<(), SegmentReadError> {
         match self {
             Self::Vec(out) => {
                 let target = total as usize;
@@ -856,14 +868,14 @@ impl<W: AsyncWrite + Unpin> FetchSink<'_, W> {
                         }
                         Ok(None) => {
                             out.truncate(pos);
-                            return Err(DirectError::SizeMismatch {
+                            return Err(SegmentReadError::Peer(DirectError::SizeMismatch {
                                 expected: total,
                                 actual: pos as u64,
-                            });
+                            }));
                         }
                         Err(err) => {
                             out.truncate(pos);
-                            return Err(err);
+                            return Err(SegmentReadError::Peer(err));
                         }
                     }
                 }
@@ -874,25 +886,29 @@ impl<W: AsyncWrite + Unpin> FetchSink<'_, W> {
                 let mut buf = vec![0u8; CHUNK_BYTES.min(remaining.max(1) as usize)];
                 while remaining > 0 {
                     let want = (remaining as usize).min(buf.len());
-                    let Some(n) = io_checked(recv.read(&mut buf[..want]), idle, cancel).await?
+                    let Some(n) = io_checked(recv.read(&mut buf[..want]), idle, cancel)
+                        .await
+                        .map_err(SegmentReadError::Peer)?
                     else {
-                        return Err(DirectError::SizeMismatch {
+                        return Err(SegmentReadError::Peer(DirectError::SizeMismatch {
                             expected: total,
                             actual: *received,
-                        });
+                        }));
                     };
+                    writer.write_all(&buf[..n]).await.map_err(|e| {
+                        SegmentReadError::LocalSink(DirectError::Protocol(format!(
+                            "write direct object: {e}"
+                        )))
+                    })?;
                     hasher.update(&buf[..n]);
-                    writer
-                        .write_all(&buf[..n])
-                        .await
-                        .map_err(|e| DirectError::Protocol(format!("write direct object: {e}")))?;
                     *received = received.saturating_add(n as u64);
                     remaining -= n as u64;
                 }
-                writer
-                    .flush()
-                    .await
-                    .map_err(|e| DirectError::Protocol(format!("flush direct object: {e}")))?;
+                writer.flush().await.map_err(|e| {
+                    SegmentReadError::LocalSink(DirectError::Protocol(format!(
+                        "flush direct object: {e}"
+                    )))
+                })?;
                 Ok(())
             }
         }
@@ -980,8 +996,12 @@ async fn hash_file(path: &Path) -> Result<(u64, String), DirectError> {
     Ok((total, hex_lower(&hasher.finalize())))
 }
 
-async fn accept_bounded<F, Fut>(conn: Connection, max: usize, overflow_status: u8, handler: F)
-where
+async fn accept_bounded<F, Fut>(
+    conn: Connection,
+    max: usize,
+    overflow_status: Option<u8>,
+    handler: F,
+) where
     F: Fn(SendStream, RecvStream) -> Fut + Send + Sync + 'static,
     Fut: std::future::Future<Output = ()> + Send + 'static,
 {
@@ -989,7 +1009,11 @@ where
     let handler = Arc::new(handler);
     while let Ok((mut send, recv)) = conn.accept_bi().await {
         let Ok(permit) = sem.clone().try_acquire_owned() else {
-            send_status_and_finish(&mut send, overflow_status).await;
+            if let Some(status) = overflow_status {
+                send_status_and_finish(&mut send, status).await;
+            } else {
+                let _ = send.reset(CANCEL_VARINT_CODE.into());
+            }
             continue;
         };
         let handler = Arc::clone(&handler);

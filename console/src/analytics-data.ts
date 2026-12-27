@@ -1,4 +1,5 @@
 import { Float64, Int32, Table, Utf8, makeData, makeVector, tableToIPC } from "apache-arrow";
+import { redactDirectUri } from "./format";
 import type { AnalyticsJob } from "./types";
 
 const utf8Encoder = new TextEncoder();
@@ -140,8 +141,20 @@ class Utf8ColumnBuilder {
 }
 
 const serializeMetadataJson = (meta: Record<string, string>): string => {
-  for (const _ in meta) return JSON.stringify(meta);
-  return "{}";
+  let hasAny = false;
+  let needsRedaction = false;
+  for (const key in meta) {
+    hasAny = true;
+    if (meta[key]!.startsWith("anyserve+iroh://")) needsRedaction = true;
+  }
+  if (!hasAny) return "{}";
+  if (!needsRedaction) return JSON.stringify(meta);
+  const redacted: Record<string, string> = {};
+  for (const key in meta) {
+    const val = meta[key]!;
+    redacted[key] = val.startsWith("anyserve+iroh://") ? redactDirectUri(val) : val;
+  }
+  return JSON.stringify(redacted);
 };
 
 export const MAX_DATA_BYTES = 32 * 1024 * 1024;
@@ -254,10 +267,11 @@ export function metadataToIPC(jobs: AnalyticsJob[]): Uint8Array | null {
     const job = jobs[i]!;
     const ns = job.namespace ?? "default";
     for (const key in job.metadata) {
+      const val = job.metadata[key]!;
       jobId.append(job.job_id);
       namespace.append(ns);
       keyCol.append(key);
-      valueCol.append(job.metadata[key]!);
+      valueCol.append(val.startsWith("anyserve+iroh://") ? redactDirectUri(val) : val);
     }
   }
   return tableToIPC(new Table({ job_id: jobId.finish(), namespace: namespace.finish(), key: keyCol.finish(), value: valueCol.finish() }), "stream");

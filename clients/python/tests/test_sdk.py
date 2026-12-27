@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import signal
+import socket
 import tempfile
 import threading
 import time
@@ -663,6 +664,25 @@ class SDKUnitTests(unittest.TestCase):
                 self.assertEqual(st["endpoint_id"], id2)
                 rep = cli.ping_peer(srv.endpoint_id, addrs=st["direct_addrs"], timeout_secs=5.0)
                 self.assertEqual((rep["peer_id"], rep["path"]), (srv.endpoint_id, "direct"))
+
+                # Closing ExecutionClient with a shared DirectEndpoint must NOT close the shared endpoint,
+                # and closing an unused direct=DirectConfig client must NOT bind/initialize a lazy endpoint.
+                with socket.socket() as sock:
+                    sock.bind(("127.0.0.1", 0))
+                    sock.listen(4)
+                    ws_url = f"ws://127.0.0.1:{sock.getsockname()[1]}"
+                    with ExecutionClient(ws_url, direct=srv):
+                        pass
+                    rep_after = cli.ping_peer(srv.endpoint_id, addrs=st["direct_addrs"], timeout_secs=5.0)
+                    self.assertEqual((rep_after["peer_id"], rep_after["path"]), (srv.endpoint_id, "direct"))
+
+                    unused_key = Path(tmp) / "unused-lazy.key"
+                    with ExecutionClient(
+                        ws_url,
+                        direct=DirectConfig(disable_relays=True, bind_addr="127.0.0.1:0", secret_key_path=unused_key),
+                    ):
+                        pass
+                    self.assertFalse(unused_key.exists())
 
         for bad_cfg in ({"bad_field": 1}, {"allowed_peers": ["invalid"]}, {"bind_addr": "bad"}):
             with self.assertRaises(ValueError):

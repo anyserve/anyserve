@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -313,11 +314,11 @@ struct InlinePreviewSummary<'a> {
 struct ObjectRefSummary<'a> {
     kind: &'static str,
     size_bytes: Option<usize>,
-    uri: Option<&'a str>,
+    uri: Option<Cow<'a, str>>,
     content_type: Option<&'a str>,
     preview: Option<String>,
     truncated: bool,
-    metadata: &'a Metadata,
+    metadata: Cow<'a, Metadata>,
 }
 
 #[derive(Serialize)]
@@ -460,7 +461,12 @@ pub(crate) fn worker_rollup(w: WorkerStats) -> WorkerRollup {
     }
 }
 
-pub(crate) fn job_summary(job: JobView) -> JobSummary {
+pub(crate) fn job_summary(mut job: JobView) -> JobSummary {
+    for value in job.metadata.values_mut() {
+        if anyserve_client::is_direct_uri(value) {
+            *value = anyserve_client::redact_direct_uri(value);
+        }
+    }
     let duration_ms = job
         .state
         .is_terminal()
@@ -664,6 +670,24 @@ fn event_summary(ev: &ExecutionEvent) -> JobEventSummary<'_> {
     }
 }
 
+fn redact_metadata(meta: &Metadata) -> Cow<'_, Metadata> {
+    if !meta.values().any(|v| anyserve_client::is_direct_uri(v)) {
+        return Cow::Borrowed(meta);
+    }
+    Cow::Owned(
+        meta.iter()
+            .map(|(k, v)| {
+                let val = if anyserve_client::is_direct_uri(v) {
+                    anyserve_client::redact_direct_uri(v)
+                } else {
+                    v.clone()
+                };
+                (k.clone(), val)
+            })
+            .collect(),
+    )
+}
+
 fn object_ref_summary(value: &Object) -> ObjectRefSummary<'_> {
     match value {
         Object::Inline { data, metadata } => ObjectRefSummary {
@@ -673,16 +697,20 @@ fn object_ref_summary(value: &Object) -> ObjectRefSummary<'_> {
             content_type: metadata_str(metadata, "content_type"),
             preview: inline_preview(data),
             truncated: data.len() > PREVIEW_LIMIT,
-            metadata,
+            metadata: redact_metadata(metadata),
         },
         Object::Uri { uri, metadata } => ObjectRefSummary {
             kind: "uri",
             size_bytes: None,
-            uri: Some(uri.as_str()),
+            uri: Some(if anyserve_client::is_direct_uri(uri) {
+                Cow::Owned(anyserve_client::redact_direct_uri(uri))
+            } else {
+                Cow::Borrowed(uri.as_str())
+            }),
             content_type: metadata_str(metadata, "content_type"),
             preview: None,
             truncated: false,
-            metadata,
+            metadata: redact_metadata(metadata),
         },
     }
 }

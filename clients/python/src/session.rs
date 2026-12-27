@@ -660,6 +660,17 @@ impl WorkerAttempt {
         Ok(f(&lock(&self.inner, "worker attempt")?.0))
     }
 
+    fn read_inner_py<T: Send>(
+        &self,
+        py: Python<'_>,
+        f: impl FnOnce(&AttemptInner) -> T + Send,
+    ) -> PyResult<T> {
+        if let Ok(guard) = self.inner.try_lock() {
+            return Ok(f(&guard.0));
+        }
+        py.detach(|| self.read_inner(f))
+    }
+
     fn finish(
         &self,
         py: Python<'_>,
@@ -708,20 +719,20 @@ impl WorkerAttempt {
         *self.cancelled.borrow()
     }
     #[getter]
-    fn is_p2p(&self) -> PyResult<bool> {
-        self.read_inner(AttemptInner::is_p2p)
+    fn is_p2p(&self, py: Python<'_>) -> PyResult<bool> {
+        self.read_inner_py(py, AttemptInner::is_p2p)
     }
     #[getter]
-    fn direct_path(&self) -> PyResult<Option<&'static str>> {
-        self.read_inner(AttemptInner::direct_path)
+    fn direct_path(&self, py: Python<'_>) -> PyResult<Option<&'static str>> {
+        self.read_inner_py(py, AttemptInner::direct_path)
     }
     #[getter]
-    fn p2p_bytes_in(&self) -> PyResult<u64> {
-        self.read_inner(AttemptInner::p2p_bytes_in)
+    fn p2p_bytes_in(&self, py: Python<'_>) -> PyResult<u64> {
+        self.read_inner_py(py, AttemptInner::p2p_bytes_in)
     }
     #[getter]
-    fn p2p_bytes_out(&self) -> PyResult<u64> {
-        self.read_inner(AttemptInner::p2p_bytes_out)
+    fn p2p_bytes_out(&self, py: Python<'_>) -> PyResult<u64> {
+        self.read_inner_py(py, AttemptInner::p2p_bytes_out)
     }
     #[getter]
     fn inputs(&self, py: Python<'_>) -> PyResult<Py<PyList>> {

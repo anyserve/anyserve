@@ -364,7 +364,12 @@ async function handleWebRtcAttempt(attemptWs: WebSocket, assign: pb.Assign, sign
 
     if (isP2p) {
       emit({ type: "rtc_send", leaseId, payload: { t: "done", handlerMs, p2pBytes: stats.bytes, frames: stats.frames } });
-      await Promise.race([ackPromise, new Promise<void>((res) => setTimeout(res, 30_000))]);
+      let ackTimer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await Promise.race([ackPromise, new Promise<void>((res) => { ackTimer = setTimeout(res, 30_000); })]);
+      } finally {
+        if (ackTimer !== undefined) clearTimeout(ackTimer);
+      }
     }
 
     const summary = isP2p
