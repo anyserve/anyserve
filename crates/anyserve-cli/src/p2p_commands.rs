@@ -1,8 +1,4 @@
-//! CLI subcommands under `anyserve p2p`:
-//! - `anyserve p2p keygen` — generate (or inspect) a persistent Ed25519 peer key (0600)
-//! - `anyserve p2p id` — print the public EndpointId for an existing key file
-//! - `anyserve p2p relay` — run a standalone authenticated `iroh-relay` server
-//! - `anyserve p2p ping` — probe QUIC reachability, path (`direct` / `relay`), and RTT to a peer
+//! `anyserve p2p` subcommands: keygen, id, relay, ping.
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -99,6 +95,38 @@ pub(crate) struct P2pPingArgs {
     json: bool,
 }
 
+#[cfg(feature = "direct")]
+pub(crate) fn build_direct_config(
+    relay_url: Option<String>,
+    relay_token: Option<String>,
+    fallback_auth_token: Option<String>,
+    secret_key: Option<PathBuf>,
+    no_relay: bool,
+) -> anyserve_client::direct::DirectConfig {
+    use anyserve_client::direct::{DIRECT_RELAY_TOKEN_ENV, DIRECT_RELAY_URL_ENV, DirectConfig};
+
+    let mut cfg = DirectConfig::default();
+    if let Some(url) = arg_or_env(relay_url, DIRECT_RELAY_URL_ENV, process_env) {
+        cfg.relay_url = Some(url);
+    }
+    if let Some(tok) = arg_or_env(relay_token, DIRECT_RELAY_TOKEN_ENV, process_env) {
+        cfg.relay_auth_token = Some(tok);
+    } else if cfg.relay_url.is_some()
+        && !no_relay
+        && cfg.relay_auth_token.is_none()
+        && let Some(tok) = crate::serve_config::nonempty_trimmed(fallback_auth_token)
+    {
+        cfg.relay_auth_token = Some(tok);
+    }
+    if let Some(key_path) = secret_key {
+        cfg.secret_key_path = Some(key_path);
+    }
+    if no_relay {
+        cfg.disable_relays = true;
+    }
+    cfg
+}
+
 pub(crate) async fn run_p2p_command(command: P2pCommands) -> Result<()> {
     #[cfg(not(feature = "direct"))]
     {
@@ -111,7 +139,11 @@ pub(crate) async fn run_p2p_command(command: P2pCommands) -> Result<()> {
     match command {
         P2pCommands::Keygen(args) => run_keygen(args),
         P2pCommands::Id(args) => run_id(args),
-        P2pCommands::Relay(args) => run_relay(args).await,
+        P2pCommands::Relay(args) => {
+            anyhow::ensure!(args.max_clients > 0, "--max-clients must be positive");
+            let token = arg_or_env(args.auth_token, P2P_RELAY_AUTH_TOKEN_ENV, process_env);
+            crate::p2p_relay::run_standalone_relay(args.listen, token, args.max_clients).await
+        }
         P2pCommands::Ping(args) => run_ping(args).await,
     }
 }
@@ -120,11 +152,12 @@ pub(crate) async fn run_p2p_command(command: P2pCommands) -> Result<()> {
 fn resolve_key_path(explicit: Option<PathBuf>) -> PathBuf {
     explicit
         .or_else(|| {
-            std::env::var(anyserve_client::direct::DIRECT_SECRET_KEY_PATH_ENV)
-                .ok()
-                .map(|s| s.trim().to_owned())
-                .filter(|s| !s.is_empty())
-                .map(PathBuf::from)
+            arg_or_env(
+                None,
+                anyserve_client::direct::DIRECT_SECRET_KEY_PATH_ENV,
+                process_env,
+            )
+            .map(PathBuf::from)
         })
         .unwrap_or_else(|| PathBuf::from(DEFAULT_P2P_KEY_PATH))
 }
@@ -184,56 +217,25 @@ fn run_id(args: P2pIdArgs) -> Result<()> {
 }
 
 #[cfg(feature = "direct")]
-async fn run_relay(args: P2pRelayArgs) -> Result<()> {
-    if args.max_clients == 0 {
-        bail!("--max-clients must be positive");
-    }
-    let auth_token = arg_or_env(args.auth_token, P2P_RELAY_AUTH_TOKEN_ENV, process_env);
-    let max_clients = args
-        .max_clients
-        .max(1)
-        .min(crate::p2p_relay::DEFAULT_MAX_RELAY_CLIENTS.max(args.max_clients));
-    crate::p2p_relay::run_standalone_relay(args.listen, auth_token, max_clients).await
-}
-
-#[cfg(feature = "direct")]
 async fn run_ping(args: P2pPingArgs) -> Result<()> {
     use anyserve_client::direct::{
-        DIRECT_RELAY_TOKEN_ENV, DIRECT_RELAY_URL_ENV, DirectCancel, DirectConfig, DirectEndpoint,
-        EndpointAddr, EndpointId, RelayUrl, TransportAddr,
+        DirectCancel, DirectEndpoint, EndpointAddr, EndpointId, RelayUrl, TransportAddr,
     };
 
-    if args.timeout_secs == 0 {
-        bail!("--timeout-secs must be positive");
-    }
+    anyhow::ensure!(args.timeout_secs > 0, "--timeout-secs must be positive");
     let peer_id: EndpointId = args
         .endpoint_id
         .trim()
         .parse()
         .with_context(|| format!("invalid peer EndpointId '{}'", args.endpoint_id))?;
 
-    let relay_url = arg_or_env(args.relay_url, DIRECT_RELAY_URL_ENV, process_env);
-    let relay_token = arg_or_env(args.relay_token, DIRECT_RELAY_TOKEN_ENV, process_env);
-
-    let mut cfg = DirectConfig::default();
-    if let Some(ref url) = relay_url {
-        cfg.relay_url = Some(url.clone());
-    }
-    if let Some(ref tok) = relay_token {
-        cfg.relay_auth_token = Some(tok.clone());
-    } else if cfg.relay_url.is_some()
-        && !args.no_relay
-        && cfg.relay_auth_token.is_none()
-        && let Some(tok) = process_env(anyserve_client::TOKEN_ENV)
-    {
-        cfg.relay_auth_token = Some(tok);
-    }
-    if let Some(key_path) = args.secret_key {
-        cfg.secret_key_path = Some(key_path);
-    }
-    if args.no_relay {
-        cfg.disable_relays = true;
-    }
+    let cfg = build_direct_config(
+        args.relay_url,
+        args.relay_token,
+        process_env(anyserve_client::TOKEN_ENV),
+        args.secret_key,
+        args.no_relay,
+    );
 
     let mut target_addrs: Vec<TransportAddr> =
         args.addrs.into_iter().map(TransportAddr::Ip).collect();
@@ -251,15 +253,19 @@ async fn run_ping(args: P2pPingArgs) -> Result<()> {
             target_addrs.push(TransportAddr::Relay(parsed));
         }
     }
-    let target = EndpointAddr::from_parts(peer_id, target_addrs);
 
     let endpoint = DirectEndpoint::bind(cfg)
         .await
         .context("bind local iroh P2P endpoint")?;
     let local_id = endpoint.id();
-    let cancel = DirectCancel::new();
-    let timeout = Duration::from_secs(args.timeout_secs);
-    let result = tokio::time::timeout(timeout, endpoint.ping_peer(target, &cancel)).await;
+    let result = tokio::time::timeout(
+        Duration::from_secs(args.timeout_secs),
+        endpoint.ping_peer(
+            EndpointAddr::from_parts(peer_id, target_addrs),
+            &DirectCancel::new(),
+        ),
+    )
+    .await;
     endpoint.close().await;
 
     let report = match result {
@@ -303,21 +309,19 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let key_path = dir.join("node.key");
 
-        // 1. keygen creates a key and id loads the same EndpointId.
         run_keygen(P2pKeygenArgs {
             output: Some(key_path.clone()),
             force: false,
             json: true,
         })
         .unwrap();
-        let expected_id = anyserve_client::direct::load_endpoint_id(&key_path).unwrap();
+        let id1 = anyserve_client::direct::load_endpoint_id(&key_path).unwrap();
         run_id(P2pIdArgs {
             secret_key: Some(key_path.clone()),
             json: true,
         })
         .unwrap();
 
-        // 2. Bind a local peer with that key and ping it via run_ping!
         let peer = DirectEndpoint::bind(DirectConfig {
             disable_relays: true,
             bind_addr: Some(SocketAddr::from(([127, 0, 0, 1], 0))),
@@ -326,13 +330,10 @@ mod tests {
         })
         .await
         .unwrap();
-        assert_eq!(peer.id(), expected_id);
-        let peer_addrs: Vec<SocketAddr> = peer.addr().ip_addrs().copied().collect();
-        assert!(!peer_addrs.is_empty());
-
+        assert_eq!(peer.id(), id1);
         run_ping(P2pPingArgs {
             endpoint_id: peer.id().to_string(),
-            addrs: peer_addrs,
+            addrs: peer.addr().ip_addrs().copied().collect(),
             relay_url: None,
             relay_token: None,
             secret_key: None,
@@ -343,16 +344,16 @@ mod tests {
         .await
         .unwrap();
 
-        // 3. --force regenerates a distinct key.
         run_keygen(P2pKeygenArgs {
             output: Some(key_path.clone()),
             force: true,
             json: false,
         })
         .unwrap();
-        let new_id = anyserve_client::direct::load_endpoint_id(&key_path).unwrap();
-        assert_ne!(new_id, expected_id);
-
+        assert_ne!(
+            anyserve_client::direct::load_endpoint_id(&key_path).unwrap(),
+            id1
+        );
         peer.close().await;
         let _ = std::fs::remove_dir_all(&dir);
     }

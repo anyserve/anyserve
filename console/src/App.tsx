@@ -1,22 +1,9 @@
 import { lazy, Suspense, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 
 import {
-  AuthenticationError,
-  AuthorizationError,
-  cancelJob,
-  clearConsoleToken,
-  createGuestSandbox,
-  drainWorker,
-  fetchGuestStatus,
-  fetchInfo,
-  forgetWorker,
-  getJob,
-  getJobs,
-  getOverview,
-  getWorkers,
-  hasConsoleToken,
-  safeHttpUrl,
-  setConsoleToken,
+  AuthenticationError, AuthorizationError, cancelJob, clearConsoleToken, createGuestSandbox,
+  drainWorker, fetchGuestStatus, fetchInfo, forgetWorker, getJob, getJobs, getOverview,
+  getWorkers, hasConsoleToken, safeHttpUrl, setConsoleToken,
 } from "./api";
 import {
   buildJobStats, buildUrlSearch, DEFAULT_TIME_FILTER, DETAIL_POLL_MS, HISTORY_STATES,
@@ -45,59 +32,27 @@ import { WorkersPane, type HealthFilter, type WorkerFilterSeed } from "./Workers
 const ExplorePane = lazy(() => import("./ExplorePane"));
 const THEME_KEY = "anyserve.console.theme";
 const POLL_KEY = "anyserve.console.poll";
+
 interface JobsPageState {
-  loadedKey: string | null;
-  page1: JobSummary[];
-  extra: JobSummary[];
-  page1Next: string | null;
-  extraNext: string | null;
-  total: number | null;
-  histogram: JobsHistogram | null;
-  loadingMore: boolean;
+  loadedKey: string | null; page1: JobSummary[]; extra: JobSummary[];
+  page1Next: string | null; extraNext: string | null; total: number | null;
+  histogram: JobsHistogram | null; loadingMore: boolean;
 }
-const EMPTY_JOBS: JobsPageState = {
-  loadedKey: null,
-  page1: [],
-  extra: [],
-  page1Next: null,
-  extraNext: null,
-  total: null,
-  histogram: null,
-  loadingMore: false,
-};
-const EMPTY_FILTERS = {
-  status: "all" as JobStatusFilter,
-  iface: "all",
-  ns: "all",
-  worker: "all",
-  q: "",
-};
+const EMPTY_JOBS: JobsPageState = { loadedKey: null, page1: [], extra: [], page1Next: null, extraNext: null, total: null, histogram: null, loadingMore: false };
+const EMPTY_FILTERS = { status: "all" as JobStatusFilter, iface: "all", ns: "all", worker: "all", q: "" };
 const EMPTY_SCOPE_SELECTION: Record<JobScope, string | null> = { all: null, queue: null, history: null };
 
-function readThemeMode(): ThemeMode {
+function readStored<T extends string>(key: string, allowed: readonly T[], fallback: T): T {
   try {
-    const s = localStorage.getItem(THEME_KEY);
-    if (s === "dark" || s === "light" || s === "system") return s;
+    const s = localStorage.getItem(key);
+    if (s && (allowed as readonly string[]).includes(s)) return s as T;
   } catch { /* ignore */ }
-  return "system";
+  return fallback;
 }
 
 function readSystemDark(): boolean {
-  try {
-    return typeof window !== "undefined" && typeof window.matchMedia === "function"
-      ? window.matchMedia("(prefers-color-scheme: dark)").matches
-      : false;
-  } catch {
-    return false;
-  }
-}
-
-function readPollPreset(): PollPreset {
-  try {
-    const s = localStorage.getItem(POLL_KEY);
-    if (s === "live" || s === "2s" || s === "5s" || s === "10s" || s === "paused") return s;
-  } catch { /* ignore */ }
-  return "live";
+  try { return typeof window !== "undefined" && typeof window.matchMedia === "function" && window.matchMedia("(prefers-color-scheme: dark)").matches; }
+  catch { return false; }
 }
 
 function consumeHashToken(): boolean {
@@ -109,33 +64,39 @@ function consumeHashToken(): boolean {
     setConsoleToken(raw);
     window.history.replaceState(null, "", `${window.location.pathname}${window.location.search}`);
     return true;
-  } catch {
-    return false;
+  } catch { return false; }
+}
+
+function summarizeWorkersResponse(cur: WorkersResponse | null, nextWorkers: WorkerSummary[], updateTotal: boolean): WorkersResponse | null {
+  if (!cur) return cur;
+  let online = 0, healthy = 0, draining = 0, disconnected = 0, offline = 0;
+  for (const w of nextWorkers) {
+    if (isOfflineWorker(w)) offline++;
+    else {
+      online++;
+      if (w.healthy) healthy++;
+      if (w.connected && w.draining) draining++;
+      if (!w.connected) disconnected++;
+    }
   }
+  return { ...cur, workers: nextWorkers, ...(updateTotal ? { total: online } : {}), healthy, draining, disconnected, offline };
 }
 
 export default function App() {
   const init = useMemo(() => parseUrlState(window.location.pathname, window.location.search), []);
   const [activeTab, setActiveTab] = useState<ConsoleTab>(init.tab);
   const [jobScope, setJobScope] = useState<JobScope>(init.jobScope);
-  const [themeMode, setThemeMode] = useState<ThemeMode>(readThemeMode);
+  const [themeMode, setThemeMode] = useState<ThemeMode>(() => readStored(THEME_KEY, ["system", "light", "dark"] as const, "system"));
   const [systemDark, setSystemDark] = useState<boolean>(readSystemDark);
   const theme: Theme = themeMode === "system" ? (systemDark ? "dark" : "light") : themeMode;
-  const [pollPreset, setPollPreset] = useState<PollPreset>(readPollPreset);
+  const [pollPreset, setPollPreset] = useState<PollPreset>(() => readStored(POLL_KEY, ["live", "2s", "5s", "10s", "paused"] as const, "live"));
 
   const [overview, setOverview] = useState<OverviewResponse | null>(null);
   const [workersResponse, setWorkersResponse] = useState<WorkersResponse | null>(null);
   const [workers, setWorkers] = useState<WorkerSummary[]>([]);
   const [knownWorkers, setKnownWorkers] = useState<string[]>(() => (init.worker !== "all" ? [init.worker] : []));
   const [jobsPage, setJobsPage] = useState<JobsPageState>(EMPTY_JOBS);
-
-  const [filters, setFilters] = useState({
-    status: init.status as JobStatusFilter,
-    iface: init.iface,
-    ns: init.ns,
-    worker: init.worker,
-    q: init.q,
-  });
+  const [filters, setFilters] = useState({ status: init.status as JobStatusFilter, iface: init.iface, ns: init.ns, worker: init.worker, q: init.q });
   const [serverSearch, setServerSearch] = useState(() => init.q.trim());
   const [timeFilter, setTimeFilter] = useState<TimeFilterState>(init.time);
   const deferredSearch = useDeferredValue(filters.q);
@@ -143,7 +104,6 @@ export default function App() {
   const initialPinned = init.tab === "jobs" ? init.pinnedJobId : null;
   const [pinnedJobByScope, setPinnedJobByScope] = useState<Record<JobScope, string | null>>(() => scopeMap(init.jobScope, initialPinned));
   const [selectedJobByScope, setSelectedJobByScope] = useState<Record<JobScope, string | null>>(() => scopeMap(init.jobScope, initialPinned));
-
   const [selectedInterface, setSelectedInterface] = useState<string | null>(init.selectedInterface);
   const [selectedPoolKey, setSelectedPoolKey] = useState<string | null>(init.selectedPoolKey);
   const [poolFilterSeed, setPoolFilterSeed] = useState<PoolFilterSeed | null>(null);
@@ -180,21 +140,16 @@ export default function App() {
     try { localStorage.setItem(THEME_KEY, themeMode); } catch { /* ignore */ }
   }, [theme, themeMode]);
 
-  useEffect(() => {
-    try { localStorage.setItem(POLL_KEY, pollPreset); } catch { /* ignore */ }
-  }, [pollPreset]);
+  useEffect(() => { try { localStorage.setItem(POLL_KEY, pollPreset); } catch { /* ignore */ } }, [pollPreset]);
 
   useEffect(() => {
     const onPop = () => {
       const p = parseUrlState(window.location.pathname, window.location.search);
-      loadMoreAbort.current?.abort();
-      loadMoreAbort.current = null;
-      setJobsPage((cur) => (cur.extra.length === 0 && !cur.extraNext && !cur.loadingMore ? cur : { ...cur, extra: [], extraNext: null, loadingMore: false }));
-      setActiveTab(p.tab);
-      setJobScope(p.jobScope);
+      loadMoreAbort.current?.abort(); loadMoreAbort.current = null;
+      setJobsPage((cur) => (!cur.extra.length && !cur.extraNext && !cur.loadingMore ? cur : { ...cur, extra: [], extraNext: null, loadingMore: false }));
+      setActiveTab(p.tab); setJobScope(p.jobScope);
       setFilters({ status: p.status, iface: p.iface, ns: p.ns, worker: p.worker, q: p.q });
-      setServerSearch(p.q.trim());
-      setTimeFilter(p.time);
+      setServerSearch(p.q.trim()); setTimeFilter(p.time);
       if (p.pinnedJobId) {
         setPinnedJobByScope((c) => ({ ...c, [p.jobScope]: p.pinnedJobId }));
         setSelectedJobByScope((c) => ({ ...c, [p.jobScope]: p.pinnedJobId }));
@@ -208,42 +163,22 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    const search = buildUrlSearch({
-      tab: activeTab,
-      status: filters.status,
-      iface: filters.iface,
-      ns: filters.ns,
-      worker: filters.worker,
-      q: filters.q,
-      time: timeFilter,
-      pinnedJobId: pinnedJobByScope[jobScope],
-      selectedInterface,
-      selectedPoolKey,
-      selectedWorkerId,
-    });
+    const search = buildUrlSearch({ tab: activeTab, status: filters.status, iface: filters.iface, ns: filters.ns, worker: filters.worker, q: filters.q, time: timeFilter, pinnedJobId: pinnedJobByScope[jobScope], selectedInterface, selectedPoolKey, selectedWorkerId });
     const target = `${routePath(activeTab, jobScope)}${search}`;
-    const current = `${window.location.pathname}${window.location.search}`;
-    if (current !== target) window.history.replaceState(null, "", target);
+    if (`${window.location.pathname}${window.location.search}` !== target) window.history.replaceState(null, "", target);
   }, [activeTab, jobScope, filters, timeFilter, pinnedJobByScope, selectedInterface, selectedPoolKey, selectedWorkerId]);
 
   useEffect(() => () => loadMoreAbort.current?.abort(), []);
 
   useEffect(() => {
-    const controller = new AbortController();
-    void fetchInfo(controller.signal)
-      .then((next) => {
-        if (!controller.signal.aborted && next) setInfo(next);
-      })
-      .catch(() => {});
-    return () => controller.abort();
+    const ctrl = new AbortController();
+    void fetchInfo(ctrl.signal).then((next) => { if (!ctrl.signal.aborted && next) setInfo(next); }).catch(() => {});
+    return () => ctrl.abort();
   }, []);
 
   useEffect(() => {
     const trimmed = filters.q.trim();
-    if (trimmed === "") {
-      setServerSearch("");
-      return undefined;
-    }
+    if (!trimmed) { setServerSearch(""); return; }
     const timer = window.setTimeout(() => setServerSearch(trimmed), 150);
     return () => window.clearTimeout(timer);
   }, [filters.q]);
@@ -255,73 +190,51 @@ export default function App() {
     });
   }, []);
 
-  const requireAuth = useCallback(() => {
-    authRequiredRef.current = true;
-    setAuthRequired(true);
-  }, []);
-
-  const clearErrorIfAuthed = useCallback(() => {
-    if (!authRequiredRef.current) setError(null);
-  }, []);
-
-  const handleError = useCallback((err: unknown) => {
-    setError(asErrorMessage(err));
-    if (err instanceof AuthenticationError) requireAuth();
-  }, [requireAuth]);
-
+  const requireAuth = useCallback(() => { authRequiredRef.current = true; setAuthRequired(true); }, []);
+  const clearErrorIfAuthed = useCallback(() => { if (!authRequiredRef.current) setError(null); }, []);
+  const handleError = useCallback((err: unknown) => { setError(asErrorMessage(err)); if (err instanceof AuthenticationError) requireAuth(); }, [requireAuth]);
   const handleOverviewError = useCallback((err: unknown) => {
     setError(asErrorMessage(err));
-    if (err instanceof AuthenticationError || err instanceof AuthorizationError) {
-      requireAuth();
-    }
+    if (err instanceof AuthenticationError || err instanceof AuthorizationError) requireAuth();
   }, [requireAuth]);
 
-  function resetExtraJobs() {
-    loadMoreAbort.current?.abort();
-    loadMoreAbort.current = null;
-    setJobsPage((p) => (p.extra.length === 0 && !p.extraNext && !p.loadingMore ? p : { ...p, extra: [], extraNext: null, loadingMore: false }));
-  }
+  const resetExtraJobs = () => {
+    loadMoreAbort.current?.abort(); loadMoreAbort.current = null;
+    setJobsPage((p) => (!p.extra.length && !p.extraNext && !p.loadingMore ? p : { ...p, extra: [], extraNext: null, loadingMore: false }));
+  };
+
+  const resetSessionData = useCallback(() => {
+    loadMoreAbort.current?.abort(); loadMoreAbort.current = null;
+    setOverview(null); setWorkers([]); setWorkersResponse(null); setKnownWorkers([]);
+    setFilters(EMPTY_FILTERS); setServerSearch("");
+    setSelectedJobByScope(EMPTY_SCOPE_SELECTION); setPinnedJobByScope(EMPTY_SCOPE_SELECTION);
+    setSelectedWorkerId(null); setJobsPage(EMPTY_JOBS); setJobDetail(null);
+  }, []);
 
   const polling = !authRequired;
   const activeSelectedJobId = activeTab === "jobs" ? selectedJobByScope[jobScope] : null;
   const effectiveStates: JobState[] = resolveEffectiveStates(jobScope, filters.status);
-  const timeKey =
-    timeFilter.preset === "custom"
-      ? `custom:${timeFilter.fromMs ?? ""}:${timeFilter.toMs ?? ""}`
-      : timeFilter.preset;
-  const timeWindowMs =
-    timeFilter.preset !== "all" && timeFilter.preset !== "custom"
-      ? TIME_PRESET_MS[timeFilter.preset]
-      : undefined;
-  const jobsApiFilters = useMemo(
-    () => ({
-      interface: filters.iface,
-      namespace: filters.ns,
-      worker: filters.worker,
-      ...(serverSearch ? { q: serverSearch } : {}),
-      ...(timeWindowMs != null ? { windowMs: timeWindowMs } : {}),
-      ...(timeFilter.preset === "custom" && timeFilter.fromMs != null ? { fromMs: timeFilter.fromMs } : {}),
-      ...(timeFilter.preset === "custom" && timeFilter.toMs != null ? { toMs: timeFilter.toMs } : {}),
-    }),
-    [filters.iface, filters.ns, filters.worker, serverSearch, timeWindowMs, timeFilter],
-  );
+  const timeKey = timeFilter.preset === "custom" ? `custom:${timeFilter.fromMs ?? ""}:${timeFilter.toMs ?? ""}` : timeFilter.preset;
+  const timeWindowMs = timeFilter.preset !== "all" && timeFilter.preset !== "custom" ? TIME_PRESET_MS[timeFilter.preset] : undefined;
+  const jobsApiFilters = useMemo(() => ({
+    interface: filters.iface, namespace: filters.ns, worker: filters.worker,
+    ...(serverSearch ? { q: serverSearch } : {}),
+    ...(timeWindowMs != null ? { windowMs: timeWindowMs } : {}),
+    ...(timeFilter.preset === "custom" && timeFilter.fromMs != null ? { fromMs: timeFilter.fromMs } : {}),
+    ...(timeFilter.preset === "custom" && timeFilter.toMs != null ? { toMs: timeFilter.toMs } : {}),
+  }), [filters.iface, filters.ns, filters.worker, serverSearch, timeWindowMs, timeFilter]);
   const jobsQueryKey = `${jobScope}|${filters.status}|${filters.iface}|${filters.ns}|${filters.worker}|${serverSearch}|${timeKey}`;
 
   const recommendedPollMs = overview?.control_plane?.recommended_poll_ms;
   const userPollMs = POLL_PRESET_MS[pollPreset];
-  const resolvePollMs = (defaultMs: number): number => {
-    if (userPollMs !== null) return userPollMs;
-    return recommendedPollMs == null ? defaultMs : recommendedPollMs <= 0 ? 0 : recommendedPollMs;
-  };
+  const resolvePollMs = (defaultMs: number) =>
+    userPollMs !== null ? userPollMs : recommendedPollMs == null ? defaultMs : recommendedPollMs <= 0 ? 0 : recommendedPollMs;
 
   usePollingEffect(
     getOverview,
     (next) => {
       setOverview(next);
-      if (next.scope && !next.scope.is_operator) {
-        const ns = next.scope.namespace;
-        setFilters((f) => (f.ns === ns ? f : { ...f, ns }));
-      }
+      if (next.scope && !next.scope.is_operator) setFilters((f) => (f.ns === next.scope!.namespace ? f : { ...f, ns: next.scope!.namespace }));
       setError(null);
     },
     handleOverviewError,
@@ -338,20 +251,9 @@ export default function App() {
       const nextHistogram = res.histogram ?? null;
       rememberWorkers(sorted.map((j) => j.latest_worker_id));
       setJobsPage((p) =>
-        p.loadedKey === jobsQueryKey &&
-        p.page1Next === res.next_page_token &&
-        p.total === nextTotal &&
-        sameHistogram(p.histogram, nextHistogram) &&
-        sameJobs(p.page1, sorted)
+        p.loadedKey === jobsQueryKey && p.page1Next === res.next_page_token && p.total === nextTotal && sameHistogram(p.histogram, nextHistogram) && sameJobs(p.page1, sorted)
           ? p
-          : {
-              ...p,
-              loadedKey: jobsQueryKey,
-              page1: sorted,
-              page1Next: res.next_page_token,
-              total: nextTotal,
-              histogram: nextHistogram,
-            },
+          : { ...p, loadedKey: jobsQueryKey, page1: sorted, page1Next: res.next_page_token, total: nextTotal, histogram: nextHistogram },
       );
       clearErrorIfAuthed();
     },
@@ -367,9 +269,7 @@ export default function App() {
       const sorted = sortWorkers(res.workers);
       rememberWorkers(sorted.map((w) => w.worker_id));
       setWorkersResponse((cur) =>
-        cur && cur.total === res.total && cur.healthy === res.healthy && cur.draining === res.draining && cur.disconnected === res.disconnected && sameWorkers(cur.workers, sorted)
-          ? cur
-          : res,
+        cur && cur.total === res.total && cur.healthy === res.healthy && cur.draining === res.draining && cur.disconnected === res.disconnected && sameWorkers(cur.workers, sorted) ? cur : res,
       );
       setWorkers((cur) => (sameWorkers(cur, sorted) ? cur : sorted));
       clearErrorIfAuthed();
@@ -388,8 +288,7 @@ export default function App() {
     return [...jobsPage.page1, ...jobsPage.extra].filter((j) => {
       const k = `${j.namespace ?? "default"}::${j.job_id}`;
       if (seen.has(k)) return false;
-      seen.add(k);
-      return true;
+      seen.add(k); return true;
     });
   }, [jobsPage.loadedKey, jobsPage.page1, jobsPage.extra]);
 
@@ -398,43 +297,19 @@ export default function App() {
     ns: toSelectOptions([...(overview?.pools?.map((p) => p.namespace) ?? []), ...workers.map((w) => w.namespace).filter(Boolean) as string[], ...loadedJobs.map((j) => j.namespace).filter(Boolean) as string[], ...(filters.ns !== "all" ? [filters.ns] : [])], "All namespaces"),
     worker: toSelectOptions([...knownWorkers, ...(filters.worker !== "all" ? [filters.worker] : [])], "All workers"),
   }), [overview, workers, knownWorkers, loadedJobs, filters.iface, filters.ns, filters.worker]);
-  const namespaceChoices = useMemo(
-    () => filterOptions.ns.filter((o) => o.value !== "all").map((o) => o.value),
-    [filterOptions.ns],
-  );
+  const namespaceChoices = useMemo(() => filterOptions.ns.filter((o) => o.value !== "all").map((o) => o.value), [filterOptions.ns]);
 
   const visibleJobs = useMemo(() => {
     const q = deferredSearch.trim().toLowerCase();
-    if (
-      !q &&
-      effectiveStates.length === 0 &&
-      filters.iface === "all" &&
-      filters.ns === "all" &&
-      filters.worker === "all"
-    ) {
-      return loadedJobs;
-    }
+    if (!q && !effectiveStates.length && filters.iface === "all" && filters.ns === "all" && filters.worker === "all") return loadedJobs;
     return loadedJobs.filter((j) => {
       if (effectiveStates.length > 0 && !effectiveStates.includes(j.state)) return false;
       if (filters.iface !== "all" && j.interface_name !== filters.iface) return false;
       if (filters.ns !== "all" && (j.namespace ?? "default") !== filters.ns) return false;
       if (filters.worker !== "all" && j.latest_worker_id !== filters.worker) return false;
       if (!q) return true;
-      if (
-        j.job_id.toLowerCase().includes(q) ||
-        j.interface_name.toLowerCase().includes(q) ||
-        (j.namespace != null && j.namespace.toLowerCase().includes(q)) ||
-        (j.source != null && j.source.toLowerCase().includes(q)) ||
-        (j.last_error != null && j.last_error.toLowerCase().includes(q)) ||
-        (j.error_code != null && j.error_code.toLowerCase().includes(q)) ||
-        (j.latest_worker_id != null && j.latest_worker_id.toLowerCase().includes(q))
-      ) {
-        return true;
-      }
-      const meta = j.metadata;
-      for (const k in meta) {
-        if (meta[k]!.toLowerCase().includes(q)) return true;
-      }
+      if (j.job_id.toLowerCase().includes(q) || j.interface_name.toLowerCase().includes(q) || j.namespace?.toLowerCase().includes(q) || j.source?.toLowerCase().includes(q) || j.last_error?.toLowerCase().includes(q) || j.error_code?.toLowerCase().includes(q) || j.latest_worker_id?.toLowerCase().includes(q)) return true;
+      for (const k in j.metadata) if (j.metadata[k]!.toLowerCase().includes(q)) return true;
       return false;
     });
   }, [loadedJobs, effectiveStates, filters.iface, filters.ns, filters.worker, deferredSearch]);
@@ -444,12 +319,7 @@ export default function App() {
   const activeJobKey = selectedJob ? `${selectedJob.namespace ?? "default"}::${selectedJob.job_id}` : activeSelectedJobId;
 
   useEffect(() => setJobDetail(null), [activeSelectedJobId]);
-  const selectedJobDetail =
-    jobDetail &&
-    jobDetail.job.job_id === activeSelectedJobId &&
-    (!selectedJob || (jobDetail.job.namespace ?? "default") === (selectedJob.namespace ?? "default"))
-      ? jobDetail
-      : null;
+  const selectedJobDetail = jobDetail && jobDetail.job.job_id === activeSelectedJobId && (!selectedJob || (jobDetail.job.namespace ?? "default") === (selectedJob.namespace ?? "default")) ? jobDetail : null;
 
   usePollingEffect(
     (signal) => getJob(activeSelectedJobId!, signal, activeSelectedNs),
@@ -470,22 +340,18 @@ export default function App() {
   async function handleLoadMoreJobs() {
     const cursor = jobsPage.extra.length > 0 ? jobsPage.extraNext : jobsPage.page1Next;
     if (!cursor || jobsPage.loadingMore) return;
-    const controller = new AbortController();
-    loadMoreAbort.current?.abort();
-    loadMoreAbort.current = controller;
+    const ctrl = new AbortController();
+    loadMoreAbort.current?.abort(); loadMoreAbort.current = ctrl;
     setJobsPage((p) => ({ ...p, loadingMore: true }));
     try {
-      const res = await getJobs(effectiveStates, 100, cursor, controller.signal, jobsApiFilters);
-      if (!controller.signal.aborted) {
+      const res = await getJobs(effectiveStates, 100, cursor, ctrl.signal, jobsApiFilters);
+      if (!ctrl.signal.aborted) {
         rememberWorkers(res.jobs.map((j) => j.latest_worker_id));
         setJobsPage((p) => ({ ...p, extra: [...p.extra, ...res.jobs], extraNext: res.next_page_token, total: res.total ?? p.total }));
       }
       setError(null);
-    } catch (err) {
-      if (!controller.signal.aborted) handleError(err);
-    } finally {
-      if (loadMoreAbort.current === controller) { loadMoreAbort.current = null; setJobsPage((p) => ({ ...p, loadingMore: false })); }
-    }
+    } catch (err) { if (!ctrl.signal.aborted) handleError(err); }
+    finally { if (loadMoreAbort.current === ctrl) { loadMoreAbort.current = null; setJobsPage((p) => ({ ...p, loadingMore: false })); } }
   }
 
   const handleCancel = useCallback(async (jobId: string, namespace?: string) => {
@@ -495,11 +361,9 @@ export default function App() {
       const res = ns ? await cancelJob(jobId, ns) : await cancelJob(jobId);
       const replace = (list: JobSummary[]) => list.map((j) => (j.job_id === res.job.job_id ? res.job : j));
       setJobsPage((p) => ({ ...p, page1: replace(p.page1), extra: replace(p.extra) }));
-      setJobDetail((cur) =>
-        cur && cur.job.job_id === res.job.job_id
-          ? { ...cur, job: { ...cur.job, state: res.job.state, updated_at_ms: res.job.updated_at_ms, last_error: res.job.last_error, error_code: res.job.error_code, error_retryable: res.job.error_retryable } }
-          : cur,
-      );
+      setJobDetail((cur) => cur && cur.job.job_id === res.job.job_id
+        ? { ...cur, job: { ...cur.job, state: res.job.state, updated_at_ms: res.job.updated_at_ms, last_error: res.job.last_error, error_code: res.job.error_code, error_retryable: res.job.error_retryable } }
+        : cur);
     } catch (err) { handleError(err); } finally { setIsCancelling(false); }
   }, [handleError]);
 
@@ -508,13 +372,13 @@ export default function App() {
     if (nextScope) {
       if (nextScope !== jobScope) resetExtraJobs();
       setJobScope(nextScope);
-      if (nextScope === "all") {
-        setFilters((f) => (f.status === "all" ? f : { ...f, status: "all" }));
-      } else if (nextScope === "queue") {
-        setFilters((f) => (f.status !== "all" && !QUEUE_STATES.includes(f.status) ? { ...f, status: "all" } : f));
-      } else if (nextScope === "history") {
-        setFilters((f) => (f.status !== "all" && !HISTORY_STATES.includes(f.status) ? { ...f, status: "all" } : f));
-      }
+      setFilters((f) => {
+        if (f.status === "all") return f;
+        if (nextScope === "all" || (nextScope === "queue" && !QUEUE_STATES.includes(f.status)) || (nextScope === "history" && !HISTORY_STATES.includes(f.status))) {
+          return { ...f, status: "all" };
+        }
+        return f;
+      });
     }
     setActiveTab(nextTab);
     const nextPath = routePath(nextTab, scope);
@@ -523,10 +387,7 @@ export default function App() {
 
   const handleStatusFilterChange = useCallback((nextStatus: JobStatusFilter) => {
     resetExtraJobs();
-    if (nextStatus !== "all") {
-      if (jobScope === "queue" && !QUEUE_STATES.includes(nextStatus)) setJobScope("all");
-      else if (jobScope === "history" && !HISTORY_STATES.includes(nextStatus)) setJobScope("all");
-    }
+    if (nextStatus !== "all" && ((jobScope === "queue" && !QUEUE_STATES.includes(nextStatus)) || (jobScope === "history" && !HISTORY_STATES.includes(nextStatus)))) setJobScope("all");
     setFilters((f) => ({ ...f, status: nextStatus }));
   }, [jobScope]);
 
@@ -534,115 +395,49 @@ export default function App() {
   const jumpToJobs = useCallback((opts: { scope?: JobScope; status?: JobStatusFilter; iface?: string; ns?: string; worker?: string; jobId?: string; q?: string }) => {
     const scope = opts.scope ?? "all";
     resetExtraJobs();
-    if (opts.jobId && !loadedJobs.some((j) => j.job_id === opts.jobId)) {
-      // Force a fresh /api/jobs load so the selection-fallback effect does not
-      // overwrite the newly requested jobId with a stale job from an earlier visit.
-      setJobsPage(EMPTY_JOBS);
-      setJobDetail(null);
-      setManualRefreshSeq((s) => s + 1);
-    }
+    if (opts.jobId && !loadedJobs.some((j) => j.job_id === opts.jobId)) { setJobsPage(EMPTY_JOBS); setJobDetail(null); setManualRefreshSeq((s) => s + 1); }
     if (opts.worker && opts.worker !== "all") rememberWorkers([opts.worker]);
     const nextQ = opts.q ?? "";
     setFilters({ status: opts.status ?? "all", iface: opts.iface ?? "all", ns: lockedTenantNs ?? opts.ns ?? "all", worker: opts.worker ?? "all", q: nextQ });
-    setServerSearch(nextQ.trim());
-    setTimeFilter(DEFAULT_TIME_FILTER);
+    setServerSearch(nextQ.trim()); setTimeFilter(DEFAULT_TIME_FILTER);
     setPinnedJobByScope((c) => ({ ...c, [scope]: opts.jobId ?? null }));
     if (opts.jobId) setSelectedJobByScope((c) => ({ ...c, [scope]: opts.jobId! }));
-    setJobScope(scope);
-    setActiveTab("jobs");
+    setJobScope(scope); setActiveTab("jobs");
     const nextPath = routePath("jobs", scope);
     if (window.location.pathname !== nextPath) window.history.pushState(null, "", nextPath);
   }, [rememberWorkers, lockedTenantNs, loadedJobs]);
 
-  const openInterface = useCallback((name: string) => {
-    setSelectedInterface(name);
-    navigateTo("interfaces");
-  }, [navigateTo]);
-
-  const openWorker = useCallback((workerId: string) => {
-    setSelectedWorkerId(workerId);
-    navigateTo("workers");
-  }, [navigateTo]);
-
-  const openWorkersHealth = useCallback((health: HealthFilter) => {
-    navSeedSeq.current += 1;
-    setWorkerFilterSeed({ health, seq: navSeedSeq.current });
-    navigateTo("workers");
-  }, [navigateTo]);
-
-  const openPoolKey = useCallback((key: string) => {
-    setSelectedPoolKey(key);
-    navigateTo("pools");
-  }, [navigateTo]);
-
+  const openInterface = useCallback((name: string) => { setSelectedInterface(name); navigateTo("interfaces"); }, [navigateTo]);
+  const openWorker = useCallback((workerId: string) => { setSelectedWorkerId(workerId); navigateTo("workers"); }, [navigateTo]);
+  const openWorkersHealth = useCallback((health: HealthFilter) => { setWorkerFilterSeed({ health, seq: ++navSeedSeq.current }); navigateTo("workers"); }, [navigateTo]);
+  const openPoolKey = useCallback((key: string) => { setSelectedPoolKey(key); navigateTo("pools"); }, [navigateTo]);
   const openPoolsByTarget = useCallback((opts: { ns?: string; iface?: string; pool?: string }) => {
-    const match = (overview?.pools ?? []).find(
-      (p) =>
-        (!opts.ns || p.namespace === opts.ns) &&
-        (!opts.iface || p.interface === opts.iface) &&
-        (opts.pool == null || formatPool(p.pool) === formatPool(opts.pool)),
-    );
-    if (match) {
-      setSelectedPoolKey(poolKey(match));
-      navSeedSeq.current += 1;
-      setPoolFilterSeed({ ns: match.namespace, iface: match.interface, seq: navSeedSeq.current });
-    } else {
-      navSeedSeq.current += 1;
-      setPoolFilterSeed({ ns: opts.ns, iface: opts.iface, seq: navSeedSeq.current });
-    }
+    const match = (overview?.pools ?? []).find((p) => (!opts.ns || p.namespace === opts.ns) && (!opts.iface || p.interface === opts.iface) && (opts.pool == null || formatPool(p.pool) === formatPool(opts.pool)));
+    if (match) setSelectedPoolKey(poolKey(match));
+    setPoolFilterSeed({ ns: match ? match.namespace : opts.ns, iface: match ? match.interface : opts.iface, seq: ++navSeedSeq.current });
     navigateTo("pools");
   }, [overview?.pools, navigateTo]);
-
   const filterJobNamespace = useCallback((ns: string) => {
-    if (activeTab === "jobs" && filters.ns === ns) {
-      openPoolsByTarget({ ns });
-    } else {
-      jumpToJobs({ ns, scope: activeTab === "jobs" ? jobScope : "all" });
-    }
+    if (activeTab === "jobs" && filters.ns === ns) openPoolsByTarget({ ns });
+    else jumpToJobs({ ns, scope: activeTab === "jobs" ? jobScope : "all" });
   }, [activeTab, filters.ns, jobScope, jumpToJobs, openPoolsByTarget]);
 
   const handleDisconnect = useCallback(() => {
     browserWorkerManager.stopAll();
-    loadMoreAbort.current?.abort();
-    loadMoreAbort.current = null;
-    clearConsoleToken();
-    setGuestWorkerToken(null);
-    setAuthenticated(false); setOverview(null); setWorkers([]); setWorkersResponse(null);
-    setKnownWorkers([]); setFilters(EMPTY_FILTERS); setServerSearch("");
-    setSelectedJobByScope(EMPTY_SCOPE_SELECTION); setPinnedJobByScope(EMPTY_SCOPE_SELECTION);
-    setSelectedWorkerId(null);
-    setJobsPage(EMPTY_JOBS); setJobDetail(null); setError(null); requireAuth();
-  }, [requireAuth]);
+    clearConsoleToken(); setGuestWorkerToken(null); setAuthenticated(false);
+    resetSessionData(); setError(null); requireAuth();
+  }, [resetSessionData, requireAuth]);
 
-  const browserWorkerSnap = useSyncExternalStore(
-    browserWorkerManager.subscribe,
-    browserWorkerManager.getSnapshot,
-    browserWorkerManager.getSnapshot,
-  );
-  const browserWorkersLive = Object.values(browserWorkerSnap.slots).filter(
-    (s) => s.status === "online" || s.status === "busy",
-  ).length;
+  const browserWorkerSnap = useSyncExternalStore(browserWorkerManager.subscribe, browserWorkerManager.getSnapshot, browserWorkerManager.getSnapshot);
+  const browserWorkersLive = Object.values(browserWorkerSnap.slots).filter((s) => s.status === "online" || s.status === "busy").length;
 
-  const handleTimeFilterChange = useCallback((next: TimeFilterState) => {
-    resetExtraJobs();
-    setTimeFilter(next);
-  }, []);
+  const handleTimeFilterChange = useCallback((next: TimeFilterState) => { resetExtraJobs(); setTimeFilter(next); }, []);
   const handleSelectJob = useCallback((id: string) => {
     setPinnedJobByScope((c) => (c[jobScope] === id ? c : { ...c, [jobScope]: id }));
     setSelectedJobByScope((c) => (c[jobScope] === id ? c : { ...c, [jobScope]: id }));
   }, [jobScope]);
-  const handleFilterTrace = useCallback(
-    (traceId: string) => jumpToJobs({ scope: "all", q: traceId }),
-    [jumpToJobs],
-  );
-  const handleToggleTheme = useCallback(
-    () =>
-      setThemeMode((c) => {
-        const current = c === "system" ? (systemDark ? "dark" : "light") : c;
-        return current === "dark" ? "light" : "dark";
-      }),
-    [systemDark],
-  );
+  const handleFilterTrace = useCallback((traceId: string) => jumpToJobs({ scope: "all", q: traceId }), [jumpToJobs]);
+  const handleToggleTheme = useCallback(() => setThemeMode((c) => ((c === "system" ? (systemDark ? "dark" : "light") : c) === "dark" ? "light" : "dark")), [systemDark]);
   const handleRefresh = useCallback(() => setManualRefreshSeq((s) => s + 1), []);
   const handleSelectTab = useCallback((tab: ConsoleTab) => navigateTo(tab), [navigateTo]);
 
@@ -651,78 +446,31 @@ export default function App() {
   const publicDemoNamespace = info?.public_demo_namespace ?? (isPublicDemo ? overview?.scope?.namespace ?? null : null);
 
   useEffect(() => {
-    if ((!authRequired && !isPublicDemo) || !loginAuthPortalUrl) {
-      setGuestStatus({ enabled: false, ttlSecs: 1800 });
-      return;
-    }
+    if ((!authRequired && !isPublicDemo) || !loginAuthPortalUrl) { setGuestStatus({ enabled: false, ttlSecs: 1800 }); return; }
     const ctrl = new AbortController();
-    void fetchGuestStatus(loginAuthPortalUrl, ctrl.signal).then((res) => {
-      if (!ctrl.signal.aborted) {
-        setGuestStatus({ enabled: res.guest_enabled, ttlSecs: res.guest_ttl_secs ?? 1800 });
-      }
-    });
+    void fetchGuestStatus(loginAuthPortalUrl, ctrl.signal).then((res) => { if (!ctrl.signal.aborted) setGuestStatus({ enabled: res.guest_enabled, ttlSecs: res.guest_ttl_secs ?? 1800 }); });
     return () => ctrl.abort();
   }, [authRequired, isPublicDemo, loginAuthPortalUrl]);
 
   const handleStartGuestDemo = useCallback(async () => {
     if (!loginAuthPortalUrl || guestStarting) return;
-    setGuestStarting(true);
-    setError(null);
+    setGuestStarting(true); setError(null);
     try {
       const sandbox = await createGuestSandbox(loginAuthPortalUrl);
-      loadMoreAbort.current?.abort();
-      loadMoreAbort.current = null;
-      setConsoleToken(sandbox.client_token);
-      setGuestWorkerToken(sandbox.worker_token);
-      setToken("");
-      setAuthenticated(true);
-      setOverview(null);
-      setWorkers([]);
-      setWorkersResponse(null);
-      setKnownWorkers([]);
-      setFilters(EMPTY_FILTERS);
-      setServerSearch("");
-      setSelectedJobByScope(EMPTY_SCOPE_SELECTION);
-      setPinnedJobByScope(EMPTY_SCOPE_SELECTION);
-      setSelectedWorkerId(null);
-      setJobsPage(EMPTY_JOBS);
-      setJobDetail(null);
-      authRequiredRef.current = false;
-      setAuthRequired(false);
-      setManualRefreshSeq((s) => s + 1);
+      setConsoleToken(sandbox.client_token); setGuestWorkerToken(sandbox.worker_token); setToken(""); setAuthenticated(true);
+      resetSessionData();
+      authRequiredRef.current = false; setAuthRequired(false); setManualRefreshSeq((s) => s + 1);
       setActiveTab("playground");
       const nextPath = routePath("playground", jobScope);
-      if (window.location.pathname !== nextPath) {
-        window.history.pushState(null, "", nextPath);
-      }
-    } catch (err) {
-      setError(asErrorMessage(err));
-    } finally {
-      setGuestStarting(false);
-    }
-  }, [loginAuthPortalUrl, guestStarting, jobScope]);
+      if (window.location.pathname !== nextPath) window.history.pushState(null, "", nextPath);
+    } catch (err) { setError(asErrorMessage(err)); } finally { setGuestStarting(false); }
+  }, [loginAuthPortalUrl, guestStarting, jobScope, resetSessionData]);
 
   const handleReturnToLiveDemo = useCallback(() => {
-    clearConsoleToken();
-    setGuestWorkerToken(null);
-    setToken("");
-    setAuthenticated(false);
-    setOverview(null);
-    setWorkers([]);
-    setWorkersResponse(null);
-    setKnownWorkers([]);
-    setFilters(EMPTY_FILTERS);
-    setServerSearch("");
-    setSelectedJobByScope(EMPTY_SCOPE_SELECTION);
-    setPinnedJobByScope(EMPTY_SCOPE_SELECTION);
-    setSelectedWorkerId(null);
-    setJobsPage(EMPTY_JOBS);
-    setJobDetail(null);
-    setError(null);
-    authRequiredRef.current = false;
-    setAuthRequired(false);
-    setManualRefreshSeq((s) => s + 1);
-  }, []);
+    clearConsoleToken(); setGuestWorkerToken(null); setToken(""); setAuthenticated(false);
+    resetSessionData(); setError(null);
+    authRequiredRef.current = false; setAuthRequired(false); setManualRefreshSeq((s) => s + 1);
+  }, [resetSessionData]);
 
   if (authRequired) {
     const guestMinutes = Math.max(1, Math.round(guestStatus.ttlSecs / 60));
@@ -732,33 +480,18 @@ export default function App() {
           <div className="auth__head"><h1>AnyServe Console</h1><p className="auth__sub">Authenticate with a client token to inspect the control plane.</p></div>
           {guestStatus.enabled ? (
             <div className="auth__guest">
-              <button
-                type="button"
-                className="auth__guest-btn"
-                disabled={guestStarting}
-                onClick={() => void handleStartGuestDemo()}
-              >
+              <button type="button" className="auth__guest-btn" disabled={guestStarting} onClick={() => void handleStartGuestDemo()}>
                 {guestStarting ? "Creating Guest Sandbox…" : `Try Live Demo (No Login · ${guestMinutes}m Sandbox)`}
               </button>
-              <p className="auth__guest-note">
-                Mints an isolated stateless <code>guest-*</code> namespace with ephemeral client + browser worker tokens.
-              </p>
+              <p className="auth__guest-note">Mints an isolated stateless <code>guest-*</code> namespace with ephemeral client + browser worker tokens.</p>
             </div>
           ) : null}
           <label htmlFor="client-token">Client token</label>
           <input id="client-token" type="password" autoComplete="off" value={token} onChange={(e) => setToken(e.target.value)} required />
           {error ? <p className="auth__error" role="alert">{error}</p> : null}
           <button type="submit">Connect</button>
-          {loginAuthPortalUrl ? (
-            <a className="button" href={loginAuthPortalUrl} style={{ marginTop: 8, textAlign: "center" }}>
-              Sign in with GitHub
-            </a>
-          ) : null}
-          {publicDemoNamespace ? (
-            <button type="button" className="auth__back-demo" onClick={handleReturnToLiveDemo}>
-              ← Watch Live Demo ({publicDemoNamespace})
-            </button>
-          ) : null}
+          {loginAuthPortalUrl ? <a className="button" href={loginAuthPortalUrl} style={{ marginTop: 8, textAlign: "center" }}>Sign in with GitHub</a> : null}
+          {publicDemoNamespace ? <button type="button" className="auth__back-demo" onClick={handleReturnToLiveDemo}>← Watch Live Demo ({publicDemoNamespace})</button> : null}
           <div className="auth__links">
             <a href={PROJECT_DOCS_URL} target="_blank" rel="noopener noreferrer">Docs</a>
             <span aria-hidden="true">·</span>
@@ -775,217 +508,91 @@ export default function App() {
 
   return (
     <div className="app-shell">
-      <Sidebar
-        activeTab={activeTab}
-        onSelectTab={handleSelectTab}
-        overview={overview}
-        browserWorkersLive={browserWorkersLive}
-        theme={theme}
-        themeMode={themeMode}
-        onToggleTheme={handleToggleTheme}
-        onRefresh={handleRefresh}
-        authenticated={authenticated}
-        authPortalUrl={authPortalUrl}
-        onDisconnect={handleDisconnect}
-      />
+      <Sidebar activeTab={activeTab} onSelectTab={handleSelectTab} overview={overview} browserWorkersLive={browserWorkersLive} theme={theme} themeMode={themeMode} onToggleTheme={handleToggleTheme} onRefresh={handleRefresh} authenticated={authenticated} authPortalUrl={authPortalUrl} onDisconnect={handleDisconnect} />
       <div className="workspace">
         {isPublicDemo ? (
           <div className="demo-banner" role="status">
             <div className="demo-banner__info">
               <span className="status-dot status-dot--ok demo-banner__dot" aria-hidden="true" />
               <span className="demo-banner__title">Live Demo</span>
-              <span className="demo-banner__meta">
-                Read-only · <code className="mono">{overview?.scope?.namespace}</code> fleet running continuously
-              </span>
+              <span className="demo-banner__meta">Read-only · <code className="mono">{overview?.scope?.namespace}</code> fleet running continuously</span>
             </div>
             <div className="demo-banner__actions">
               {guestStatus.enabled ? (
-                <button
-                  type="button"
-                  className="button button--primary button--sm"
-                  disabled={guestStarting}
-                  onClick={() => void handleStartGuestDemo()}
-                >
+                <button type="button" className="button button--primary button--sm" disabled={guestStarting} onClick={() => void handleStartGuestDemo()}>
                   {guestStarting ? "Creating Sandbox…" : `Open Interactive Sandbox (${guestMinutes}m)`}
                 </button>
               ) : null}
-              <button type="button" className="button button--sm" onClick={requireAuth}>
-                Sign in
-              </button>
+              <button type="button" className="button button--sm" onClick={requireAuth}>Sign in</button>
             </div>
           </div>
         ) : null}
         {error ? <div className="banner" role="alert">{error}</div> : null}
         <main className="layout">
           {activeTab === "overview" ? (
-            <OverviewPane
-              overview={overview}
-              onNavigate={handleSelectTab}
-              onOpenJobs={(scope, status) => (status ? jumpToJobs({ scope, status }) : navigateTo("jobs", scope))}
-              onOpenWorkersHealth={openWorkersHealth}
-              onOpenInterface={openInterface}
-              onOpenPool={openPoolKey}
-              onOpenPoolByTier={(iface, pool) => openPoolsByTarget({ iface, pool })}
-            />
+            <OverviewPane overview={overview} onNavigate={handleSelectTab} onOpenJobs={(scope, status) => (status ? jumpToJobs({ scope, status }) : navigateTo("jobs", scope))} onOpenWorkersHealth={openWorkersHealth} onOpenInterface={openInterface} onOpenPool={openPoolKey} onOpenPoolByTier={(iface, pool) => openPoolsByTarget({ iface, pool })} />
           ) : null}
           {activeTab === "jobs" ? (
             <JobsPane
               scope={jobScope} onScopeChange={(next) => navigateTo("jobs", next)} stats={jobStats} jobs={visibleJobs} totalLoaded={loadedJobs.length}
               totalMatching={jobsQueryMatches && filters.q.trim() === serverSearch ? jobsPage.total : null}
-              histogram={jobsPage.histogram}
-              histogramRefreshing={!jobsQueryMatches && jobsPage.loadedKey !== null}
-              timeFilter={timeFilter}
-              onTimeFilterChange={handleTimeFilterChange}
-              selectedJobId={selectedJob?.job_id ?? null}
-              onSelect={handleSelectJob}
+              histogram={jobsPage.histogram} histogramRefreshing={!jobsQueryMatches && jobsPage.loadedKey !== null}
+              timeFilter={timeFilter} onTimeFilterChange={handleTimeFilterChange}
+              selectedJobId={selectedJob?.job_id ?? null} onSelect={handleSelectJob}
               onOpenInterface={openInterface} onOpenWorker={openWorker} onFilterNamespace={filterJobNamespace}
               statusFilter={filters.status} onStatusFilterChange={handleStatusFilterChange}
               interfaceFilter={filters.iface} interfaceOptions={filterOptions.iface} onInterfaceFilterChange={(iface) => { resetExtraJobs(); setFilters((f) => ({ ...f, iface })); }}
               namespaceFilter={filters.ns} namespaceOptions={filterOptions.ns} namespaceLocked={Boolean(lockedTenantNs)} onNamespaceFilterChange={(ns) => { resetExtraJobs(); setFilters((f) => ({ ...f, ns })); }}
               workerFilter={filters.worker} workerOptions={filterOptions.worker} onWorkerFilterChange={(worker) => { resetExtraJobs(); setFilters((f) => ({ ...f, worker })); }}
               searchQuery={filters.q} onSearchQueryChange={(q) => { if (!q.trim()) { resetExtraJobs(); setServerSearch(""); } setFilters((f) => ({ ...f, q })); }}
-              onResetAllFilters={() => {
-                resetExtraJobs();
-                setFilters({ status: "all", iface: "all", ns: lockedTenantNs ?? "all", worker: "all", q: "" });
-                setServerSearch("");
-                setTimeFilter(DEFAULT_TIME_FILTER);
-                setPinnedJobByScope((c) => ({ ...c, [jobScope]: null }));
-              }}
+              onResetAllFilters={() => { resetExtraJobs(); setFilters({ status: "all", iface: "all", ns: lockedTenantNs ?? "all", worker: "all", q: "" }); setServerSearch(""); setTimeFilter(DEFAULT_TIME_FILTER); setPinnedJobByScope((c) => ({ ...c, [jobScope]: null })); }}
               hasMore={jobsQueryMatches && (jobsPage.extra.length > 0 ? jobsPage.extraNext : jobsPage.page1Next) != null} loadingMore={jobsPage.loadingMore} onLoadMore={() => void handleLoadMoreJobs()}
-              inspector={
-                <JobInspector
-                  detail={selectedJob ? selectedJobDetail : null}
-                  isCancelling={isCancelling}
-                  onCancel={isPublicDemo ? undefined : handleCancel}
-                  onOpenWorker={openWorker}
-                  onOpenInterface={openInterface}
-                  onFilterNamespace={filterJobNamespace}
-                  onFilterTrace={handleFilterTrace}
-                />
-              }
+              inspector={<JobInspector detail={selectedJob ? selectedJobDetail : null} isCancelling={isCancelling} onCancel={isPublicDemo ? undefined : handleCancel} onOpenWorker={openWorker} onOpenInterface={openInterface} onFilterNamespace={filterJobNamespace} onFilterTrace={handleFilterTrace} />}
             />
           ) : null}
           {activeTab === "interfaces" ? (
-            <InterfacesPane
-              interfaces={overview?.interfaces ?? []} pools={overview?.pools ?? []} workers={workers}
-              selectedInterface={selectedInterface} onSelectInterface={setSelectedInterface}
-              onViewJobs={(iface) => jumpToJobs({ iface })} onOpenPool={openPoolKey}
-              onOpenPoolByTier={(iface, pool) => openPoolsByTarget({ iface, pool })} onOpenWorker={openWorker}
-            />
+            <InterfacesPane interfaces={overview?.interfaces ?? []} pools={overview?.pools ?? []} workers={workers} selectedInterface={selectedInterface} onSelectInterface={setSelectedInterface} onViewJobs={(iface) => jumpToJobs({ iface })} onOpenPool={openPoolKey} onOpenPoolByTier={(iface, pool) => openPoolsByTarget({ iface, pool })} onOpenWorker={openWorker} />
           ) : null}
           {activeTab === "pools" ? (
-            <PoolsPane
-              pools={overview?.pools ?? []} interfaces={overview?.interfaces ?? []} workers={workers}
-              selectedPoolKey={selectedPoolKey} poolFilterSeed={poolFilterSeed} onSelectPool={setSelectedPoolKey}
-              onViewJobs={(iface, ns) => jumpToJobs({ iface, ns })} onOpenInterface={openInterface} onOpenWorker={openWorker}
-            />
+            <PoolsPane pools={overview?.pools ?? []} interfaces={overview?.interfaces ?? []} workers={workers} selectedPoolKey={selectedPoolKey} poolFilterSeed={poolFilterSeed} onSelectPool={setSelectedPoolKey} onViewJobs={(iface, ns) => jumpToJobs({ iface, ns })} onOpenInterface={openInterface} onOpenWorker={openWorker} />
           ) : null}
           {activeTab === "workers" ? (
             <WorkersPane
-              overview={overview} workersResponse={workersResponse} workers={workers}
-              selectedWorkerId={selectedWorkerId} workerFilterSeed={workerFilterSeed} onSelectWorker={setSelectedWorkerId}
-              onViewJobsForWorker={(worker) => jumpToJobs({ worker })}
-              onViewJobsForNamespace={(ns) => jumpToJobs({ ns })}
-              onOpenInterface={openInterface}
-              onOpenPool={(ns, iface, pool) => openPoolsByTarget({ ns, iface, pool })}
-              onOpenConnect={() => setConnectOpen(true)}
+              overview={overview} workersResponse={workersResponse} workers={workers} selectedWorkerId={selectedWorkerId} workerFilterSeed={workerFilterSeed} onSelectWorker={setSelectedWorkerId}
+              onViewJobsForWorker={(worker) => jumpToJobs({ worker })} onViewJobsForNamespace={(ns) => jumpToJobs({ ns })}
+              onOpenInterface={openInterface} onOpenPool={(ns, iface, pool) => openPoolsByTarget({ ns, iface, pool })} onOpenConnect={() => setConnectOpen(true)}
               onDrainWorker={isPublicDemo ? undefined : async (sid) => {
                 try {
                   await drainWorker(sid);
-                  const markDraining = (list: WorkerSummary[]) =>
-                    list.map((w) => (w.session_id === sid ? { ...w, draining: true, healthy: false } : w));
-                  setWorkers((cur) => markDraining(cur));
-                  setWorkersResponse((cur) => {
-                    if (!cur) return cur;
-                    const nextWorkers = markDraining(cur.workers);
-                    return {
-                      ...cur,
-                      workers: nextWorkers,
-                      healthy: nextWorkers.filter((w) => !isOfflineWorker(w) && w.healthy).length,
-                      draining: nextWorkers.filter((w) => !isOfflineWorker(w) && w.connected && w.draining).length,
-                      disconnected: nextWorkers.filter((w) => !isOfflineWorker(w) && !w.connected).length,
-                      offline: nextWorkers.filter((w) => isOfflineWorker(w)).length,
-                    };
-                  });
-                  setManualRefreshSeq((s) => s + 1);
-                  setError(null);
-                } catch (err) {
-                  handleError(err);
-                }
+                  const mark = (list: WorkerSummary[]) => list.map((w) => (w.session_id === sid ? { ...w, draining: true, healthy: false } : w));
+                  setWorkers(mark);
+                  setWorkersResponse((cur) => (cur ? summarizeWorkersResponse(cur, mark(cur.workers), false) : cur));
+                  setManualRefreshSeq((s) => s + 1); setError(null);
+                } catch (err) { handleError(err); }
               }}
               onForgetWorker={isPublicDemo ? undefined : async (workerId, namespace) => {
                 try {
                   await forgetWorker(workerId, namespace);
                   const targetNs = namespace ?? "default";
-                  const keep = (w: WorkerSummary) =>
-                    !(isOfflineWorker(w) && w.worker_id === workerId && (w.namespace ?? "default") === targetNs);
+                  const keep = (w: WorkerSummary) => !(isOfflineWorker(w) && w.worker_id === workerId && (w.namespace ?? "default") === targetNs);
                   setWorkers((cur) => cur.filter(keep));
-                  setWorkersResponse((cur) => {
-                    if (!cur) return cur;
-                    const nextWorkers = cur.workers.filter(keep);
-                    return {
-                      ...cur,
-                      workers: nextWorkers,
-                      total: nextWorkers.filter((w) => !isOfflineWorker(w)).length,
-                      healthy: nextWorkers.filter((w) => !isOfflineWorker(w) && w.healthy).length,
-                      draining: nextWorkers.filter((w) => !isOfflineWorker(w) && w.connected && w.draining).length,
-                      disconnected: nextWorkers.filter((w) => !isOfflineWorker(w) && !w.connected).length,
-                      offline: nextWorkers.filter((w) => isOfflineWorker(w)).length,
-                    };
-                  });
+                  setWorkersResponse((cur) => (cur ? summarizeWorkersResponse(cur, cur.workers.filter(keep), true) : cur));
                   setSelectedWorkerId((cur) => (cur === workerId ? null : cur));
-                  setManualRefreshSeq((s) => s + 1);
-                  setError(null);
-                } catch (err) {
-                  handleError(err);
-                }
+                  setManualRefreshSeq((s) => s + 1); setError(null);
+                } catch (err) { handleError(err); }
               }}
             />
           ) : null}
           {activeTab === "explore" ? (
             <Suspense fallback={<section className="panel panel--full"><div className="empty">Loading…</div></section>}>
-              <ExplorePane
-                journalEnabled={overview ? overview.runtime.journal !== "disabled" : null}
-                lockedNamespace={lockedTenantNs}
-                availableNamespaces={namespaceChoices}
-                onAuthenticationError={handleError}
-                onOpenWorker={openWorker}
-                onOpenInterface={openInterface}
-                onFilterNamespace={(ns) => jumpToJobs({ ns })}
-                onOpenJobInJobs={(jobId, ns) => jumpToJobs({ jobId, ns, scope: "all" })}
-              />
+              <ExplorePane journalEnabled={overview ? overview.runtime.journal !== "disabled" : null} lockedNamespace={lockedTenantNs} availableNamespaces={namespaceChoices} onAuthenticationError={handleError} onOpenWorker={openWorker} onOpenInterface={openInterface} onFilterNamespace={(ns) => jumpToJobs({ ns })} onOpenJobInJobs={(jobId, ns) => jumpToJobs({ jobId, ns, scope: "all" })} />
             </Suspense>
           ) : null}
           {activeTab === "playground" ? (
-            <PlaygroundPane
-              controlPlane={overview?.control_plane}
-              authPortalUrl={authPortalUrl}
-              lockedNamespace={lockedTenantNs}
-              readOnlyDemo={isPublicDemo}
-              guestStarting={guestStarting}
-              onStartGuestDemo={guestStatus.enabled ? () => void handleStartGuestDemo() : undefined}
-              initialWorkerToken={guestWorkerToken}
-              remoteWorkersOnline={overview?.workers.healthy ?? 0}
-              remoteInterfaces={overview?.interfaces ?? []}
-              onOpenJobInJobs={(jobId, ns) => jumpToJobs({ jobId, ns, scope: "all" })}
-              onOpenWorkers={() => navigateTo("workers")}
-              onRefresh={handleRefresh}
-            />
+            <PlaygroundPane controlPlane={overview?.control_plane} authPortalUrl={authPortalUrl} lockedNamespace={lockedTenantNs} readOnlyDemo={isPublicDemo} guestStarting={guestStarting} onStartGuestDemo={guestStatus.enabled ? () => void handleStartGuestDemo() : undefined} initialWorkerToken={guestWorkerToken} remoteWorkersOnline={overview?.workers.healthy ?? 0} remoteInterfaces={overview?.interfaces ?? []} onOpenJobInJobs={(jobId, ns) => jumpToJobs({ jobId, ns, scope: "all" })} onOpenWorkers={() => navigateTo("workers")} onRefresh={handleRefresh} />
           ) : null}
           {activeTab === "settings" ? (
-            <SettingsPane
-              overview={overview}
-              authPortalUrl={authPortalUrl}
-              themeMode={themeMode}
-              onThemeModeChange={setThemeMode}
-              pollPreset={pollPreset}
-              onPollPresetChange={setPollPreset}
-              authenticated={authenticated}
-              onDisconnect={handleDisconnect}
-              onOpenConnect={() => setConnectOpen(true)}
-              onSettingsApplied={handleRefresh}
-              onAuthenticationError={handleError}
-            />
+            <SettingsPane overview={overview} authPortalUrl={authPortalUrl} themeMode={themeMode} onThemeModeChange={setThemeMode} pollPreset={pollPreset} onPollPresetChange={setPollPreset} authenticated={authenticated} onDisconnect={handleDisconnect} onOpenConnect={() => setConnectOpen(true)} onSettingsApplied={handleRefresh} onAuthenticationError={handleError} />
           ) : null}
         </main>
       </div>

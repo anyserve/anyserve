@@ -5261,4 +5261,39 @@ describe("Phase 3 & 4 parity: /api/info, worker drain, tenant redaction, /rpc/v2
     expect(anonWs.status).toBe(101);
     expect(anonWs.response.headers.get("Sec-WebSocket-Protocol")).toBe("anyserve.v2");
   });
+
+  it("uses selectTopKJobs partial sort identically to full sort when >64 jobs match a small page", async () => {
+    const platform = new SimulatedNativePlatform();
+    for (let i = 0; i < 80; i++) {
+      platform.advanceMs(10);
+      const body = pb.encodeSubmitRequest({
+        jobId: `topk-${String(i).padStart(3, "0")}`,
+        spec: { demand: { interface: "topk.v1" } },
+      });
+      const res = await platform.unaryPost("/rpc/v2/client/submit", body);
+      expect(res.status).toBe(200);
+    }
+
+    const page1 = await platform.engine.fetch(
+      new Request("https://anyserve.example.com/api/jobs?interface=topk.v1&limit=5&buckets=16"),
+    );
+    expect(page1.status).toBe(200);
+    const j1 = (await page1.json()) as {
+      jobs: Array<{ job_id: string }>;
+      total: number;
+      next_page_token: string | null;
+      histogram: { buckets: Array<{ active: number }> };
+    };
+    expect(j1.total).toBe(80);
+    expect(j1.jobs.map((j) => j.job_id)).toEqual(["topk-079", "topk-078", "topk-077", "topk-076", "topk-075"]);
+    expect(j1.next_page_token).toBe("5");
+    expect(j1.histogram.buckets.reduce((s, b) => s + b.active, 0)).toBe(80);
+
+    const page2 = await platform.engine.fetch(
+      new Request("https://anyserve.example.com/api/jobs?interface=topk.v1&limit=5&page_token=5"),
+    );
+    expect(page2.status).toBe(200);
+    const j2 = (await page2.json()) as { jobs: Array<{ job_id: string }> };
+    expect(j2.jobs.map((j) => j.job_id)).toEqual(["topk-074", "topk-073", "topk-072", "topk-071", "topk-070"]);
+  });
 });

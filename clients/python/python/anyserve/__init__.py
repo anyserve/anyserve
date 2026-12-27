@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from typing import TypedDict
+
 from ._native import (
     DirectEndpointHandle as DirectEndpoint,
     DirectTransferError,
@@ -7,7 +9,7 @@ from ._native import (
     WorkerAttempt as AttemptContext,
     WorkerConnection,
 )
-from .direct import DirectConfig
+from .direct import DirectConfig, DirectEndpointStatus, DirectOptionArg, DirectPingResult
 from .execution import (
     AsyncExecutionClient,
     AsyncExecutionClient as AsyncAnyserveClient,
@@ -19,10 +21,16 @@ from .execution import (
     ExecutionOptions,
     StreamingInvocation,
 )
-from .highlevel import HandlerSpec, WorkerError, WorkerHandler, get_handler_spec, serve, worker
+from .highlevel import HandlerCodec, HandlerSpec, WorkerError, WorkerHandler, get_handler_spec, serve, worker
 
 
-def inline_object(content: bytes, metadata: dict[str, str] | None = None) -> dict[str, object]:
+class ObjectRef(TypedDict, total=False):
+    inline: bytes
+    uri: str
+    metadata: dict[str, str]
+
+
+def inline_object(content: bytes, metadata: dict[str, str] | None = None) -> ObjectRef:
     return {"inline": content, "metadata": dict(metadata or {})}
 
 
@@ -33,8 +41,8 @@ def uri_object(
     sha256: str | None = None,
     size_bytes: int | None = None,
     content_type: str | None = None,
-) -> dict[str, object]:
-    if uri == "":
+) -> ObjectRef:
+    if not uri:
         raise ValueError("object URI must not be empty")
     meta = dict(metadata or {})
     if sha256 is not None:
@@ -52,22 +60,27 @@ __all__ = [
     "AsyncExecutionClient",
     "AsyncExecutionEvents",
     "AsyncStreamingInvocation",
+    "AttemptContext",
     "DirectConfig",
     "DirectEndpoint",
+    "DirectEndpointStatus",
+    "DirectOptionArg",
+    "DirectPingResult",
     "DirectTransferError",
     "ExecutionClient",
     "ExecutionEvents",
     "ExecutionOptions",
-    "StreamingInvocation",
-    "RpcError",
-    "WorkerConnection",
-    "AttemptContext",
+    "HandlerCodec",
     "HandlerSpec",
+    "ObjectRef",
+    "RpcError",
+    "StreamingInvocation",
+    "WorkerConnection",
     "WorkerError",
     "WorkerHandler",
-    "worker",
-    "serve",
     "get_handler_spec",
     "inline_object",
+    "serve",
     "uri_object",
+    "worker",
 ]

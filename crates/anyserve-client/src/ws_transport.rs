@@ -36,10 +36,7 @@ type WsStream = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 #[derive(Debug)]
 pub(crate) enum ExecuteError {
-    /// Pre-admission failure safe to fail over to another endpoint (TCP connect
-    /// refused or explicit server `x-anyserve-grpc-code: 14` standby/unavailable).
     Retryable(Status),
-    /// Mid-flight or terminal failure that must NOT be retried across endpoints.
     Fatal(Status),
 }
 
@@ -52,10 +49,8 @@ pub(crate) struct WsHeaders {
 impl WsHeaders {
     pub(crate) fn from_auth(auth: &BearerAuth) -> Result<Self> {
         let parse = |val: Option<&str>, label: &str| {
-            val.map(|v| {
-                http::HeaderValue::from_str(v).with_context(|| format!("invalid {label} header"))
-            })
-            .transpose()
+            val.map(|v| http::HeaderValue::from_str(v).with_context(|| format!("invalid {label}")))
+                .transpose()
         };
         Ok(Self {
             auth: parse(auth.authorization_header(), "authorization")?,
@@ -141,25 +136,13 @@ impl HttpWsClient {
             .await
             .map_err(map_reqwest_error)?;
         let status = resp.status();
-        let explicit_code = (!status.is_success()).then(|| explicit_grpc_code(resp.headers()));
+        let code = (!status.is_success()).then(|| explicit_grpc_code(resp.headers()));
         let body = resp.bytes().await.map_err(map_reqwest_error)?;
-        if let Some(code) = explicit_code {
+        if let Some(code) = code {
             return Err(status_from_code_and_body(status, code, &body));
         }
         Resp::decode(body)
             .map_err(|err| Status::internal(format!("decode protobuf response from {path}: {err}")))
-    }
-
-    pub(crate) async fn invoke(&self, start: v2::InvokeRequest) -> Result<ExecutionEvents, Status> {
-        let rx = open_ws_stream::<_, v2::InvokeRequest, _>(
-            &self.inner.ws,
-            WS_CLIENT_INVOKE_PATH,
-            &start,
-            None,
-            false,
-        )
-        .await?;
-        Ok(ExecutionEvents::new(RpcStream::Ws(rx)))
     }
 
     pub(crate) async fn execute(
@@ -170,9 +153,9 @@ impl HttpWsClient {
             .post_proto(RPC_CLIENT_EXECUTE_PATH, start)
             .await
             .map_err(|err| {
-                let is_connect = err.is_connect();
+                let connect = err.is_connect();
                 let status = map_reqwest_error(err);
-                if is_connect {
+                if connect {
                     ExecuteError::Retryable(status)
                 } else {
                     ExecuteError::Fatal(status)
@@ -186,15 +169,15 @@ impl HttpWsClient {
             .await
             .map_err(|err| ExecuteError::Fatal(map_reqwest_error(err)))?;
         if !status.is_success() {
-            let grpc_status = status_from_code_and_body(status, explicit_code, &body);
+            let grpc = status_from_code_and_body(status, explicit_code, &body);
             let retryable = explicit_code == Some(Code::Unavailable)
-                && !grpc_status
+                && !grpc
                     .message()
                     .contains("execution ended without a terminal event");
             return Err(if retryable {
-                ExecuteError::Retryable(grpc_status)
+                ExecuteError::Retryable(grpc)
             } else {
-                ExecuteError::Fatal(grpc_status)
+                ExecuteError::Fatal(grpc)
             });
         }
         if !is_proto || body.is_empty() {
@@ -209,10 +192,22 @@ impl HttpWsClient {
         })?;
         if !matches!(event.event, Some(v2::execution_event::Event::Finished(_))) {
             return Err(ExecuteError::Fatal(Status::internal(
-                "response from /rpc/v2/client/execute did not contain a terminal Finished event",
+                "response from /rpc/v2/client/execute missing terminal Finished event",
             )));
         }
         Ok(event)
+    }
+
+    pub(crate) async fn invoke(&self, start: v2::InvokeRequest) -> Result<ExecutionEvents, Status> {
+        let rx = open_ws_stream::<_, v2::InvokeRequest, _>(
+            &self.inner.ws,
+            WS_CLIENT_INVOKE_PATH,
+            &start,
+            None,
+            false,
+        )
+        .await?;
+        Ok(ExecutionEvents::new(RpcStream::Ws(rx)))
     }
 
     pub(crate) async fn invoke_stream(
@@ -249,14 +244,14 @@ impl HttpWsClient {
 }
 
 pub(crate) fn build_http_client(ws_headers: &WsHeaders) -> Result<reqwest::Client> {
-    let mut default_headers = http::HeaderMap::new();
-    default_headers.insert(
+    let mut headers = http::HeaderMap::new();
+    headers.insert(
         reqwest::header::CONTENT_TYPE,
         http::HeaderValue::from_static(PROTOBUF_CONTENT_TYPE),
     );
-    ws_headers.apply(&mut default_headers);
+    ws_headers.apply(&mut headers);
     reqwest::Client::builder()
-        .default_headers(default_headers)
+        .default_headers(headers)
         .connect_timeout(CONNECT_TIMEOUT)
         .tcp_nodelay(true)
         .tcp_keepalive(Some(Duration::from_secs(20)))
@@ -265,9 +260,9 @@ pub(crate) fn build_http_client(ws_headers: &WsHeaders) -> Result<reqwest::Clien
         .context("build anyserve HTTP client")
 }
 
-/// Whether reqwest will route through a proxy, so a direct TCP dial proves nothing.
-fn has_proxy_env() -> bool {
-    const VARS: [&str; 6] = [
+/// Fails fast when the endpoint is unreachable; skipped when proxy env vars are set.
+pub(crate) async fn probe_tcp(endpoint: &str) -> Result<()> {
+    const PROXY_VARS: [&str; 6] = [
         "HTTP_PROXY",
         "http_proxy",
         "HTTPS_PROXY",
@@ -275,13 +270,10 @@ fn has_proxy_env() -> bool {
         "ALL_PROXY",
         "all_proxy",
     ];
-    VARS.iter()
-        .any(|key| std::env::var(key).is_ok_and(|val| !val.trim().is_empty()))
-}
-
-/// Fails fast when the endpoint is unreachable; skipped behind a proxy.
-pub(crate) async fn probe_tcp(endpoint: &str) -> Result<()> {
-    if has_proxy_env() {
+    if PROXY_VARS
+        .iter()
+        .any(|k| std::env::var(k).is_ok_and(|v| !v.trim().is_empty()))
+    {
         return Ok(());
     }
     let uri: http::Uri = endpoint
@@ -290,12 +282,19 @@ pub(crate) async fn probe_tcp(endpoint: &str) -> Result<()> {
     let authority = uri
         .authority()
         .ok_or_else(|| anyhow!("anyserve endpoint '{endpoint}' is missing an authority"))?;
-    let default_port = match uri.scheme_str() {
-        Some(s) if s.eq_ignore_ascii_case("wss") || s.eq_ignore_ascii_case("https") => 443,
-        _ => 80,
+    let default_port = if uri
+        .scheme_str()
+        .is_some_and(|s| s.eq_ignore_ascii_case("wss") || s.eq_ignore_ascii_case("https"))
+    {
+        443
+    } else {
+        80
     };
-    let port = authority.port_u16().unwrap_or(default_port);
-    let addr = format!("{}:{port}", authority.host());
+    let addr = format!(
+        "{}:{}",
+        authority.host(),
+        authority.port_u16().unwrap_or(default_port)
+    );
     tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(&addr))
         .await
         .with_context(|| format!("connect timeout probing '{endpoint}'"))?
@@ -314,19 +313,12 @@ pub(crate) async fn open_worker_session(
     ),
     Status,
 > {
-    let (control_tx, control_rx) = mpsc::channel(send_queue);
-    let initial = v2::WorkerMessage {
+    let (tx, rx) = mpsc::channel(send_queue);
+    let init = v2::WorkerMessage {
         msg: Some(v2::worker_message::Msg::Hello(hello.clone())),
     };
-    let messages_rx = open_ws_stream::<v2::WorkerMessage, v2::WorkerMessage, v2::ServerMessage>(
-        ws,
-        WS_WORKER_SESSION_PATH,
-        &initial,
-        Some(control_rx),
-        true,
-    )
-    .await?;
-    Ok((control_tx, messages_rx))
+    let down = open_ws_stream(ws, WS_WORKER_SESSION_PATH, &init, Some(rx), true).await?;
+    Ok((tx, down))
 }
 
 pub(crate) async fn open_worker_attempt(
@@ -340,58 +332,30 @@ pub(crate) async fn open_worker_attempt(
     ),
     Status,
 > {
-    let (send_tx, send_rx) = mpsc::channel(send_queue);
-    let initial = v2::AttemptUp {
+    let (tx, rx) = mpsc::channel(send_queue);
+    let init = v2::AttemptUp {
         msg: Some(v2::attempt_up::Msg::Open(open)),
     };
-    let events_rx = open_ws_stream::<v2::AttemptUp, v2::AttemptUp, v2::AttemptDown>(
-        ws,
-        WS_WORKER_ATTEMPT_PATH,
-        &initial,
-        Some(send_rx),
-        false,
-    )
-    .await?;
-    Ok((send_tx, events_rx))
+    let down = open_ws_stream(ws, WS_WORKER_ATTEMPT_PATH, &init, Some(rx), false).await?;
+    Ok((tx, down))
 }
 
 fn ws_to_http_base(ws_base: &str) -> Result<String> {
-    let lower = ws_base.to_ascii_lowercase();
-    if let Some(rest) = lower.strip_prefix("wss://") {
-        let suffix = &ws_base[ws_base.len() - rest.len()..];
-        Ok(format!("https://{suffix}"))
-    } else if let Some(rest) = lower.strip_prefix("ws://") {
-        let suffix = &ws_base[ws_base.len() - rest.len()..];
-        Ok(format!("http://{suffix}"))
+    if ws_base
+        .get(..6)
+        .is_some_and(|p| p.eq_ignore_ascii_case("wss://"))
+    {
+        Ok(format!("https://{}", &ws_base[6..]))
+    } else if ws_base
+        .get(..5)
+        .is_some_and(|p| p.eq_ignore_ascii_case("ws://"))
+    {
+        Ok(format!("http://{}", &ws_base[5..]))
     } else {
         Err(anyhow!(
             "expected ws:// or wss:// endpoint, got '{ws_base}'"
         ))
     }
-}
-
-fn ws_config() -> WebSocketConfig {
-    WebSocketConfig {
-        max_frame_size: Some(WS_MAX_FRAME_SIZE),
-        max_message_size: Some(anyserve_proto::MAX_MESSAGE_SIZE),
-        ..WebSocketConfig::default()
-    }
-}
-
-async fn connect_ws(ws: &WsEndpoint, path: &str) -> Result<WsStream, Status> {
-    let url = format!("{}{path}", ws.ws_base);
-    let mut request = url
-        .into_client_request()
-        .map_err(|err| Status::invalid_argument(format!("invalid websocket URL: {err}")))?;
-    ws.headers.apply(request.headers_mut());
-    let (stream, _resp) = tokio::time::timeout(
-        CONNECT_TIMEOUT,
-        connect_async_with_config(request, Some(ws_config()), true),
-    )
-    .await
-    .map_err(|_| Status::unavailable(format!("websocket connect timeout to {path}")))?
-    .map_err(map_ws_connect_error)?;
-    Ok(stream)
 }
 
 async fn open_ws_stream<Init, Up, Down>(
@@ -406,7 +370,23 @@ where
     Up: ProstMessage + Send + 'static,
     Down: ProstMessage + Default + Send + 'static,
 {
-    let mut ws = connect_ws(ws_ep, path).await?;
+    let mut request = format!("{}{path}", ws_ep.ws_base)
+        .into_client_request()
+        .map_err(|err| Status::invalid_argument(format!("invalid websocket URL: {err}")))?;
+    ws_ep.headers.apply(request.headers_mut());
+    let cfg = WebSocketConfig {
+        max_frame_size: Some(WS_MAX_FRAME_SIZE),
+        max_message_size: Some(anyserve_proto::MAX_MESSAGE_SIZE),
+        ..WebSocketConfig::default()
+    };
+    let (mut ws, _) = tokio::time::timeout(
+        CONNECT_TIMEOUT,
+        connect_async_with_config(request, Some(cfg), true),
+    )
+    .await
+    .map_err(|_| Status::unavailable(format!("websocket connect timeout to {path}")))?
+    .map_err(map_ws_connect_error)?;
+
     ws.send(Message::Binary(initial.encode_to_vec()))
         .await
         .map_err(|err| {
@@ -420,6 +400,73 @@ where
         close_on_outbound_end,
     ));
     Ok(down_rx)
+}
+
+async fn run_ws_pump<Up, Down>(
+    ws: WsStream,
+    mut outbound: Option<mpsc::Receiver<Up>>,
+    down_tx: mpsc::Sender<Result<Down, Status>>,
+    close_on_outbound_end: bool,
+) where
+    Up: ProstMessage + Send + 'static,
+    Down: ProstMessage + Default + Send + 'static,
+{
+    let (mut ws_tx, mut ws_rx) = ws.split();
+    let mut send_close = false;
+    loop {
+        tokio::select! {
+            _ = down_tx.closed() => { send_close = true; break; }
+            maybe_up = async {
+                match outbound.as_mut() {
+                    Some(rx) => rx.recv().await,
+                    None => std::future::pending().await,
+                }
+            }, if outbound.is_some() => {
+                let ended = match maybe_up {
+                    Some(first) => match send_outbound_burst(&mut ws_tx, first, &mut outbound).await {
+                        Ok(ended) => ended,
+                        Err(err) => {
+                            let _ = down_tx.send(Err(map_ws_stream_error(err))).await;
+                            break;
+                        }
+                    },
+                    None => true,
+                };
+                if ended {
+                    outbound = None;
+                    if close_on_outbound_end {
+                        send_close = true;
+                        break;
+                    }
+                }
+            }
+            maybe_frame = ws_rx.next() => match maybe_frame {
+                Some(Ok(Message::Binary(data))) => match decode_envelope::<Down>(bytes::Bytes::from(data)) {
+                    Ok(msg) => if down_tx.send(Ok(msg)).await.is_err() { send_close = true; break; },
+                    Err(status) => { let _ = down_tx.send(Err(status)).await; break; }
+                },
+                Some(Ok(Message::Ping(_))) => { let _ = ws_tx.flush().await; }
+                Some(Ok(Message::Pong(_) | Message::Frame(_))) => {}
+                Some(Ok(Message::Close(_))) | None => break,
+                Some(Ok(Message::Text(_))) => {
+                    let _ = down_tx.send(Err(Status::internal("unexpected text websocket frame"))).await;
+                    send_close = true;
+                    break;
+                }
+                Some(Err(err)) => {
+                    let _ = down_tx.send(Err(map_ws_stream_error(err))).await;
+                    break;
+                }
+            }
+        }
+    }
+    if send_close {
+        let _ = tokio::time::timeout(CLOSE_TIMEOUT, async {
+            let _ = ws_tx.send(Message::Close(None)).await;
+            let _ = ws_tx.close().await;
+        })
+        .await;
+    }
 }
 
 async fn send_outbound_burst<Up: ProstMessage>(
@@ -445,96 +492,6 @@ async fn send_outbound_burst<Up: ProstMessage>(
     Ok(ended)
 }
 
-async fn run_ws_pump<Up, Down>(
-    ws: WsStream,
-    mut outbound: Option<mpsc::Receiver<Up>>,
-    down_tx: mpsc::Sender<Result<Down, Status>>,
-    close_on_outbound_end: bool,
-) where
-    Up: ProstMessage + Send + 'static,
-    Down: ProstMessage + Default + Send + 'static,
-{
-    let (mut ws_tx, mut ws_rx) = ws.split();
-    let mut send_close = false;
-    loop {
-        tokio::select! {
-            _ = down_tx.closed() => {
-                send_close = true;
-                break;
-            }
-            maybe_up = recv_optional(&mut outbound), if outbound.is_some() => {
-                let ended = match maybe_up {
-                    Some(msg) => match send_outbound_burst(&mut ws_tx, msg, &mut outbound).await {
-                        Ok(ended) => ended,
-                        Err(err) => {
-                            let _ = down_tx.send(Err(map_ws_stream_error(err))).await;
-                            break;
-                        }
-                    },
-                    None => true,
-                };
-                if ended {
-                    outbound = None;
-                    if close_on_outbound_end {
-                        send_close = true;
-                        break;
-                    }
-                }
-            }
-            maybe_frame = ws_rx.next() => {
-                match maybe_frame {
-                    Some(Ok(Message::Binary(data))) => {
-                        match decode_envelope::<Down>(bytes::Bytes::from(data)) {
-                            Ok(msg) => {
-                                if down_tx.send(Ok(msg)).await.is_err() {
-                                    send_close = true;
-                                    break;
-                                }
-                            }
-                            Err(status) => {
-                                let _ = down_tx.send(Err(status)).await;
-                                break;
-                            }
-                        }
-                    }
-                    Some(Ok(Message::Ping(_))) => {
-                        // tungstenite queues the Pong reply automatically on read;
-                        // flushing pushes it out promptly without duplicating it.
-                        let _ = ws_tx.flush().await;
-                    }
-                    Some(Ok(Message::Pong(_))) | Some(Ok(Message::Frame(_))) => {}
-                    Some(Ok(Message::Close(_))) | None => break,
-                    Some(Ok(Message::Text(_))) => {
-                        let _ = down_tx
-                            .send(Err(Status::internal("unexpected text websocket frame")))
-                            .await;
-                        send_close = true;
-                        break;
-                    }
-                    Some(Err(err)) => {
-                        let _ = down_tx.send(Err(map_ws_stream_error(err))).await;
-                        break;
-                    }
-                }
-            }
-        }
-    }
-    if send_close {
-        let _ = tokio::time::timeout(CLOSE_TIMEOUT, async {
-            let _ = ws_tx.send(Message::Close(None)).await;
-            let _ = ws_tx.close().await;
-        })
-        .await;
-    }
-}
-
-async fn recv_optional<T>(rx: &mut Option<mpsc::Receiver<T>>) -> Option<T> {
-    match rx.as_mut() {
-        Some(rx) => rx.recv().await,
-        None => std::future::pending().await,
-    }
-}
-
 fn decode_envelope<T: ProstMessage + Default>(data: bytes::Bytes) -> Result<T, Status> {
     let Some(&tag) = data.first() else {
         return Err(Status::internal("empty websocket binary frame"));
@@ -552,8 +509,10 @@ fn decode_envelope<T: ProstMessage + Default>(data: bytes::Bytes) -> Result<T, S
             } else {
                 Code::from_i32(i32::from(code_byte))
             };
-            let message = String::from_utf8_lossy(msg_bytes).into_owned();
-            Err(Status::new(code, message))
+            Err(Status::new(
+                code,
+                String::from_utf8_lossy(msg_bytes).into_owned(),
+            ))
         }
         other => Err(Status::internal(format!(
             "unknown websocket frame tag: {other:#x}"
@@ -564,16 +523,16 @@ fn decode_envelope<T: ProstMessage + Default>(data: bytes::Bytes) -> Result<T, S
 fn explicit_grpc_code(headers: &http::HeaderMap) -> Option<Code> {
     headers
         .get(GRPC_CODE_HEADER)
-        .and_then(|value| value.to_str().ok())
+        .and_then(|v| v.to_str().ok())
         .and_then(|raw| raw.trim().parse::<i32>().ok())
-        .filter(|&code| code > 0)
+        .filter(|&c| c > 0)
         .map(Code::from_i32)
 }
 
 fn is_protobuf_content_type(headers: &http::HeaderMap) -> bool {
     headers
         .get(reqwest::header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
+        .and_then(|v| v.to_str().ok())
         .map(|raw| raw.split(';').next().unwrap_or("").trim())
         .is_some_and(|ct| {
             ct.eq_ignore_ascii_case(PROTOBUF_CONTENT_TYPE)
@@ -588,7 +547,7 @@ fn status_from_code_and_body(
 ) -> Status {
     let code =
         explicit_code.unwrap_or_else(|| Code::from_i32(http_status_to_grpc_code(status.as_u16())));
-    let message = if body.is_empty() {
+    let msg = if body.is_empty() {
         status
             .canonical_reason()
             .map(str::to_owned)
@@ -596,9 +555,10 @@ fn status_from_code_and_body(
     } else {
         String::from_utf8_lossy(body).into_owned()
     };
-    Status::new(code, message)
+    Status::new(code, msg)
 }
 
+#[cfg(test)]
 pub(crate) fn status_from_http_parts(
     status: http::StatusCode,
     headers: &http::HeaderMap,
@@ -619,12 +579,12 @@ fn map_reqwest_error(err: reqwest::Error) -> Status {
 
 fn map_ws_connect_error(err: tungstenite::Error) -> Status {
     match err {
-        tungstenite::Error::Http(response) => status_from_http_parts(
-            response.status(),
-            response.headers(),
-            response.body().as_deref().unwrap_or(&[]),
+        tungstenite::Error::Http(resp) => status_from_code_and_body(
+            resp.status(),
+            explicit_grpc_code(resp.headers()),
+            resp.body().as_deref().unwrap_or(&[]),
         ),
-        tungstenite::Error::Url(err) => Status::invalid_argument(err.to_string()),
+        tungstenite::Error::Url(e) => Status::invalid_argument(e.to_string()),
         tungstenite::Error::Io(_)
         | tungstenite::Error::Tls(_)
         | tungstenite::Error::ConnectionClosed
@@ -644,7 +604,7 @@ fn map_ws_stream_error(err: tungstenite::Error) -> Status {
         | tungstenite::Error::Protocol(
             tungstenite::error::ProtocolError::ResetWithoutClosingHandshake,
         ) => Status::unavailable(format!("websocket stream error: {err}")),
-        tungstenite::Error::Capacity(err) => Status::resource_exhausted(err.to_string()),
+        tungstenite::Error::Capacity(e) => Status::resource_exhausted(e.to_string()),
         other => Status::internal(format!("websocket stream error: {other}")),
     }
 }

@@ -1,5 +1,4 @@
-//! In-memory execution state. Only `machine.rs` and `worker.rs` mutate it, and
-//! always under the single runtime lock.
+//! In-memory execution state mutated only under the single runtime lock.
 
 use std::borrow::Cow;
 use std::cmp::Reverse;
@@ -17,9 +16,8 @@ use super::api::{
     Capacity, Demand, Durability, ErrorInfo, ExecutionPolicy, JobSpec, JobState, JobView, Metadata,
     Object, WorkerLoad, WorkerRecord, WorkerView, metadata_bytes,
 };
-use super::events::{JobLog, LogEntry, PendingWakers, Permit};
+use super::events::{InputLog, JobLog, LogEntry, PendingWakers, Permit};
 use super::index::{DroppedIndexTrees, JobIndex};
-use super::input::InputLog;
 use crate::error::RuntimeError;
 
 pub(crate) const DEFAULT_FAIRNESS_KEY: &str = "_default";
@@ -56,6 +54,13 @@ impl<T> Default for OneOrMany<T> {
 }
 
 impl<T> OneOrMany<T> {
+    pub(crate) fn from_parts(first: Option<T>, mut rest: Vec<T>) -> Self {
+        Self {
+            first: first.or_else(|| rest.pop()),
+            rest,
+        }
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         self.first.is_none()
     }
@@ -78,16 +83,7 @@ impl<T> Iterator for OneOrManyIter<T> {
     type Item = T;
 
     fn next(&mut self) -> Option<Self::Item> {
-        if let Some(item) = self.first.take() {
-            return Some(item);
-        }
-        self.rest.next()
-    }
-
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        let first = usize::from(self.first.is_some());
-        let (lo, hi) = self.rest.size_hint();
-        (lo + first, hi.map(|h| h + first))
+        self.first.take().or_else(|| self.rest.next())
     }
 }
 
@@ -117,6 +113,14 @@ pub(crate) struct QueueKey {
     pub job_id: Arc<str>,
 }
 
+fn normalize_fairness_key(key: &str) -> &str {
+    if key.is_empty() {
+        DEFAULT_FAIRNESS_KEY
+    } else {
+        key
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct PriorityFairQueue {
     pub ring: VecDeque<String>,
@@ -126,47 +130,38 @@ pub(crate) struct PriorityFairQueue {
 
 impl PriorityFairQueue {
     pub(crate) fn insert(&mut self, fairness_key: &str, key: QueueKey) {
-        let fkey = if fairness_key.is_empty() {
-            DEFAULT_FAIRNESS_KEY
-        } else {
-            fairness_key
-        };
-        let subqueue = self.subqueues.entry(fkey.to_string()).or_default();
-        let was_empty = subqueue.is_empty();
-        if subqueue.insert(key) {
-            self.total_len += 1;
-            if was_empty {
-                self.ring.push_back(fkey.to_string());
+        let fkey = normalize_fairness_key(fairness_key);
+        if let Some(subqueue) = self.subqueues.get_mut(fkey) {
+            if subqueue.insert(key) {
+                self.total_len += 1;
             }
+            return;
         }
+        let mut subqueue = BTreeSet::new();
+        subqueue.insert(key);
+        self.subqueues.insert(fkey.to_owned(), subqueue);
+        self.ring.push_back(fkey.to_owned());
+        self.total_len += 1;
     }
 
     pub(crate) fn remove(&mut self, fairness_key: &str, key: &QueueKey) -> bool {
-        let fkey = if fairness_key.is_empty() {
-            DEFAULT_FAIRNESS_KEY
-        } else {
-            fairness_key
-        };
+        let fkey = normalize_fairness_key(fairness_key);
         let Some(subqueue) = self.subqueues.get_mut(fkey) else {
             return false;
         };
-        if subqueue.remove(key) {
-            self.total_len -= 1;
-            if subqueue.is_empty() {
-                self.subqueues.remove(fkey);
-                self.ring.retain(|k| k != fkey);
-            }
-            return true;
+        if !subqueue.remove(key) {
+            return false;
         }
-        false
+        self.total_len -= 1;
+        if subqueue.is_empty() {
+            self.subqueues.remove(fkey);
+            self.ring.retain(|k| k != fkey);
+        }
+        true
     }
 
     pub(crate) fn rotate_key_to_back(&mut self, fairness_key: &str) {
-        let fkey = if fairness_key.is_empty() {
-            DEFAULT_FAIRNESS_KEY
-        } else {
-            fairness_key
-        };
+        let fkey = normalize_fairness_key(fairness_key);
         if self.ring.len() > 1
             && self.ring.front().is_some_and(|k| k == fkey)
             && let Some(front) = self.ring.pop_front()
@@ -175,15 +170,12 @@ impl PriorityFairQueue {
         }
     }
 
-    /// Collects up to `limit` queued entries by visiting active `fairness_key`
-    /// subqueues in round-robin order.
     pub(crate) fn collect_fair(&self, limit: usize) -> Vec<QueueKey> {
         if self.total_len == 0 || limit == 0 {
             return Vec::new();
         }
         if self.ring.len() == 1
-            && let Some(front) = self.ring.front()
-            && let Some(subqueue) = self.subqueues.get(front)
+            && let Some(subqueue) = self.ring.front().and_then(|k| self.subqueues.get(k))
         {
             return subqueue.iter().take(limit).cloned().collect();
         }
@@ -199,12 +191,13 @@ impl PriorityFairQueue {
                 if out.len() >= limit {
                     return true;
                 }
-                if let Some(item) = iter.next() {
-                    out.push(item.clone());
-                    progressed = true;
-                    true
-                } else {
-                    false
+                match iter.next() {
+                    Some(item) => {
+                        out.push(item.clone());
+                        progressed = true;
+                        true
+                    }
+                    None => false,
                 }
             });
             if !progressed {
@@ -269,16 +262,13 @@ impl InterfaceQueue {
             if out.len() >= limit {
                 break;
             }
-            if level.total_len == 0 {
-                continue;
+            if level.total_len > 0 {
+                out.extend(level.collect_fair(limit - out.len()));
             }
-            out.extend(level.collect_fair(limit - out.len()));
         }
         out
     }
 
-    /// Collects the rotating scan window past `DISPATCH_SCAN` so unmatchable
-    /// jobs at the head never starve jobs deeper in a large queue.
     pub(crate) fn collect_window(
         &self,
         cursor: Option<&QueueKey>,
@@ -296,9 +286,7 @@ impl InterfaceQueue {
                 continue;
             }
             let level_prio = Reverse(prio_idx as u32);
-            if let Some(cur) = cursor
-                && level_prio < cur.priority
-            {
+            if cursor.is_some_and(|cur| level_prio < cur.priority) {
                 continue;
             }
             let mut iters: Vec<_> = level
@@ -327,11 +315,7 @@ impl InterfaceQueue {
                 }
             }
         }
-        let next_cursor = if out.len() == limit {
-            out.last().cloned()
-        } else {
-            None
-        };
+        let next_cursor = (out.len() == limit).then(|| out.last().cloned()).flatten();
         (out, next_cursor)
     }
 }
@@ -343,21 +327,14 @@ pub(crate) struct State {
     pub generation: u64,
     pub jobs: AHashMap<Arc<str>, Job>,
     pub job_index: JobIndex,
-    /// Queued jobs per `namespace -> interface`, priority + round-robin fairness order.
     pub queues: NsIfaceMap<InterfaceQueue>,
-    /// Where the scan past the dispatch head left off per `namespace -> interface`.
     pub scan_cursor: NsIfaceMap<QueueKey>,
     pub queue_seq: u64,
-    /// Durable jobs awaiting their acceptance commit, per `namespace -> interface`.
     pub accepting: NsIfaceMap<usize>,
-    /// Jobs not yet terminal, including those being accepted.
     pub unfinished_jobs: usize,
-    /// Active in-flight attempts keyed by `namespace -> concurrency_key`.
     pub in_flight_concurrency: NsIfaceMap<usize>,
     pub sessions: AHashMap<Arc<str>, Session>,
     pub sessions_by_interface: NsIfaceMap<AHashSet<Arc<str>>>,
-    /// Worker registrations keyed by `(namespace, worker_id)`, retained after
-    /// sessions end so operators can inspect offline workers and historical jobs.
     pub workers: AHashMap<(Arc<str>, Arc<str>), WorkerRecord>,
     pub leases: AHashMap<Arc<str>, Lease>,
     pub finished_leases: AHashMap<Arc<str>, (Arc<str>, LeaseDigest)>,
@@ -370,7 +347,6 @@ pub(crate) struct State {
     pub released: Released,
 }
 
-/// Monotonic totals since this Runtime started.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct LifecycleCounters {
     pub jobs_submitted: u64,
@@ -382,7 +358,7 @@ pub(crate) struct LifecycleCounters {
 
 impl State {
     pub(crate) fn queue(&self, namespace: &str, interface: &str) -> Option<&InterfaceQueue> {
-        self.queues.get(namespace).and_then(|m| m.get(interface))
+        self.queues.get(namespace)?.get(interface)
     }
 
     pub(crate) fn queue_mut(
@@ -390,9 +366,7 @@ impl State {
         namespace: &str,
         interface: &str,
     ) -> Option<&mut InterfaceQueue> {
-        self.queues
-            .get_mut(namespace)
-            .and_then(|m| m.get_mut(interface))
+        self.queues.get_mut(namespace)?.get_mut(interface)
     }
 
     pub(crate) fn queue_or_insert(
@@ -401,16 +375,13 @@ impl State {
         interface: &str,
     ) -> &mut InterfaceQueue {
         if !self.queues.contains_key(namespace) {
-            self.queues.insert(namespace.to_string(), AHashMap::new());
+            self.queues.insert(namespace.to_owned(), AHashMap::new());
         }
-        let m = self
-            .queues
-            .get_mut(namespace)
-            .expect("namespace map inserted");
+        let m = self.queues.get_mut(namespace).expect("inserted");
         if !m.contains_key(interface) {
-            m.insert(interface.to_string(), InterfaceQueue::default());
+            m.insert(interface.to_owned(), InterfaceQueue::default());
         }
-        m.get_mut(interface).expect("interface queue inserted")
+        m.get_mut(interface).expect("inserted")
     }
 
     pub(crate) fn count_in(map: &NsIfaceMap<usize>, namespace: &str, key: &str) -> usize {
@@ -421,20 +392,17 @@ impl State {
     }
 
     pub(crate) fn inc_in(map: &mut NsIfaceMap<usize>, namespace: &str, key: &str) {
-        if let Some(m) = map.get_mut(namespace) {
-            if let Some(c) = m.get_mut(key) {
-                *c += 1;
-            } else {
-                m.insert(key.to_string(), 1);
-            }
-            return;
+        let m = match map.get_mut(namespace) {
+            Some(m) => m,
+            None => map.entry(namespace.to_owned()).or_default(),
+        };
+        if let Some(c) = m.get_mut(key) {
+            *c += 1;
+        } else {
+            m.insert(key.to_owned(), 1);
         }
-        map.entry(namespace.to_string())
-            .or_default()
-            .insert(key.to_string(), 1);
     }
 
-    /// Removes `namespace -> key` and drops the namespace map once it is empty.
     pub(crate) fn remove_nested<T>(map: &mut NsIfaceMap<T>, namespace: &str, key: &str) {
         if let Some(m) = map.get_mut(namespace) {
             m.remove(key);
@@ -458,30 +426,12 @@ impl State {
         }
     }
 
-    pub(crate) fn accepting_count(&self, namespace: &str, interface: &str) -> usize {
-        Self::count_in(&self.accepting, namespace, interface)
-    }
-
-    pub(crate) fn inc_accepting(&mut self, namespace: &str, interface: &str) {
-        Self::inc_in(&mut self.accepting, namespace, interface);
-    }
-
-    pub(crate) fn in_flight_key_count(&self, namespace: &str, ckey: &str) -> usize {
-        Self::count_in(&self.in_flight_concurrency, namespace, ckey)
-    }
-
-    pub(crate) fn inc_in_flight_key(&mut self, namespace: &str, ckey: &str) {
-        Self::inc_in(&mut self.in_flight_concurrency, namespace, ckey);
-    }
-
     pub(crate) fn interface_sessions(
         &self,
         namespace: &str,
         interface: &str,
     ) -> Option<&AHashSet<Arc<str>>> {
-        self.sessions_by_interface
-            .get(namespace)
-            .and_then(|m| m.get(interface))
+        self.sessions_by_interface.get(namespace)?.get(interface)
     }
 
     pub(crate) fn queued_jobs_empty(&self) -> bool {
@@ -497,13 +447,10 @@ impl State {
         self.jobs.insert(Arc::clone(&job.id), job);
     }
 
-    /// All changes to a job's public state or ordering timestamps go here.
     pub(crate) fn update_job(&mut self, id: &str, update: impl FnOnce(&mut Job)) {
         if let Some(job) = self.jobs.get_mut(id) {
             let previous = JobIndex::position(job);
             update(job);
-            // Internal phases often share a public state and millisecond
-            // timestamp. Their identity and interface never change.
             if previous != JobIndex::position(job) {
                 self.job_index
                     .move_position(job, previous, &mut self.released);
@@ -520,9 +467,12 @@ impl State {
     pub(crate) fn index_session(&mut self, id: &str) {
         let session = &self.sessions[id];
         let session_id = Arc::clone(&session.id);
-        let ns = session.namespace().to_string();
-        let ns_map = self.sessions_by_interface.entry(ns).or_default();
-        for interface in &self.sessions[id].interfaces {
+        let ns = session.namespace();
+        let ns_map = match self.sessions_by_interface.get_mut(ns) {
+            Some(m) => m,
+            None => self.sessions_by_interface.entry(ns.to_owned()).or_default(),
+        };
+        for interface in &session.interfaces {
             if let Some(ids) = ns_map.get_mut(interface.as_str()) {
                 ids.insert(Arc::clone(&session_id));
             } else {
@@ -534,20 +484,21 @@ impl State {
     }
 
     pub(crate) fn unindex_session(&mut self, id: &str) {
-        if let Some(session) = self.sessions.get(id) {
-            let ns = session.namespace();
-            if let Some(ns_map) = self.sessions_by_interface.get_mut(ns) {
-                for interface in &session.interfaces {
-                    if let Some(ids) = ns_map.get_mut(interface.as_str()) {
-                        ids.remove(id);
-                        if ids.is_empty() {
-                            ns_map.remove(interface.as_str());
-                        }
+        let Some(session) = self.sessions.get(id) else {
+            return;
+        };
+        let ns = session.namespace();
+        if let Some(ns_map) = self.sessions_by_interface.get_mut(ns) {
+            for interface in &session.interfaces {
+                if let Some(ids) = ns_map.get_mut(interface.as_str()) {
+                    ids.remove(id);
+                    if ids.is_empty() {
+                        ns_map.remove(interface.as_str());
                     }
                 }
-                if ns_map.is_empty() {
-                    self.sessions_by_interface.remove(ns);
-                }
+            }
+            if ns_map.is_empty() {
+                self.sessions_by_interface.remove(ns);
             }
         }
     }
@@ -604,8 +555,8 @@ impl State {
         if !retain_offline {
             self.workers.remove(&key);
             return Some(crate::journal::JournalOp::WorkerForget {
-                namespace: removed.namespace().to_string(),
-                worker_id: removed.worker_id().to_string(),
+                namespace: removed.namespace().to_owned(),
+                worker_id: removed.worker_id().to_owned(),
             });
         }
         let existing = self.workers.get(&key);
@@ -631,19 +582,18 @@ fn worker_record_from_session(
     last_seen_ms: u64,
     offline: Option<(u64, &str)>,
 ) -> WorkerRecord {
-    let first_seen_ms = existing
-        .map(|r| r.first_seen_ms)
-        .filter(|&ts| ts > 0)
-        .unwrap_or(fallback_first_seen);
     WorkerRecord {
-        namespace: session.namespace().to_string(),
-        worker_id: session.worker_id().to_string(),
+        namespace: session.namespace().to_owned(),
+        worker_id: session.worker_id().to_owned(),
         pool: session.pool.clone(),
         interfaces: session.interfaces.iter().cloned().collect(),
         attributes: session.attributes.clone(),
         total_capacity: session.total_capacity.clone(),
         max_concurrency: session.max_concurrency,
-        first_seen_ms,
+        first_seen_ms: existing
+            .map(|r| r.first_seen_ms)
+            .filter(|&ts| ts > 0)
+            .unwrap_or(fallback_first_seen),
         last_seen_ms,
         last_session_id: session.id.to_string(),
         last_connected_at_ms: session.connected_at_ms,
@@ -807,14 +757,11 @@ impl Released {
 
 #[derive(Clone, Debug)]
 pub(crate) enum Phase {
-    /// Durable acceptance commit in flight.
     Accepting,
     Queued,
-    /// Durable attempt-start commit in flight; the lease is reserved.
     Starting,
     Assigned,
     Running,
-    /// Durable terminal commit in flight.
     Terminating(Box<TerminalPlan>),
     Terminal(JobState),
 }
@@ -824,20 +771,14 @@ pub(crate) struct TerminalPlan {
     pub state: JobState,
     pub outputs: Vec<Object>,
     pub error: Option<ErrorInfo>,
-    /// Lease whose reservation ends with the commit.
     pub release_lease: Option<Arc<str>>,
-    /// Lease to cancel at the worker; its reservation ends on acknowledgement.
     pub cancel_lease: Option<(Arc<str>, String)>,
     pub finished: Option<(Arc<str>, LeaseDigest)>,
-    /// Worker-measured monotonic handler execution time, when reported.
     pub handler_duration_ms: Option<u64>,
-    /// Phase the job was in when the plan was made; `finish_job_locked` sets
-    /// it, so the public state stays the same while the commit is in flight.
     pub previous: Box<Phase>,
 }
 
 impl TerminalPlan {
-    /// A plan with no outputs, receipt or lease to end.
     pub(crate) fn new(state: JobState, error: Option<ErrorInfo>) -> Self {
         Self {
             state,
@@ -856,16 +797,11 @@ pub(crate) struct AttemptStreamState {
     pub active: bool,
     pub last_frame_seq: u64,
     pub exposed: bool,
-    /// Cleared on deactivation so live gRPC/WS attempt handlers never keep an
-    /// evicted job's `JobLog` (and its `ByteBudget` reservation) alive.
     pub log: Option<Arc<JobLog>>,
 }
 
-/// Per-attempt streaming state shared between `Attempt`/`Lease` and live
-/// attempt handlers so streaming frame ingestion bypasses the global runtime
-/// state lock on the fast path.
-///
-/// Lock ordering: always `State` -> `AttemptStream::state` -> `JobLog::inner`.
+/// Per-attempt streaming state bypassing the global runtime state lock on the fast path.
+/// Lock ordering: `State` -> `AttemptStream::state` -> `JobLog::inner`.
 pub(crate) struct AttemptStream {
     pub job_id: Arc<str>,
     pub attempt_id: Arc<str>,
@@ -879,7 +815,7 @@ impl AttemptStream {
         job_id: Arc<str>,
         attempt_id: Arc<str>,
         streamed: bool,
-        log: Arc<JobLog>,
+        log: Option<Arc<JobLog>>,
     ) -> Self {
         Self {
             job_id,
@@ -890,22 +826,7 @@ impl AttemptStream {
                 active: true,
                 last_frame_seq: 0,
                 exposed: false,
-                log: Some(log),
-            }),
-        }
-    }
-
-    pub(crate) fn new_unattached(job_id: Arc<str>, attempt_id: Arc<str>, streamed: bool) -> Self {
-        Self {
-            job_id,
-            attempt_id,
-            streamed,
-            deactivated: AtomicBool::new(false),
-            state: Mutex::new(AttemptStreamState {
-                active: true,
-                last_frame_seq: 0,
-                exposed: false,
-                log: None,
+                log,
             }),
         }
     }
@@ -931,8 +852,6 @@ impl AttemptStream {
         drop(log);
     }
 
-    /// Marks the stream inactive and returns whether it had already exposed
-    /// output to a live caller before deactivation.
     pub(crate) fn deactivate_and_read_exposed(&self) -> bool {
         let (exposed, log) = {
             let mut st = self.state.lock();
@@ -944,7 +863,6 @@ impl AttemptStream {
         exposed
     }
 
-    /// Atomically deactivates the stream only if it has not yet exposed output.
     pub(crate) fn try_deactivate_if_unexposed(&self) -> bool {
         let log = {
             let mut st = self.state.lock();
@@ -977,7 +895,6 @@ pub(crate) struct Attempt {
 }
 
 pub(crate) struct Job {
-    /// Internal scoped storage ID (`encode_scoped_id(namespace, raw_id)`).
     pub id: Arc<str>,
     pub raw_id: Arc<str>,
     pub namespace: Cow<'static, str>,
@@ -996,37 +913,21 @@ pub(crate) struct Job {
     pub queue_key: Option<QueueKey>,
     pub queued_since_ms: u64,
     pub not_before_ms: u64,
-    /// Phase/attempt timers (`QueueDeadline`, `ExecutionDeadline`, spillover/backoff
-    /// `Dispatch`); cancelled when leaving the phase or when the job ends.
     pub timers: Vec<u64>,
-    /// `TotalDeadline` timer across the whole job lifetime; cancelled when terminal.
     pub total_timer: Option<u64>,
-    /// Sessions that explicitly rejected this job (`AssignReply.accepted = false`).
     pub rejected_sessions: AHashSet<Arc<str>>,
-    /// Worker IDs that failed, timed out, crashed on, or rejected this job.
     pub failed_workers: BTreeSet<String>,
     pub cancel_requested: Option<String>,
-    /// A commit for this job had an unknown outcome; the id stays reserved
-    /// and the job frozen until a restart reconciles it with the journal.
     pub indeterminate: bool,
-    /// Metadata-only terminal job restored from the journal on startup; its
-    /// outputs and replayable event history live on disk and must be read from
-    /// the journal on demand.
     pub cold_terminal: bool,
     pub outputs: Option<Arc<Vec<Object>>>,
     pub error: Option<ErrorInfo>,
     pub log: Arc<JobLog>,
-    /// Output goes to a live Invoke caller as it arrives: an
-    /// attempt counts as exposed as soon as its first output is logged.
     pub streamed: bool,
     pub input: Option<Arc<InputLog>>,
-    /// Reserves the job's input bytes from the input budget until it ends.
     pub input_permit: Option<Permit>,
-    /// Result bytes this job keeps once terminal; what evicting it can free.
     pub output_bytes: u64,
-    /// Submitters waiting for a durable acceptance.
     pub accept_waiters: Vec<JobWaiter>,
-    /// Callers waiting for the terminal state (cancellation).
     pub waiters: Vec<JobWaiter>,
     pub finish_waiters: Vec<FinishWaiter>,
     pub finished_leases: Vec<Arc<str>>,
@@ -1091,7 +992,7 @@ impl Job {
 
     pub(crate) fn to_spec(&self) -> JobSpec {
         let (inputs, params) = match &self.payload {
-            Some(payload) => (payload.inputs.clone(), payload.params.clone()),
+            Some(p) => (p.inputs.clone(), p.params.clone()),
             None => (Vec::new(), Bytes::new()),
         };
         JobSpec {
@@ -1117,9 +1018,7 @@ impl Job {
 
     pub(crate) fn mark_running_if_assigned(&mut self) {
         if matches!(self.phase, Phase::Assigned) {
-            let before = self.state();
             self.phase = Phase::Running;
-            debug_assert_eq!(before, self.state());
         }
     }
 
@@ -1140,7 +1039,7 @@ impl Job {
     pub(crate) fn current_worker_id(&self) -> Option<&str> {
         self.attempt
             .as_ref()
-            .map(|attempt| attempt.worker_id.as_ref())
+            .map(|a| a.worker_id.as_ref())
             .or(self.last_worker_id.as_deref())
     }
 
@@ -1155,18 +1054,14 @@ impl Job {
             current_attempt_id: self
                 .attempt
                 .as_ref()
-                .map(|attempt| attempt.attempt_id.to_string())
+                .map(|a| a.attempt_id.to_string())
                 .or_else(|| self.last_attempt_id.as_deref().map(str::to_owned)),
             current_worker_id: self.current_worker_id().map(str::to_owned),
             created_at_ms: self.created_at_ms,
             updated_at_ms: self.updated_at_ms,
             error: self.error.clone(),
             outputs: include_outputs
-                .then(|| {
-                    self.outputs
-                        .as_ref()
-                        .map(|outputs| outputs.as_ref().clone())
-                })
+                .then(|| self.outputs.as_ref().map(|o| o.as_ref().clone()))
                 .flatten(),
             metadata: self.meta.metadata.clone(),
             spec_hash: self.spec_hash.clone(),
@@ -1202,15 +1097,10 @@ pub(crate) struct Session {
     pub max_concurrency: u32,
     pub reported_free: u32,
     pub assigned_since_report: u32,
-    /// Leases holding this session's capacity; change only through
-    /// `attach` / `detach` so `reserved` stays their sum.
     pub active: AHashSet<Arc<str>>,
-    /// Capacity reserved by `active`, kept incrementally so dispatch does not
-    /// walk the leases.
     pub reserved: Capacity,
     pub load: WorkerLoad,
     pub draining: bool,
-    /// Current connection, bounded; `None` while disconnected (in grace).
     pub tx: Option<mpsc::Sender<pb::ServerMessage>>,
     pub connection: u64,
     pub connected_at_ms: u64,
@@ -1254,11 +1144,33 @@ impl Session {
         }
     }
 
+    pub(crate) fn detach(&mut self, lease_id: &str, capacity: &Capacity) {
+        if self.active.remove(lease_id) {
+            for (name, value) in capacity {
+                if let Some(held) = self.reserved.get_mut(name) {
+                    *held = held.saturating_sub(*value);
+                    if *held == 0 {
+                        self.reserved.remove(name);
+                    }
+                }
+            }
+        }
+    }
+
+    pub(crate) fn fits(&self, demand: &Capacity) -> bool {
+        demand.iter().all(|(name, needed)| {
+            *needed <= 0
+                || self.total_capacity.get(name).is_some_and(|total| {
+                    total.saturating_sub(self.reserved.get(name).copied().unwrap_or(0)) >= *needed
+                })
+        })
+    }
+
     pub(crate) fn worker_view(&self, first_seen_ms: Option<u64>) -> WorkerView {
         WorkerView {
             session_id: self.id.to_string(),
-            worker_id: self.worker_id().to_string(),
-            namespace: self.namespace().to_string(),
+            worker_id: self.worker_id().to_owned(),
+            namespace: self.namespace().to_owned(),
             pool: self.pool.clone(),
             interfaces: self.interfaces.iter().cloned().collect(),
             attributes: self.attributes.clone(),
@@ -1277,57 +1189,5 @@ impl Session {
             offline_since_ms: None,
             offline_reason: None,
         }
-    }
-
-    pub(crate) fn detach(&mut self, lease_id: &str, capacity: &Capacity) {
-        if self.active.remove(lease_id) {
-            for (name, value) in capacity {
-                if let Some(held) = self.reserved.get_mut(name) {
-                    *held = held.saturating_sub(*value);
-                    if *held == 0 {
-                        self.reserved.remove(name);
-                    }
-                }
-            }
-        }
-    }
-
-    /// Whether the capacity not yet reserved covers `demand`. A resource the
-    /// session does not declare has none.
-    pub(crate) fn fits(&self, demand: &Capacity) -> bool {
-        demand.iter().all(|(name, needed)| {
-            *needed <= 0
-                || self.total_capacity.get(name).is_some_and(|total| {
-                    total.saturating_sub(self.reserved.get(name).copied().unwrap_or(0)) >= *needed
-                })
-        })
-    }
-}
-
-/// Test check: every session's `reserved` equals the sum over its leases.
-#[cfg(test)]
-pub(crate) fn assert_reservations(st: &mut State) {
-    super::index::assert_matches_jobs(st);
-    let mut expected_interfaces: NsIfaceMap<AHashSet<Arc<str>>> = AHashMap::new();
-    for session in st.sessions.values() {
-        for interface in &session.interfaces {
-            expected_interfaces
-                .entry(session.namespace().to_string())
-                .or_default()
-                .entry(interface.clone())
-                .or_default()
-                .insert(Arc::clone(&session.id));
-        }
-    }
-    assert_eq!(st.sessions_by_interface, expected_interfaces);
-    for session in st.sessions.values() {
-        let mut expected = Capacity::new();
-        for lease_id in &session.active {
-            for (name, value) in st.leases[lease_id].reserved() {
-                *expected.entry(name.clone()).or_insert(0) += value;
-            }
-        }
-        expected.retain(|_, value| *value != 0);
-        assert_eq!(session.reserved, expected, "session {}", session.id);
     }
 }

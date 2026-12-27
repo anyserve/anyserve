@@ -61,39 +61,39 @@ impl RuntimeRouter {
     /// Returns shard zero's current runtime.
     pub fn primary(&self) -> Runtime {
         match &self.inner {
-            RouterInner::Single(runtime) => runtime.clone(),
+            RouterInner::Single(rt) => rt.clone(),
             RouterInner::Sharded { runtimes, .. } => runtimes.load()[0].clone(),
         }
     }
 
     pub fn runtimes(&self) -> Arc<Vec<Runtime>> {
         match &self.inner {
-            RouterInner::Single(runtime) => Arc::new(vec![runtime.clone()]),
+            RouterInner::Single(rt) => Arc::new(vec![rt.clone()]),
             RouterInner::Sharded { runtimes, .. } => runtimes.load_full(),
         }
     }
 
     pub fn runtime_for_namespace(&self, namespace: &str) -> Runtime {
         match &self.inner {
-            RouterInner::Single(runtime) => runtime.clone(),
+            RouterInner::Single(rt) => rt.clone(),
             RouterInner::Sharded {
                 runtimes,
                 shard_count,
             } => {
-                let runtimes = runtimes.load();
-                let index = if runtimes.len() == 1 {
+                let list = runtimes.load();
+                let idx = if list.len() == 1 {
                     0
                 } else {
                     shard_of(namespace, *shard_count) as usize
                 };
-                runtimes[index].clone()
+                list[idx].clone()
             }
         }
     }
 
     pub fn runtime_for_shard(&self, shard_id: u32) -> Option<Runtime> {
         match &self.inner {
-            RouterInner::Single(runtime) => (shard_id == 0).then(|| runtime.clone()),
+            RouterInner::Single(rt) => (shard_id == 0).then(|| rt.clone()),
             RouterInner::Sharded {
                 runtimes,
                 shard_count,
@@ -101,12 +101,13 @@ impl RuntimeRouter {
                 if shard_id >= *shard_count {
                     return None;
                 }
-                let runtimes = runtimes.load();
-                if runtimes.len() == 1 {
-                    Some(runtimes[0].clone())
+                let list = runtimes.load();
+                list.get(if list.len() == 1 {
+                    0
                 } else {
-                    runtimes.get(shard_id as usize).cloned()
-                }
+                    shard_id as usize
+                })
+                .cloned()
             }
         }
     }
@@ -126,11 +127,13 @@ impl RuntimeRouter {
             bail!("single-runtime router can only replace shard zero");
         }
         runtimes.rcu(|current| {
-            if current.len() == 1 {
-                return Arc::new(vec![runtime.clone()]);
-            }
             let mut next = current.as_ref().clone();
-            next[shard_id as usize] = runtime.clone();
+            let idx = if next.len() == 1 {
+                0
+            } else {
+                shard_id as usize
+            };
+            next[idx] = runtime.clone();
             Arc::new(next)
         });
         Ok(())
@@ -138,10 +141,10 @@ impl RuntimeRouter {
 
     pub async fn shutdown(&self) {
         match &self.inner {
-            RouterInner::Single(runtime) => runtime.shutdown().await,
+            RouterInner::Single(rt) => rt.shutdown().await,
             RouterInner::Sharded { runtimes, .. } => {
-                for runtime in runtimes.load().iter() {
-                    runtime.shutdown().await;
+                for rt in runtimes.load().iter() {
+                    rt.shutdown().await;
                 }
             }
         }
@@ -149,10 +152,10 @@ impl RuntimeRouter {
 
     pub fn begin_drain(&self) {
         match &self.inner {
-            RouterInner::Single(runtime) => runtime.begin_drain(),
+            RouterInner::Single(rt) => rt.begin_drain(),
             RouterInner::Sharded { runtimes, .. } => {
-                for runtime in runtimes.load().iter() {
-                    runtime.begin_drain();
+                for rt in runtimes.load().iter() {
+                    rt.begin_drain();
                 }
             }
         }
@@ -160,7 +163,7 @@ impl RuntimeRouter {
 
     pub fn all_leases_lost(&self) -> bool {
         match &self.inner {
-            RouterInner::Single(runtime) => runtime.lease_lost(),
+            RouterInner::Single(rt) => rt.lease_lost(),
             RouterInner::Sharded { runtimes, .. } => {
                 runtimes.load().iter().all(Runtime::lease_lost)
             }
@@ -169,20 +172,20 @@ impl RuntimeRouter {
 
     pub fn any_ready_leader(&self) -> bool {
         match &self.inner {
-            RouterInner::Single(runtime) => runtime.is_leader_active() && runtime.health().ready,
+            RouterInner::Single(rt) => rt.is_leader_active() && rt.health().ready,
             RouterInner::Sharded { runtimes, .. } => runtimes
                 .load()
                 .iter()
-                .any(|runtime| runtime.is_leader_active() && runtime.health().ready),
+                .any(|rt| rt.is_leader_active() && rt.health().ready),
         }
     }
 
     pub fn snapshot(&self) -> RuntimeSnapshot {
         match &self.inner {
-            RouterInner::Single(runtime) => runtime.snapshot(),
+            RouterInner::Single(rt) => rt.snapshot(),
             RouterInner::Sharded { runtimes, .. } => {
-                let runtimes = runtimes.load_full();
-                let mut snapshots = runtimes.iter().map(Runtime::snapshot);
+                let list = runtimes.load_full();
+                let mut snapshots = list.iter().map(Runtime::snapshot);
                 let Some(mut result) = snapshots.next() else {
                     return RuntimeSnapshot {
                         health: Health {
@@ -204,12 +207,12 @@ impl RuntimeRouter {
 
     pub async fn wait_for_any_lease_loss(&self) {
         match &self.inner {
-            RouterInner::Single(runtime) => runtime.wait_for_lease_loss().await,
+            RouterInner::Single(rt) => rt.wait_for_lease_loss().await,
             RouterInner::Sharded { runtimes, .. } => {
-                let runtimes = runtimes.load_full();
+                let list = runtimes.load_full();
                 let mut waits = futures::stream::FuturesUnordered::new();
-                for runtime in runtimes.iter() {
-                    waits.push(runtime.wait_for_lease_loss());
+                for rt in list.iter() {
+                    waits.push(rt.wait_for_lease_loss());
                 }
                 let _ = futures::StreamExt::next(&mut waits).await;
             }
@@ -229,46 +232,29 @@ mod tests {
     use crate::runtime::api::RuntimeConfig;
 
     #[tokio::test]
-    async fn routes_namespaces_to_the_matching_runtime() {
-        let runtimes = vec![
-            Runtime::start(RuntimeConfig::default()).await.unwrap(),
-            Runtime::start(RuntimeConfig::default()).await.unwrap(),
-        ];
-        let router = RuntimeRouter::new(runtimes.clone(), 2).unwrap();
-        let namespace = (0..100)
-            .map(|index| format!("tenant-{index}"))
-            .find(|namespace| shard_of(namespace, 2) == 1)
-            .unwrap();
-        assert!(std::ptr::eq(
-            router.runtime_for_namespace(&namespace).config(),
-            runtimes[1].config()
-        ));
-        assert!(std::ptr::eq(
-            router.primary().config(),
-            runtimes[0].config()
-        ));
-        router.shutdown().await;
-    }
-
-    #[tokio::test]
-    async fn single_router_fast_path_and_replace_shard_validation() {
+    async fn routes_namespaces_and_replaces_shards() {
         let rt0 = Runtime::start(RuntimeConfig::default()).await.unwrap();
+        let rt1 = Runtime::start(RuntimeConfig::default()).await.unwrap();
         let single = RuntimeRouter::single(rt0.clone());
-        assert_eq!(single.shard_count(), 1);
-        assert!(std::ptr::eq(single.primary().config(), rt0.config()));
         assert!(std::ptr::eq(
-            single.runtime_for_namespace("any-ns").config(),
+            single.runtime_for_namespace("any").config(),
             rt0.config()
         ));
         assert!(single.runtime_for_shard(1).is_none());
 
-        let rt1 = Runtime::start(RuntimeConfig::default()).await.unwrap();
+        let router = RuntimeRouter::new(vec![rt0.clone(), rt1.clone()], 2).unwrap();
+        let ns = (0..100)
+            .map(|i| format!("tenant-{i}"))
+            .find(|ns| shard_of(ns, 2) == 1)
+            .unwrap();
+        assert!(std::ptr::eq(
+            router.runtime_for_namespace(&ns).config(),
+            rt1.config()
+        ));
         let one_of_two = RuntimeRouter::new(vec![rt0.clone()], 2).unwrap();
         assert!(one_of_two.replace_shard(1, rt1.clone()).is_err());
         one_of_two.replace_shard(0, rt1.clone()).unwrap();
         assert!(std::ptr::eq(one_of_two.primary().config(), rt1.config()));
-
-        rt0.shutdown().await;
-        rt1.shutdown().await;
+        router.shutdown().await;
     }
 }

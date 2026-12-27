@@ -54,7 +54,7 @@ Run the matching suite when touching cross-language or deployment boundaries:
   python clients/python/tests/sdk_e2e.py
   python clients/python/tests/native_do_e2e.py
   ```
-- **Console frontend** (`console/` or `crates/anyserve-cli/src/serve_console/{api,handlers,snapshot,metrics}.rs`):
+- **Console frontend** (`console/` or `crates/anyserve-cli/src/serve_console/{handlers,snapshot,metrics,settings}.rs`):
   ```bash
   npm --prefix console test && npm --prefix console run build
   ```

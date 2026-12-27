@@ -6,42 +6,29 @@
 
 use std::borrow::Cow;
 use std::pin::Pin;
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
 use anyserve_proto::v2::{self as pb, client_client::ClientClient, client_server::Client};
 use futures::{Stream, StreamExt};
 use pin_project_lite::pin_project;
-use tonic::metadata::AsciiMetadataKey;
 use tonic::transport::Channel;
 use tonic::{Request, Response, Status, Streaming};
 
 use crate::auth::{
-    AuthPolicy, DEFAULT_NAMESPACE, INVALIDATED_TOKEN_MESSAGE, NAMESPACE_HEADER, Principal,
-    validate_namespace, wait_optional_credential_invalidated,
+    AuthPolicy, DEFAULT_NAMESPACE, INVALIDATED_TOKEN_MESSAGE, Principal,
+    namespace_from_grpc_metadata, wait_optional_credential_invalidated,
 };
 use crate::grpc_forward::{self, ChannelPool};
 use crate::router::RuntimeRouter;
 use crate::runtime::{Runtime, api};
 
-static NAMESPACE_HEADER_KEY: LazyLock<AsciiMetadataKey> =
-    LazyLock::new(|| AsciiMetadataKey::from_static(NAMESPACE_HEADER));
-
 fn request_namespace<T>(request: &Request<T>) -> Result<Cow<'_, str>, Status> {
     if let Some(principal) = request.extensions().get::<Principal>() {
         return Ok(Cow::Borrowed(principal.namespace.as_str()));
     }
-    match request
-        .metadata()
-        .get(&*NAMESPACE_HEADER_KEY)
-        .and_then(|value| value.to_str().ok())
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-    {
-        Some(ns) => validate_namespace(ns).map(Cow::Borrowed),
-        None => Ok(Cow::Borrowed(DEFAULT_NAMESPACE)),
-    }
+    namespace_from_grpc_metadata(request.metadata())
 }
 
 fn merge_grpc_trace_headers(
@@ -71,6 +58,7 @@ pub struct ClientGrpcService {
     router: RuntimeRouter,
     channels: ChannelPool,
 }
+
 impl ClientGrpcService {
     pub fn new(runtime: Runtime) -> Self {
         Self::from_router(RuntimeRouter::single(runtime))
@@ -112,6 +100,7 @@ impl ClientGrpcService {
             }
         }
     }
+
     async fn dispatch_unary<Req, Resp, Fwd, FwdFut, Loc, LocFut>(
         &self,
         request: Request<Req>,
@@ -139,9 +128,8 @@ impl ClientGrpcService {
 type BoxedEventStream = Pin<Box<dyn Stream<Item = Result<pb::ExecutionEvent, Status>> + Send>>;
 
 pin_project! {
-    /// Direct `Stream` for non-streaming-input invocations without expiring
-    /// bearer credentials: avoids `async_stream` and `tokio::select!` overhead
-    /// per output frame while preserving `CancelOnDrop` and unexpected-input checks.
+    /// Zero-`async_stream` fast path for non-streaming-input invocations without
+    /// expiring bearer credentials.
     struct DirectInvokeStream {
         execution: api::Execution,
         incoming: Option<Streaming<pb::InvokeRequest>>,
@@ -169,9 +157,7 @@ impl Stream for DirectInvokeStream {
                     *this.done = true;
                     return Poll::Ready(Some(Err(status)));
                 }
-                Poll::Ready(None) => {
-                    *this.incoming = None;
-                }
+                Poll::Ready(None) => *this.incoming = None,
                 Poll::Pending => {}
             }
         }
@@ -200,18 +186,9 @@ impl Stream for DirectInvokeStream {
 pin_project! {
     #[project = InvokeResponseProj]
     enum InvokeResponseInner {
-        Direct {
-            #[pin]
-            stream: DirectInvokeStream,
-        },
-        Forwarded {
-            #[pin]
-            stream: Streaming<pb::ExecutionEvent>,
-        },
-        Boxed {
-            #[pin]
-            stream: BoxedEventStream,
-        },
+        Direct { #[pin] stream: DirectInvokeStream },
+        Forwarded { #[pin] stream: Streaming<pb::ExecutionEvent> },
+        Boxed { #[pin] stream: BoxedEventStream },
     }
 }
 
@@ -237,17 +214,9 @@ impl Stream for InvokeResponseStream {
 pin_project! {
     #[project = WatchResponseProj]
     enum WatchResponseInner {
-        Direct {
-            stream: api::EventStream,
-        },
-        Forwarded {
-            #[pin]
-            stream: Streaming<pb::ExecutionEvent>,
-        },
-        Boxed {
-            #[pin]
-            stream: BoxedEventStream,
-        },
+        Direct { stream: api::EventStream },
+        Forwarded { #[pin] stream: Streaming<pb::ExecutionEvent> },
+        Boxed { #[pin] stream: BoxedEventStream },
     }
 }
 
@@ -280,7 +249,7 @@ impl Client for ClientGrpcService {
     ) -> Result<Response<pb::SubmitResponse>, Status> {
         self.dispatch_unary(
             request,
-            |mut client, req| async move { client.submit(req).await },
+            |mut c, r| async move { c.submit(r).await },
             |runtime, namespace, req| async move {
                 let (headers, _, mut inner) = req.into_parts();
                 merge_grpc_trace_headers(inner.spec.as_mut(), &headers);
@@ -300,7 +269,7 @@ impl Client for ClientGrpcService {
                 endpoint,
                 mut client,
             } => {
-                let response = self.channels.finish(
+                let resp = self.channels.finish(
                     &endpoint,
                     client
                         .invoke(grpc_forward::forward_stream(request, true))
@@ -308,7 +277,7 @@ impl Client for ClientGrpcService {
                 )?;
                 return Ok(Response::new(InvokeResponseStream {
                     inner: InvokeResponseInner::Forwarded {
-                        stream: response.into_inner(),
+                        stream: resp.into_inner(),
                     },
                 }));
             }
@@ -321,7 +290,7 @@ impl Client for ClientGrpcService {
         let first = crate::worker_service::next_message_with_timeout(&mut incoming, timeout)
             .await
             .map_err(|_| Status::deadline_exceeded("no invocation Start received"))?;
-        let mut start = match first?.and_then(|message| message.msg) {
+        let mut start = match first?.and_then(|m| m.msg) {
             Some(pb::invoke_request::Msg::Start(start)) => start,
             _ => {
                 return Err(Status::invalid_argument(
@@ -335,11 +304,11 @@ impl Client for ClientGrpcService {
         merge_grpc_trace_headers(start.spec.as_mut(), &headers);
         let mut execution = start_invoke(&runtime, namespace, start).await?;
         let input = execution.take_input();
-        let has_credential_expiry = auth.is_some()
+        let has_expiry = auth.is_some()
             && principal
                 .as_ref()
                 .is_some_and(|p| p.jti.is_some() || p.exp.is_some());
-        if input.is_none() && !has_credential_expiry {
+        if input.is_none() && !has_expiry {
             return Ok(Response::new(InvokeResponseStream {
                 inner: InvokeResponseInner::Direct {
                     stream: DirectInvokeStream {
@@ -350,39 +319,43 @@ impl Client for ClientGrpcService {
                 },
             }));
         }
-        let stream = async_stream::try_stream! {
-            // Execution owns the cancellation guard. Its Drop runs even if the
-            // HTTP/2 caller disappears before this generator is first polled.
+        let stream = async_stream::stream! {
             let pump = pump_input(incoming, input);
             let invalidated = wait_optional_credential_invalidated(auth.as_deref(), principal.as_ref());
             tokio::pin!(pump);
             tokio::pin!(invalidated);
             let mut input_done = false;
             loop {
-                enum Next {
-                    Invalidated,
-                    Input(Result<(), Status>),
-                    Event(Option<Result<api::ExecutionEvent, crate::error::RuntimeError>>),
-                }
-                let next = tokio::select! {
+                tokio::select! {
                     biased;
-                    _ = &mut invalidated => Next::Invalidated,
-                    result = &mut pump, if !input_done => Next::Input(result),
-                    next = execution.next() => Next::Event(next),
-                };
-                match next {
-                    Next::Invalidated => {
+                    _ = &mut invalidated => {
                         if let Some(auth) = &auth {
                             auth.record_rejection();
                         }
-                        Err(Status::unauthenticated(INVALIDATED_TOKEN_MESSAGE))?;
+                        yield Err(Status::unauthenticated(INVALIDATED_TOKEN_MESSAGE));
+                        break;
                     }
-                    Next::Input(result) => { result?; input_done = true; }
-                    Next::Event(next) => {
-                        let event = next.ok_or_else(|| Status::unavailable("execution ended without a terminal event"))??;
-                        let terminal = matches!(event.kind, api::EventKind::Finished { .. });
-                        yield event_to_proto(event);
-                        if terminal { break; }
+                    result = &mut pump, if !input_done => {
+                        if let Err(err) = result {
+                            yield Err(err);
+                            break;
+                        }
+                        input_done = true;
+                    }
+                    next = execution.next() => match next {
+                        Some(Ok(event)) => {
+                            let terminal = matches!(event.kind, api::EventKind::Finished { .. });
+                            yield Ok(event_to_proto(event));
+                            if terminal { break; }
+                        }
+                        Some(Err(err)) => {
+                            yield Err(Status::from(err));
+                            break;
+                        }
+                        None => {
+                            yield Err(Status::unavailable("execution ended without a terminal event"));
+                            break;
+                        }
                     }
                 }
             }
@@ -404,13 +377,13 @@ impl Client for ClientGrpcService {
                 endpoint,
                 mut client,
             } => {
-                let response = self.channels.finish(
+                let resp = self.channels.finish(
                     &endpoint,
                     client.watch(grpc_forward::forwarded_request(request)).await,
                 )?;
                 return Ok(Response::new(WatchResponseStream {
                     inner: WatchResponseInner::Forwarded {
-                        stream: response.into_inner(),
+                        stream: resp.into_inner(),
                     },
                 }));
             }
@@ -439,10 +412,7 @@ impl Client for ClientGrpcService {
                         }
                         next = events.next() => match next {
                             Some(Ok(event)) => yield Ok(event_to_proto(event)),
-                            Some(Err(err)) => {
-                                yield Err(Status::from(err));
-                                break;
-                            }
+                            Some(Err(err)) => { yield Err(Status::from(err)); break; }
                             None => break,
                         }
                     }
@@ -465,33 +435,35 @@ impl Client for ClientGrpcService {
     ) -> Result<Response<pb::Job>, Status> {
         self.dispatch_unary(
             request,
-            |mut client, req| async move { client.get_job(req).await },
+            |mut c, r| async move { c.get_job(r).await },
             |runtime, namespace, req| async move {
                 get_job_request(&runtime, &namespace, req.into_inner()).await
             },
         )
         .await
     }
+
     async fn cancel(
         &self,
         request: Request<pb::CancelRequest>,
     ) -> Result<Response<pb::Job>, Status> {
         self.dispatch_unary(
             request,
-            |mut client, req| async move { client.cancel(req).await },
+            |mut c, r| async move { c.cancel(r).await },
             |runtime, namespace, req| async move {
                 cancel_request(&runtime, &namespace, req.into_inner()).await
             },
         )
         .await
     }
+
     async fn list_jobs(
         &self,
         request: Request<pb::ListJobsRequest>,
     ) -> Result<Response<pb::ListJobsResponse>, Status> {
         self.dispatch_unary(
             request,
-            |mut client, req| async move { client.list_jobs(req).await },
+            |mut c, r| async move { c.list_jobs(r).await },
             |runtime, namespace, req| async move {
                 list_jobs_request(&runtime, namespace, req.into_inner()).await
             },
@@ -500,13 +472,16 @@ impl Client for ClientGrpcService {
     }
 }
 
+fn non_default_namespace(namespace: impl Into<Cow<'static, str>>) -> Option<String> {
+    let ns = namespace.into();
+    (ns.as_ref() != DEFAULT_NAMESPACE).then(|| ns.into_owned())
+}
+
 pub(crate) async fn submit_request(
     runtime: &Runtime,
     namespace: impl Into<Cow<'static, str>>,
     request: pb::SubmitRequest,
 ) -> Result<pb::SubmitResponse, Status> {
-    let namespace = namespace.into();
-    let namespace = (namespace.as_ref() != DEFAULT_NAMESPACE).then(|| namespace.into_owned());
     let conflict = match pb::ConflictPolicy::try_from(request.conflict_policy) {
         Ok(pb::ConflictPolicy::Fail) => api::ConflictPolicy::Fail,
         Ok(pb::ConflictPolicy::UseExisting | pb::ConflictPolicy::Unspecified) => {
@@ -517,7 +492,7 @@ pub(crate) async fn submit_request(
     let result = runtime
         .submit(api::SubmitRequest {
             job_id: nonempty(request.job_id),
-            namespace,
+            namespace: non_default_namespace(namespace),
             conflict,
             spec: spec_from_proto(
                 request
@@ -537,11 +512,9 @@ pub(crate) async fn start_invoke(
     namespace: impl Into<Cow<'static, str>>,
     start: pb::InvokeStart,
 ) -> Result<api::Execution, Status> {
-    let namespace = namespace.into();
-    let namespace = (namespace.as_ref() != DEFAULT_NAMESPACE).then(|| namespace.into_owned());
     Ok(runtime
         .invoke(api::InvokeRequest {
-            namespace,
+            namespace: non_default_namespace(namespace),
             spec: spec_from_proto(
                 start
                     .spec
@@ -692,6 +665,7 @@ pub fn object_from_proto(object: pb::Object) -> Result<api::Object, Status> {
         None => Err(Status::invalid_argument("object body is required")),
     }
 }
+
 pub fn object_to_proto(object: api::Object) -> pb::Object {
     match object {
         api::Object::Inline { data, metadata } => pb::Object {
@@ -704,6 +678,7 @@ pub fn object_to_proto(object: api::Object) -> pb::Object {
         },
     }
 }
+
 pub fn job_to_proto(job: api::JobView) -> pb::Job {
     pb::Job {
         job_id: job.job_id,
@@ -730,6 +705,7 @@ pub fn job_to_proto(job: api::JobView) -> pb::Job {
         spec_hash: job.spec_hash,
     }
 }
+
 pub fn event_to_proto(event: api::ExecutionEvent) -> pb::ExecutionEvent {
     let kind = match event.kind {
         api::EventKind::Accepted => pb::execution_event::Event::Accepted(pb::Accepted {}),
@@ -775,6 +751,7 @@ pub fn event_to_proto(event: api::ExecutionEvent) -> pb::ExecutionEvent {
         event: Some(kind),
     }
 }
+
 pub fn error_to_proto(error: api::ErrorInfo) -> pb::ErrorInfo {
     pb::ErrorInfo {
         code: error.code,
@@ -782,6 +759,7 @@ pub fn error_to_proto(error: api::ErrorInfo) -> pb::ErrorInfo {
         retryable: error.retryable,
     }
 }
+
 pub(crate) fn state_to_proto(state: api::JobState) -> i32 {
     (match state {
         api::JobState::Queued => pb::JobState::Queued,
@@ -791,6 +769,7 @@ pub(crate) fn state_to_proto(state: api::JobState) -> i32 {
         api::JobState::Cancelled => pb::JobState::Cancelled,
     }) as i32
 }
+
 fn state_from_proto(state: i32) -> Result<api::JobState, Status> {
     Ok(match pb::JobState::try_from(state) {
         Ok(pb::JobState::Queued) => api::JobState::Queued,
@@ -801,9 +780,11 @@ fn state_from_proto(state: i32) -> Result<api::JobState, Status> {
         _ => return Err(Status::invalid_argument("unknown job state")),
     })
 }
-fn nonempty(value: String) -> Option<String> {
-    (!value.is_empty()).then_some(value)
-}
+
 fn milliseconds(value: u64) -> Option<Duration> {
     (value > 0).then(|| Duration::from_millis(value))
+}
+
+fn nonempty(value: String) -> Option<String> {
+    (!value.is_empty()).then_some(value)
 }

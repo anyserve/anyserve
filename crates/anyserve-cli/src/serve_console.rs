@@ -1,4 +1,3 @@
-mod api;
 #[cfg(any(feature = "embed-console", test))]
 mod embedded_ui;
 mod handlers;
@@ -8,25 +7,18 @@ mod snapshot;
 #[cfg(test)]
 mod tests;
 
-#[cfg(test)]
-use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use anyhow::{Context, Result};
+use anyserve_core::auth::AuthPolicy;
+use anyserve_core::router::RuntimeRouter;
 use axum::serve;
 use tokio::sync::watch;
 
-use anyserve_core::auth::AuthPolicy;
-use anyserve_core::router::RuntimeRouter;
-#[cfg(test)]
-use anyserve_core::runtime::Runtime;
-
 use crate::serve_config::{RuntimeMode, ServeConsoleConfig};
-
-use api::{AppState, ControlPlaneStatic, runtime_mode_summary};
-use handlers::router as console_router;
+use snapshot::{AppState, ControlPlaneStatic, runtime_mode_summary};
 
 #[derive(Clone, Debug, Default)]
 pub struct ControlPlaneMetadata {
@@ -53,31 +45,6 @@ pub(crate) fn format_host_port(host: &str, port: u16) -> String {
     }
 }
 
-#[cfg(test)]
-pub async fn run_server(
-    addr: SocketAddr,
-    runtime: Runtime,
-    config: ServeConsoleConfig,
-    control_plane: ControlPlaneMetadata,
-    runtime_mode: RuntimeMode,
-    auth: Arc<AuthPolicy>,
-    shutdown: watch::Receiver<bool>,
-) -> Result<()> {
-    let listener = tokio::net::TcpListener::bind(addr)
-        .await
-        .with_context(|| format!("bind console listener {addr}"))?;
-    run_server_with_router(
-        listener,
-        RuntimeRouter::single(runtime),
-        config,
-        control_plane,
-        runtime_mode,
-        auth,
-        shutdown,
-    )
-    .await
-}
-
 pub async fn run_server_with_router(
     listener: tokio::net::TcpListener,
     router: RuntimeRouter,
@@ -100,8 +67,8 @@ pub async fn run_server_with_router(
             config
                 .allowed_origins
                 .into_iter()
-                .map(|origin| origin.trim().to_string())
-                .filter(|origin| !origin.is_empty())
+                .map(|o| o.trim().to_owned())
+                .filter(|o| !o.is_empty())
                 .collect(),
         ),
         mode: runtime_mode_summary(runtime_mode),
@@ -121,7 +88,7 @@ pub async fn run_server_with_router(
         settings: settings::SettingsStore::new(control_plane.settings_path),
     };
 
-    serve(listener, console_router(state))
+    serve(listener, handlers::router(state))
         .with_graceful_shutdown(async move {
             let _ = shutdown.changed().await;
         })

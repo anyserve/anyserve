@@ -68,74 +68,53 @@ impl SqliteStore {
     }
 
     async fn init(pool: SqlitePool) -> Result<Self> {
-        let store = Self { pool };
-        sqlx::query(
-            r#"
-            CREATE TABLE IF NOT EXISTS users (
-                github_id INTEGER PRIMARY KEY,
-                login TEXT NOT NULL,
-                avatar_url TEXT NOT NULL,
-                namespace TEXT NOT NULL UNIQUE,
-                created_at INTEGER NOT NULL,
-                last_login_at INTEGER NOT NULL
-            )
-            "#,
-        )
-        .execute(&store.pool)
-        .await
-        .context("create users table")?;
-
-        sqlx::query(
-            r#"
-            CREATE TABLE IF NOT EXISTS tokens (
-                jti TEXT PRIMARY KEY,
-                github_id INTEGER NOT NULL,
-                namespace TEXT NOT NULL,
-                role TEXT NOT NULL,
-                label TEXT NOT NULL,
-                token_preview TEXT NOT NULL,
-                created_at INTEGER NOT NULL,
-                expires_at INTEGER,
-                revoked_at INTEGER
-            )
-            "#,
-        )
-        .execute(&store.pool)
-        .await
-        .context("create tokens table")?;
-
-        sqlx::query(
-            "CREATE INDEX IF NOT EXISTS idx_tokens_user_created ON tokens(github_id, created_at DESC)",
-        )
-        .execute(&store.pool)
-        .await
-        .context("create tokens user index")?;
-
-        sqlx::query(
-            "CREATE INDEX IF NOT EXISTS idx_tokens_revoked ON tokens(revoked_at) WHERE revoked_at IS NOT NULL",
-        )
-        .execute(&store.pool)
-        .await
-        .context("create tokens revoked index")?;
-
-        sqlx::query(
-            r#"
-            CREATE TABLE IF NOT EXISTS meta (
-                key TEXT PRIMARY KEY,
-                value TEXT NOT NULL
-            )
-            "#,
-        )
-        .execute(&store.pool)
-        .await
-        .context("create meta table")?;
-
-        sqlx::query("INSERT OR IGNORE INTO meta(key, value) VALUES ('revocation_version', '0')")
-            .execute(&store.pool)
-            .await
-            .context("seed revocation_version")?;
-
-        Ok(store)
+        const DDL: &[(&str, &str)] = &[
+            (
+                "create users table",
+                "CREATE TABLE IF NOT EXISTS users (
+                    github_id INTEGER PRIMARY KEY,
+                    login TEXT NOT NULL,
+                    avatar_url TEXT NOT NULL,
+                    namespace TEXT NOT NULL UNIQUE,
+                    created_at INTEGER NOT NULL,
+                    last_login_at INTEGER NOT NULL
+                )",
+            ),
+            (
+                "create tokens table",
+                "CREATE TABLE IF NOT EXISTS tokens (
+                    jti TEXT PRIMARY KEY,
+                    github_id INTEGER NOT NULL,
+                    namespace TEXT NOT NULL,
+                    role TEXT NOT NULL,
+                    label TEXT NOT NULL,
+                    token_preview TEXT NOT NULL,
+                    created_at INTEGER NOT NULL,
+                    expires_at INTEGER,
+                    revoked_at INTEGER
+                )",
+            ),
+            (
+                "create tokens user index",
+                "CREATE INDEX IF NOT EXISTS idx_tokens_user_created ON tokens(github_id, created_at DESC)",
+            ),
+            (
+                "create tokens revoked index",
+                "CREATE INDEX IF NOT EXISTS idx_tokens_revoked ON tokens(revoked_at) WHERE revoked_at IS NOT NULL",
+            ),
+            (
+                "create meta table",
+                "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
+            ),
+            (
+                "seed revocation_version",
+                "INSERT OR IGNORE INTO meta(key, value) VALUES ('revocation_version', '0')",
+            ),
+        ];
+        for &(ctx, sql) in DDL {
+            sqlx::query(sql).execute(&pool).await.context(ctx)?;
+        }
+        Ok(Self { pool })
     }
 
     pub async fn upsert_user(
@@ -200,59 +179,34 @@ impl SqliteStore {
         Ok(out)
     }
 
-    pub async fn revoke_token(&self, github_id: i64, jti: &str, now_secs: u64) -> Result<bool> {
+    async fn revoke_where(&self, github_id: i64, jti: Option<&str>, now_secs: u64) -> Result<u64> {
         let now_i64 = i64::try_from(now_secs).context("timestamp out of range")?;
         let mut tx = self
             .pool
             .begin()
             .await
             .context("begin revoke transaction")?;
-        let res = sqlx::query(
-            r#"
-            UPDATE tokens
-            SET revoked_at = ?1
-            WHERE jti = ?2 AND github_id = ?3 AND revoked_at IS NULL
-            "#,
-        )
-        .bind(now_i64)
-        .bind(jti)
-        .bind(github_id)
-        .execute(&mut *tx)
-        .await
-        .context("mark token revoked")?;
-        let changed = res.rows_affected() > 0;
-        if changed {
-            sqlx::query(
-                "UPDATE meta SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT) WHERE key = 'revocation_version'",
+        let count = match jti {
+            Some(jti) => sqlx::query(
+                "UPDATE tokens SET revoked_at = ?1 WHERE jti = ?2 AND github_id = ?3 AND revoked_at IS NULL",
             )
+            .bind(now_i64)
+            .bind(jti)
+            .bind(github_id)
             .execute(&mut *tx)
             .await
-            .context("increment revocation_version")?;
-        }
-        tx.commit().await.context("commit revoke transaction")?;
-        Ok(changed)
-    }
-
-    pub async fn revoke_all_tokens(&self, github_id: i64, now_secs: u64) -> Result<u64> {
-        let now_i64 = i64::try_from(now_secs).context("timestamp out of range")?;
-        let mut tx = self
-            .pool
-            .begin()
+            .context("mark token revoked")?
+            .rows_affected(),
+            None => sqlx::query(
+                "UPDATE tokens SET revoked_at = ?1 WHERE github_id = ?2 AND revoked_at IS NULL",
+            )
+            .bind(now_i64)
+            .bind(github_id)
+            .execute(&mut *tx)
             .await
-            .context("begin revoke-all transaction")?;
-        let res = sqlx::query(
-            r#"
-            UPDATE tokens
-            SET revoked_at = ?1
-            WHERE github_id = ?2 AND revoked_at IS NULL
-            "#,
-        )
-        .bind(now_i64)
-        .bind(github_id)
-        .execute(&mut *tx)
-        .await
-        .context("revoke all user tokens")?;
-        let count = res.rows_affected();
+            .context("revoke all user tokens")?
+            .rows_affected(),
+        };
         if count > 0 {
             sqlx::query(
                 "UPDATE meta SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT) WHERE key = 'revocation_version'",
@@ -261,8 +215,16 @@ impl SqliteStore {
             .await
             .context("increment revocation_version")?;
         }
-        tx.commit().await.context("commit revoke-all transaction")?;
+        tx.commit().await.context("commit revoke transaction")?;
         Ok(count)
+    }
+
+    pub async fn revoke_token(&self, github_id: i64, jti: &str, now_secs: u64) -> Result<bool> {
+        Ok(self.revoke_where(github_id, Some(jti), now_secs).await? > 0)
+    }
+
+    pub async fn revoke_all_tokens(&self, github_id: i64, now_secs: u64) -> Result<u64> {
+        self.revoke_where(github_id, None, now_secs).await
     }
 
     /// Records a minted token unless the user already holds `max_tokens` active ones;

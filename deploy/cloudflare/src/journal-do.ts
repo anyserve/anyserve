@@ -6,14 +6,6 @@ const DEFAULT_INACTIVITY_TIMEOUT_MS = 10 * 60 * 1000;
 const ACTIVE_WS_INACTIVITY_TIMEOUT_MS = 60 * 60 * 1000;
 const WS_RENEW_THROTTLE_MS = 30 * 1000;
 
-function parseDurationMs(raw: string | undefined, fallback: number): number {
-  if (!raw) {
-    return fallback;
-  }
-  const parsed = Number(raw);
-  return Number.isFinite(parsed) && parsed > 0 ? Math.trunc(parsed) : fallback;
-}
-
 const CONTAINER_PASSTHROUGH_ENV_KEYS = [
   "ANYSERVE_PUBLIC_ENDPOINT",
   "ANYSERVE_SCOPED_TOKENS",
@@ -25,6 +17,11 @@ const CONTAINER_PASSTHROUGH_ENV_KEYS = [
   "RUST_LOG",
 ] as const;
 
+function parseDurationMs(raw: string | undefined, fallback: number): number {
+  const parsed = raw ? Number(raw) : NaN;
+  return Number.isFinite(parsed) && parsed > 0 ? Math.trunc(parsed) : fallback;
+}
+
 export function buildContainerEnvVars(env: Env): Record<string, string> {
   const vars: Record<string, string> = {
     ANYSERVE_CLIENT_TOKENS: env.ANYSERVE_CLIENT_TOKENS ?? "",
@@ -32,25 +29,14 @@ export function buildContainerEnvVars(env: Env): Record<string, string> {
   };
   for (const key of CONTAINER_PASSTHROUGH_ENV_KEYS) {
     const val = env[key];
-    if (val) {
-      vars[key] = val;
-    }
+    if (val) vars[key] = val;
   }
-  const journalToken =
-    env.JOURNAL_INTERNAL_SECRET ?? env.ANYSERVE_CLOUDFLARE_JOURNAL_TOKEN;
-  if (journalToken) {
-    vars.ANYSERVE_CLOUDFLARE_JOURNAL_TOKEN = journalToken;
-  }
+  const journalToken = env.JOURNAL_INTERNAL_SECRET ?? env.ANYSERVE_CLOUDFLARE_JOURNAL_TOKEN;
+  if (journalToken) vars.ANYSERVE_CLOUDFLARE_JOURNAL_TOKEN = journalToken;
   return vars;
 }
 
-function isWebSocketUpgrade(request: Request): boolean {
-  return request.headers.get("upgrade")?.toLowerCase() === "websocket";
-}
-
-function normalizeWebSocketCloseCode(code: number): number {
-  return code === 1005 || code === 1006 ? 1000 : code;
-}
+const normalizeCloseCode = (code: number): number => (code === 1005 || code === 1006 ? 1000 : code);
 
 export class AnyserveControlPlaneDO extends Container<Env> {
   override defaultPort = 3001;
@@ -72,33 +58,26 @@ export class AnyserveControlPlaneDO extends Container<Env> {
     );
     this.envVars = buildContainerEnvVars(env);
     this.journalStorage = new JournalStorage(this.ctx.storage, env.ANYSERVE_R2, {
-      authSecret:
-        env.JOURNAL_INTERNAL_SECRET ?? env.ANYSERVE_CLOUDFLARE_JOURNAL_TOKEN,
+      authSecret: env.JOURNAL_INTERNAL_SECRET ?? env.ANYSERVE_CLOUDFLARE_JOURNAL_TOKEN,
     });
-    this.ctx.blockConcurrencyWhile(async () => {
-      await this.restoreContainerBindings();
-    });
+    this.ctx.blockConcurrencyWhile(() => this.restoreContainerBindings());
   }
 
   get activeWebSocketCount(): number {
     return this.activeWsCount;
   }
 
+  private targetInactivityTimeoutMs(): number {
+    return this.activeWsCount > 0 ? ACTIVE_WS_INACTIVITY_TIMEOUT_MS : this.inactivityTimeoutMs;
+  }
+
   async restoreContainerBindings(): Promise<void> {
     const container = this.ctx.container;
-    if (!container) {
-      return;
-    }
-    const timeoutMs =
-      this.activeWsCount > 0
-        ? ACTIVE_WS_INACTIVITY_TIMEOUT_MS
-        : this.inactivityTimeoutMs;
-    await container.setInactivityTimeout(timeoutMs);
+    if (!container) return;
+    await container.setInactivityTimeout(this.targetInactivityTimeoutMs());
     const gatewayFactory = this.ctx.exports?.JournalGateway;
     if (typeof gatewayFactory === "function") {
-      const gateway = gatewayFactory({
-        props: { doId: this.ctx.id.toString() },
-      });
+      const gateway = gatewayFactory({ props: { doId: this.ctx.id.toString() } });
       await container.interceptOutboundHttp("journal.internal", gateway);
     }
   }
@@ -127,7 +106,7 @@ export class AnyserveControlPlaneDO extends Container<Env> {
       }
       await this.restoreContainerBindings();
     }
-    if (isWebSocketUpgrade(request)) {
+    if (request.headers.get("upgrade")?.toLowerCase() === "websocket") {
       return await this.proxyWebSocket(request);
     }
     return await super.fetch(request);
@@ -135,64 +114,43 @@ export class AnyserveControlPlaneDO extends Container<Env> {
 
   private async refreshContainerInactivityTimeout(force: boolean): Promise<void> {
     const container = this.ctx.container;
-    if (!container) {
-      return;
-    }
+    if (!container) return;
     const now = Date.now();
-    if (!force && now - this.lastWsKeepaliveRefreshMs < WS_RENEW_THROTTLE_MS) {
-      return;
-    }
+    if (!force && now - this.lastWsKeepaliveRefreshMs < WS_RENEW_THROTTLE_MS) return;
     this.lastWsKeepaliveRefreshMs = now;
-    const timeoutMs =
-      this.activeWsCount > 0
-        ? ACTIVE_WS_INACTIVITY_TIMEOUT_MS
-        : this.inactivityTimeoutMs;
-    await container.setInactivityTimeout(timeoutMs);
+    await container.setInactivityTimeout(this.targetInactivityTimeoutMs());
   }
 
   private async proxyWebSocket(request: Request): Promise<Response> {
     const state = await this.getState();
     if (!this.ctx.container?.running || state.status !== "healthy") {
       try {
-        await this.startAndWaitForPorts(this.defaultPort, {
-          abort: request.signal,
-        });
+        await this.startAndWaitForPorts(this.defaultPort, { abort: request.signal });
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
         const lower = message.toLowerCase();
         if (lower.includes("no container instance")) {
-          return new Response(
-            "Control-plane container instance is temporarily unavailable.",
-            { status: 503 },
-          );
+          return new Response("Control-plane container instance is temporarily unavailable.", { status: 503 });
         }
         if (lower.includes("too many containers")) {
           return new Response(message, { status: 429 });
         }
-        return new Response(`Failed to start container: ${message}`, {
-          status: 500,
-        });
+        return new Response(`Failed to start container: ${message}`, { status: 500 });
       }
     }
 
     const container = this.ctx.container;
-    if (!container) {
-      return new Response("Container binding unavailable", { status: 500 });
-    }
+    if (!container) return new Response("Container binding unavailable", { status: 500 });
+
     const tcpPort = container.getTcpPort(this.defaultPort);
     const containerUrl = request.url.replace(/^https?:/i, "http:");
     this.renewActivityTimeout();
 
     const upstream = await tcpPort.fetch(containerUrl, request);
-    if (!upstream.webSocket) {
-      return upstream;
-    }
+    if (!upstream.webSocket) return upstream;
 
     const containerWs = upstream.webSocket;
-    const [client, server] = Object.values(new WebSocketPair()) as [
-      WebSocket,
-      WebSocket,
-    ];
+    const [client, server] = Object.values(new WebSocketPair()) as [WebSocket, WebSocket];
 
     this.activeWsCount += 1;
     this.renewActivityTimeout();
@@ -200,72 +158,38 @@ export class AnyserveControlPlaneDO extends Container<Env> {
 
     let settled = false;
     const onDisconnect = () => {
-      if (settled) {
-        return;
-      }
+      if (settled) return;
       settled = true;
       this.activeWsCount = Math.max(0, this.activeWsCount - 1);
       this.renewActivityTimeout();
-      if (this.activeWsCount === 0) {
-        void this.refreshContainerInactivityTimeout(true);
-      }
+      if (this.activeWsCount === 0) void this.refreshContainerInactivityTimeout(true);
+    };
+
+    const bridge = (src: WebSocket, dst: WebSocket, label: string, peerLabel: string) => {
+      src.addEventListener("message", async (event) => {
+        this.renewActivityTimeout();
+        void this.refreshContainerInactivityTimeout(false);
+        try {
+          dst.send(event.data instanceof Blob ? await event.data.arrayBuffer() : event.data);
+        } catch {
+          onDisconnect();
+          src.close(1011, `Failed to forward message to ${peerLabel}`);
+        }
+      });
+      src.addEventListener("close", (event) => {
+        onDisconnect();
+        dst.close(normalizeCloseCode(event.code), event.reason);
+      });
+      src.addEventListener("error", () => {
+        onDisconnect();
+        dst.close(1011, `${label} WebSocket error`);
+      });
     };
 
     containerWs.accept();
     server.accept();
-
-    server.addEventListener("message", async (event) => {
-      this.renewActivityTimeout();
-      void this.refreshContainerInactivityTimeout(false);
-      try {
-        const data =
-          event.data instanceof Blob
-            ? await event.data.arrayBuffer()
-            : event.data;
-        containerWs.send(data);
-      } catch {
-        onDisconnect();
-        server.close(1011, "Failed to forward message to container");
-      }
-    });
-
-    containerWs.addEventListener("message", async (event) => {
-      this.renewActivityTimeout();
-      void this.refreshContainerInactivityTimeout(false);
-      try {
-        const data =
-          event.data instanceof Blob
-            ? await event.data.arrayBuffer()
-            : event.data;
-        server.send(data);
-      } catch {
-        onDisconnect();
-        containerWs.close(1011, "Failed to forward message to client");
-      }
-    });
-
-    server.addEventListener("close", (event) => {
-      onDisconnect();
-      containerWs.close(
-        normalizeWebSocketCloseCode(event.code),
-        event.reason,
-      );
-    });
-
-    containerWs.addEventListener("close", (event) => {
-      onDisconnect();
-      server.close(normalizeWebSocketCloseCode(event.code), event.reason);
-    });
-
-    server.addEventListener("error", () => {
-      onDisconnect();
-      containerWs.close(1011, "Client WebSocket error");
-    });
-
-    containerWs.addEventListener("error", () => {
-      onDisconnect();
-      server.close(1011, "Container WebSocket error");
-    });
+    bridge(server, containerWs, "Client", "container");
+    bridge(containerWs, server, "Container", "client");
 
     return new Response(null, {
       status: upstream.status,

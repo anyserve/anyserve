@@ -14,13 +14,14 @@ use clap::{Parser, ValueEnum};
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 
-#[derive(Clone, Debug, ValueEnum)]
+#[derive(Clone, Copy, Debug, ValueEnum)]
 enum Mode {
     Submit,
     Invoke,
     InvokeStream,
     Worker,
 }
+
 #[derive(Parser, Debug)]
 struct Args {
     #[arg(long, value_enum, default_value = "worker")]
@@ -53,17 +54,54 @@ fn build_direct_config(relay_url: Option<String>, token: Option<&str>) -> Direct
     cfg
 }
 
+fn echo_spec(inline: Option<&[u8]>) -> v2::JobSpec {
+    v2::JobSpec {
+        demand: Some(v2::Demand {
+            interface: "demo.echo.v1".into(),
+            ..Default::default()
+        }),
+        inputs: inline
+            .map(|b| {
+                vec![v2::Object {
+                    body: Some(v2::object::Body::Inline(b.to_vec().into())),
+                    metadata: HashMap::new(),
+                }]
+            })
+            .unwrap_or_default(),
+        ..Default::default()
+    }
+}
+
+fn worker_hello(worker_id: String) -> v2::Hello {
+    v2::Hello {
+        worker_id,
+        interfaces: vec!["demo.echo.v1".into()],
+        max_concurrency: 1,
+        total_capacity: HashMap::from([("slot".into(), 1)]),
+        ..Default::default()
+    }
+}
+
+fn handle_terminal(finish: v2::ExecutionFinished) -> Result<()> {
+    if finish.state != v2::JobState::Succeeded as i32 {
+        bail!("execution failed: {:?}", finish.error);
+    }
+    for output in finish.outputs {
+        if let Some(v2::object::Body::Inline(bytes)) = output.body {
+            println!("{}", String::from_utf8_lossy(&bytes));
+        }
+    }
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Args::parse();
     match args.mode {
-        Mode::Worker => {
-            if args.direct {
-                direct_worker(&args.endpoint, args.worker_id, args.direct_relay_url).await
-            } else {
-                worker(&args.endpoint, args.worker_id).await
-            }
+        Mode::Worker if args.direct => {
+            direct_worker(&args.endpoint, args.worker_id, args.direct_relay_url).await
         }
+        Mode::Worker => worker(&args.endpoint, args.worker_id).await,
         Mode::InvokeStream => {
             request_stream(&args.endpoint, args.direct, args.direct_relay_url).await
         }
@@ -89,17 +127,7 @@ async fn request(
 ) -> Result<()> {
     let token = std::env::var(anyserve_client::TOKEN_ENV).ok();
     let mut client = ExecutionClient::connect_with_token(endpoint, token.as_deref()).await?;
-    let spec = v2::JobSpec {
-        demand: Some(v2::Demand {
-            interface: "demo.echo.v1".into(),
-            ..Default::default()
-        }),
-        inputs: vec![v2::Object {
-            body: Some(v2::object::Body::Inline(b"hello from Rust".to_vec().into())),
-            metadata: HashMap::new(),
-        }],
-        ..Default::default()
-    };
+    let spec = echo_spec(Some(b"hello from Rust"));
     if direct && !durable {
         client = client.with_direct(build_direct_config(direct_relay_url, token.as_deref()));
         let mut events = client.invoke_direct(spec).await?;
@@ -109,18 +137,11 @@ async fn request(
                 event.job_id, event.sequence, event.attempt_id
             );
             if let Some(v2::execution_event::Event::Finished(finish)) = event.event {
-                if finish.state != v2::JobState::Succeeded as i32 {
-                    bail!("execution failed: {:?}", finish.error);
-                }
-                for output in finish.outputs {
-                    if let Some(v2::object::Body::Inline(bytes)) = output.body {
-                        println!("{}", String::from_utf8_lossy(&bytes));
-                    }
-                }
+                let res = handle_terminal(finish);
                 if let Some(ep) = client.direct_endpoint().await? {
                     ep.close().await;
                 }
-                return Ok(());
+                return res;
             }
         }
         bail!("execution ended without a terminal event")
@@ -142,15 +163,7 @@ async fn request(
             event.job_id, event.sequence, event.attempt_id
         );
         if let Some(v2::execution_event::Event::Finished(finish)) = event.event {
-            if finish.state != v2::JobState::Succeeded as i32 {
-                bail!("execution failed: {:?}", finish.error);
-            }
-            for output in finish.outputs {
-                if let Some(v2::object::Body::Inline(bytes)) = output.body {
-                    println!("{}", String::from_utf8_lossy(&bytes));
-                }
-            }
-            return Ok(());
+            return handle_terminal(finish);
         }
     }
     bail!("execution ended without a terminal event")
@@ -163,13 +176,7 @@ async fn request_stream(
 ) -> Result<()> {
     let token = std::env::var(anyserve_client::TOKEN_ENV).ok();
     let mut client = ExecutionClient::connect_with_token(endpoint, token.as_deref()).await?;
-    let spec = v2::JobSpec {
-        demand: Some(v2::Demand {
-            interface: "demo.echo.v1".into(),
-            ..Default::default()
-        }),
-        ..Default::default()
-    };
+    let spec = echo_spec(None);
     if direct {
         client = client.with_direct(build_direct_config(direct_relay_url, token.as_deref()));
         let mut inv = client.invoke_stream_direct(spec).await?;
@@ -183,39 +190,57 @@ async fn request_stream(
                 }
                 Some(v2::execution_event::Event::Finished(fin)) => {
                     println!();
-                    if fin.state != v2::JobState::Succeeded as i32 {
-                        bail!("execution failed: {:?}", fin.error);
-                    }
                     if let Some(ep) = client.direct_endpoint().await? {
                         ep.close().await;
                     }
-                    return Ok(());
+                    return handle_terminal(fin);
                 }
                 _ => {}
             }
         }
-        bail!("stream ended without terminal event")
-    }
-    let mut inv = client.invoke_stream(spec).await?;
-    inv.send(Bytes::from_static(b"hello ")).await?;
-    inv.send(Bytes::from_static(b"via relay stream")).await?;
-    inv.finish_input().await?;
-    while let Some(event) = inv.events.message().await? {
-        match event.event {
-            Some(v2::execution_event::Event::Output(out)) => {
-                print!("{}", String::from_utf8_lossy(&out.data));
-            }
-            Some(v2::execution_event::Event::Finished(fin)) => {
-                println!();
-                if fin.state != v2::JobState::Succeeded as i32 {
-                    bail!("execution failed: {:?}", fin.error);
+    } else {
+        let mut inv = client.invoke_stream(spec).await?;
+        inv.send(Bytes::from_static(b"hello ")).await?;
+        inv.send(Bytes::from_static(b"via relay stream")).await?;
+        inv.finish_input().await?;
+        while let Some(event) = inv.events.message().await? {
+            match event.event {
+                Some(v2::execution_event::Event::Output(out)) => {
+                    print!("{}", String::from_utf8_lossy(&out.data));
                 }
-                return Ok(());
+                Some(v2::execution_event::Event::Finished(fin)) => {
+                    println!();
+                    return handle_terminal(fin);
+                }
+                _ => {}
             }
-            _ => {}
         }
     }
     bail!("stream ended without terminal event")
+}
+
+async fn recv_welcome(
+    session: &mut WorkerSession,
+) -> Result<(v2::Limits, Duration, tokio::time::Interval)> {
+    let Some(v2::server_message::Msg::Welcome(welcome)) = session
+        .messages
+        .message()
+        .await?
+        .and_then(|message| message.msg)
+    else {
+        bail!("missing Welcome");
+    };
+    let limits = welcome.limits.context("missing limits")?;
+    let heartbeat_timeout = Duration::from_millis(u64::from(welcome.heartbeat_timeout_ms));
+    send(
+        &session.control,
+        v2::worker_message::Msg::Credit(v2::Credit { free_slots: 1 }),
+    )
+    .await?;
+    let heartbeat = tokio::time::interval(Duration::from_millis(u64::from(
+        welcome.heartbeat_interval_ms.max(1),
+    )));
+    Ok((limits, heartbeat_timeout, heartbeat))
 }
 
 async fn direct_worker(
@@ -231,35 +256,11 @@ async fn direct_worker(
     let mut session = DirectWorkerSession::connect(
         endpoint,
         token.as_deref(),
-        v2::Hello {
-            worker_id,
-            interfaces: vec!["demo.echo.v1".into()],
-            max_concurrency: 1,
-            total_capacity: HashMap::from([("slot".into(), 1)]),
-            ..Default::default()
-        },
+        worker_hello(worker_id),
         Arc::clone(&direct_ep),
     )
     .await?;
-    let Some(v2::server_message::Msg::Welcome(welcome)) = session
-        .session
-        .messages
-        .message()
-        .await?
-        .and_then(|message| message.msg)
-    else {
-        bail!("missing Welcome");
-    };
-    let limits = welcome.limits.context("missing limits")?;
-    let heartbeat_timeout = Duration::from_millis(u64::from(welcome.heartbeat_timeout_ms));
-    send(
-        &session.session.control,
-        v2::worker_message::Msg::Credit(v2::Credit { free_slots: 1 }),
-    )
-    .await?;
-    let mut heartbeat = tokio::time::interval(Duration::from_millis(u64::from(
-        welcome.heartbeat_interval_ms.max(1),
-    )));
+    let (limits, heartbeat_timeout, mut heartbeat) = recv_welcome(&mut session.session).await?;
     loop {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {
@@ -311,36 +312,9 @@ async fn direct_worker(
 
 async fn worker(endpoint: &str, worker_id: String) -> Result<()> {
     let token = std::env::var(anyserve_client::TOKEN_ENV).ok();
-    let mut session = WorkerSession::connect(
-        endpoint,
-        token.as_deref(),
-        v2::Hello {
-            worker_id,
-            interfaces: vec!["demo.echo.v1".into()],
-            max_concurrency: 1,
-            total_capacity: HashMap::from([("slot".into(), 1)]),
-            ..Default::default()
-        },
-    )
-    .await?;
-    let Some(v2::server_message::Msg::Welcome(welcome)) = session
-        .messages
-        .message()
-        .await?
-        .and_then(|message| message.msg)
-    else {
-        bail!("missing Welcome");
-    };
-    let limits = welcome.limits.context("missing limits")?;
-    let heartbeat_timeout = Duration::from_millis(u64::from(welcome.heartbeat_timeout_ms));
-    send(
-        &session.control,
-        v2::worker_message::Msg::Credit(v2::Credit { free_slots: 1 }),
-    )
-    .await?;
-    let mut heartbeat = tokio::time::interval(Duration::from_millis(u64::from(
-        welcome.heartbeat_interval_ms.max(1),
-    )));
+    let mut session =
+        WorkerSession::connect(endpoint, token.as_deref(), worker_hello(worker_id)).await?;
+    let (limits, heartbeat_timeout, mut heartbeat) = recv_welcome(&mut session).await?;
     let mut running = JoinSet::new();
     let mut cancellation = None;
     loop {
@@ -384,6 +358,7 @@ async fn worker(endpoint: &str, worker_id: String) -> Result<()> {
         }
     }
 }
+
 async fn send(
     sender: &tokio::sync::mpsc::Sender<v2::WorkerMessage>,
     msg: v2::worker_message::Msg,

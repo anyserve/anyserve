@@ -1,5 +1,4 @@
-//! Stable types of the execution runtime API. Native clients and the client gRPC
-//! service depend only on these and on [`super::Runtime`].
+//! Stable types of the execution runtime API.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -22,27 +21,16 @@ pub(crate) fn metadata_bytes(metadata: &Metadata) -> usize {
     metadata.iter().map(|(k, v)| k.len() + v.len()).sum()
 }
 
-/// Metadata keys that carry transport context rather than job meaning. They
-/// are excluded from the idempotency fingerprint; every other key counts.
+/// Transport metadata keys excluded from the idempotency fingerprint.
 pub const IDENTITY_EXCLUDED_METADATA_KEYS: &[&str] =
     &["traceparent", "tracestate", "baggage", "x-request-id"];
-
-/// Content-addressed metadata keys for URI-referenced payloads (`BYO-Bucket` /
-/// edge object references). When `OBJECT_SHA256_METADATA_KEY` is present on an
-/// `Object::Uri`, `spec_hash` hashes the content digest rather than transient
-/// paths or query strings.
 pub const OBJECT_SHA256_METADATA_KEY: &str = "anyserve.sha256";
 pub const OBJECT_SIZE_METADATA_KEY: &str = "anyserve.size_bytes";
-
-/// Maximum UTF-8 byte length of an interface name (`1..=64` bytes with no ASCII
-/// whitespace or control characters).
 pub const MAX_INTERFACE_BYTES: usize = 64;
-/// Maximum UTF-8 byte length of an error code (`ErrorInfo::code`).
 pub const MAX_ERROR_CODE_BYTES: usize = 128;
-/// Maximum UTF-8 byte length of an error message or cancellation/rejection reason.
 pub const MAX_ERROR_MESSAGE_BYTES: usize = 4096;
+pub const INSPECTION_PREVIEW_BYTES: usize = 4 * 1024;
 
-/// Truncates `s` to at most `max_bytes` UTF-8 bytes without splitting a character.
 pub fn truncate_utf8(mut s: String, max_bytes: usize) -> String {
     if s.len() <= max_bytes {
         return s;
@@ -55,8 +43,6 @@ pub fn truncate_utf8(mut s: String, max_bytes: usize) -> String {
     s
 }
 
-/// Returns `true` when `name` is `1..=MAX_INTERFACE_BYTES` UTF-8 bytes and
-/// contains no ASCII control or whitespace characters.
 pub fn is_valid_interface_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= MAX_INTERFACE_BYTES
@@ -85,7 +71,6 @@ impl Object {
         }
     }
 
-    /// Payload bytes held by the control plane for this object.
     pub fn inline_len(&self) -> usize {
         match self {
             Self::Inline { data, .. } => data.len(),
@@ -112,23 +97,12 @@ pub enum Durability {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExecutionPolicy {
-    /// `None` takes the entry point's default: `Submit` is durable, `Invoke`
-    /// is always ephemeral.
     pub durability: Option<Durability>,
-    /// Higher runs first; clamped to `RuntimeConfig::priority_levels - 1`.
     pub priority: u32,
-    /// Longest time a job may wait queued before an attempt starts.
     pub queue_timeout: Option<Duration>,
-    /// Longest run of one attempt; expiry fails the attempt (retryable).
     pub execution_timeout: Option<Duration>,
-    /// Longest time from acceptance to a terminal state.
     pub total_timeout: Option<Duration>,
-    /// Workers missing a preferred attribute may take the job only after it
-    /// has been queued this long.
     pub spillover_after: Option<Duration>,
-    /// Total attempts including the first; `None` uses the runtime default.
-    /// Whether a failed attempt is retried at all is the worker's call
-    /// (`ErrorInfo::retryable`).
     pub max_attempts: Option<u32>,
     #[serde(default)]
     pub fairness_key: String,
@@ -145,13 +119,10 @@ pub struct JobSpec {
     pub metadata: Metadata,
 }
 
-/// What `Submit` does when the job id already exists.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ConflictPolicy {
-    /// Same fingerprint returns the existing job; a different one conflicts.
     #[default]
     UseExisting,
-    /// Any existing job with this id conflicts.
     Fail,
 }
 
@@ -165,10 +136,8 @@ pub struct SubmitRequest {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum InputMode {
-    /// `spec.inputs` and `spec.params` are the complete input.
     #[default]
     Complete,
-    /// Further input arrives through [`Execution::input`] after start.
     Streaming,
 }
 
@@ -221,8 +190,6 @@ impl ErrorInfo {
     }
 }
 
-/// Stable `ErrorInfo::code` values produced by the runtime. Workers may report
-/// their own codes in addition.
 pub mod codes {
     pub const QUEUE_TIMEOUT: &str = "queue_timeout";
     pub const EXECUTION_TIMEOUT: &str = "execution_timeout";
@@ -246,21 +213,17 @@ pub struct JobView {
     pub state: JobState,
     pub durability: Durability,
     pub interface: String,
-    /// Attempts started so far, including rejected and lost ones.
     pub attempt_count: u32,
     pub current_attempt_id: Option<String>,
     pub current_worker_id: Option<String>,
     pub created_at_ms: u64,
     pub updated_at_ms: u64,
     pub error: Option<ErrorInfo>,
-    /// Filled only when requested and the job succeeded.
     pub outputs: Option<Vec<Object>>,
     pub metadata: Metadata,
     pub spec_hash: String,
 }
 
-/// A job's detail and retained events. Journal replay shares the result buffers
-/// with `job`; request payloads are available only while retained in memory.
 #[derive(Clone, Debug)]
 pub struct JobInspection {
     pub job: JobView,
@@ -268,15 +231,9 @@ pub struct JobInspection {
     pub events: Vec<ExecutionEvent>,
 }
 
-/// Maximum inline bytes per object in a management preview.
-pub const INSPECTION_PREVIEW_BYTES: usize = 4 * 1024;
-
-/// An object's original size and a bounded prefix, never a complete-result API.
-/// URI objects and metadata are preserved without fetching external content.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ObjectPreview {
     pub prefix: Object,
-    /// Original inline length; unknown for a URI.
     pub size_bytes: Option<usize>,
 }
 
@@ -298,9 +255,6 @@ impl From<&Object> for ObjectPreview {
     }
 }
 
-/// Management detail with bounded output prefixes. `job.outputs` is absent;
-/// callers needing full results must use `get_job` or `inspect_job` instead.
-/// Live events share retained buffers; cold replay contains no output payloads.
 #[derive(Clone, Debug)]
 pub struct JobPreview {
     pub job: JobView,
@@ -312,7 +266,6 @@ pub struct JobPreview {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExecutionEvent {
     pub job_id: String,
-    /// Strictly increasing per job, also across control-plane restarts.
     pub sequence: u64,
     pub attempt_id: Option<String>,
     pub at_ms: u64,
@@ -331,13 +284,10 @@ pub enum EventKind {
         metadata: Metadata,
         progress: bool,
     },
-    /// The previous attempt ended without exposing output and a new one will
-    /// be scheduled.
     AttemptRestarted {
         previous_attempt_id: String,
         reason: ErrorInfo,
     },
-    /// Always the last event of a job.
     Finished {
         state: JobState,
         outputs: Vec<Object>,
@@ -351,7 +301,6 @@ enum EventStreamInner {
     Cold(Pin<Box<dyn Stream<Item = Result<ExecutionEvent, RuntimeError>> + Send>>),
 }
 
-/// A stream of job events that ends after `Finished`.
 pub struct EventStream {
     inner: EventStreamInner,
 }
@@ -376,22 +325,13 @@ impl EventStream {
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<anyserve_proto::v2::ExecutionEvent, RuntimeError>>> {
         match &mut self.inner {
-            EventStreamInner::Live(live) => match live.poll_next_entry(cx) {
-                Poll::Pending => Poll::Pending,
-                Poll::Ready(None) => Poll::Ready(None),
-                Poll::Ready(Some(Err(err))) => Poll::Ready(Some(Err(err))),
-                Poll::Ready(Some(Ok(entry))) => {
-                    Poll::Ready(Some(Ok(entry.into_proto(live.job_id()))))
-                }
-            },
-            EventStreamInner::Cold(cold) => match cold.as_mut().poll_next(cx) {
-                Poll::Pending => Poll::Pending,
-                Poll::Ready(None) => Poll::Ready(None),
-                Poll::Ready(Some(Err(err))) => Poll::Ready(Some(Err(err))),
-                Poll::Ready(Some(Ok(event))) => {
-                    Poll::Ready(Some(Ok(crate::client_service::event_to_proto(event))))
-                }
-            },
+            EventStreamInner::Live(live) => live
+                .poll_next_entry(cx)
+                .map(|opt| opt.map(|res| res.map(|e| e.into_proto(live.job_id())))),
+            EventStreamInner::Cold(cold) => cold
+                .as_mut()
+                .poll_next(cx)
+                .map(|opt| opt.map(|res| res.map(crate::client_service::event_to_proto))),
         }
     }
 }
@@ -407,8 +347,6 @@ impl Stream for EventStream {
     }
 }
 
-/// A live execution started by `Invoke`. Dropping it before the job finishes
-/// cancels the job.
 pub struct Execution {
     pub(crate) job_id: String,
     pub(crate) events: EventStream,
@@ -421,8 +359,6 @@ impl Execution {
         &self.job_id
     }
 
-    /// The input sink for `InputMode::Streaming`; `None` otherwise or after it
-    /// was taken.
     pub fn take_input(&mut self) -> Option<InputSink> {
         self.input.take()
     }
@@ -443,11 +379,9 @@ impl Stream for Execution {
     }
 }
 
-/// Streaming input of one ephemeral execution. The whole input is retained
-/// (bounded by `Limits::max_inline_total_bytes`) so a retry can replay it.
 #[derive(Clone)]
 pub struct InputSink {
-    pub(crate) log: Arc<crate::runtime::input::InputLog>,
+    pub(crate) log: Arc<crate::runtime::events::InputLog>,
 }
 
 impl InputSink {
@@ -455,7 +389,6 @@ impl InputSink {
         self.log.push(data, metadata)
     }
 
-    /// Ends the input. Further `send` calls fail.
     pub async fn finish(&self) -> Result<(), RuntimeError> {
         self.log.finish();
         Ok(())
@@ -464,11 +397,9 @@ impl InputSink {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct JobFilter {
-    /// Empty matches every state.
     pub states: Vec<JobState>,
     pub interface: Option<String>,
     pub namespace: Option<String>,
-    /// 0 uses a default page size.
     pub limit: usize,
     pub page_token: Option<String>,
 }
@@ -481,20 +412,15 @@ pub struct JobPage {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct JobQuery {
-    /// Empty matches every state.
     pub states: Vec<JobState>,
     pub interface: Option<String>,
     pub namespace: Option<String>,
     pub worker_id: Option<String>,
     pub search: Option<String>,
-    /// Inclusive lower bound on `created_at_ms`.
     pub from_ms: Option<u64>,
-    /// Exclusive upper bound on `created_at_ms`.
     pub to_ms: Option<u64>,
-    /// 0 uses a default page size.
     pub limit: usize,
     pub page_token: Option<String>,
-    /// 0 skips histogram computation; positive values compute `clamp(8, 96)` buckets.
     pub histogram_buckets: usize,
 }
 
@@ -524,14 +450,10 @@ pub struct JobQueryResult {
     pub histogram: Option<JobHistogram>,
 }
 
-/// Bounded metadata scan in descending (creation time, job id) order.
-/// Archived scans include completed durable jobs; retained scans include live
-/// and recently completed jobs. Neither reads request or result bodies.
 #[derive(Clone, Debug, Default)]
 pub struct JobScan {
     pub archived: bool,
     pub from_ms: u64,
-    /// Exclusive upper bound, fixed across pages by the caller.
     pub to_ms: u64,
     pub limit: usize,
     pub cursor: Option<String>,
@@ -542,7 +464,6 @@ pub struct JobScan {
 pub struct WorkerLoad {
     pub queued: u32,
     pub running: u32,
-    /// 0..1; the worker decides what it measures.
     pub utilization: f64,
     pub custom: BTreeMap<String, f64>,
 }
@@ -564,16 +485,11 @@ pub struct WorkerView {
     pub connected: bool,
     pub connected_at_ms: u64,
     pub last_seen_ms: u64,
-    /// First time this `(namespace, worker_id)` registered with the control plane.
     pub first_seen_ms: u64,
-    /// Set for registry-only entries: the worker has no session anymore.
     pub offline_since_ms: Option<u64>,
     pub offline_reason: Option<String>,
 }
 
-/// Registration record of a worker identity (`namespace`, `worker_id`) that
-/// outlives its sessions, so operators can still see and link to workers that
-/// went offline. Stored as JSON by every journal backend; keep field names stable.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WorkerRecord {
@@ -588,13 +504,11 @@ pub struct WorkerRecord {
     pub last_seen_ms: u64,
     pub last_session_id: String,
     pub last_connected_at_ms: u64,
-    /// `None` while the worker has a live session.
     pub offline_since_ms: Option<u64>,
     pub offline_reason: Option<String>,
 }
 
 impl WorkerRecord {
-    /// Last time the record changed; backends store it for ordering.
     pub fn updated_at_ms(&self) -> u64 {
         self.offline_since_ms
             .unwrap_or(0)
@@ -623,8 +537,6 @@ impl JournalHealth {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Health {
     pub live: bool,
-    /// Accepting new work; false while shutting down or when the journal is
-    /// unavailable.
     pub ready: bool,
     pub journal: JournalHealth,
 }
@@ -644,9 +556,7 @@ pub struct InterfaceStats {
     pub oldest_queued_age_ms: u64,
     pub sessions: usize,
     pub free_slots: u64,
-    /// Registered workers serving this interface that are currently offline.
     pub offline_workers: usize,
-    /// Most recent `last_seen_ms` across live sessions and offline workers.
     pub last_seen_at_ms: Option<u64>,
 }
 
@@ -706,7 +616,6 @@ pub struct WorkerStats {
     pub active_leases: u64,
     pub total_capacity: Capacity,
     pub last_seen_at_ms: Option<u64>,
-    /// Registered workers without a session (not included in `total`).
     pub offline: usize,
 }
 
@@ -744,23 +653,17 @@ pub struct RuntimeStats {
     pub generation: u64,
     pub queued: usize,
     pub running: usize,
-    /// Terminal jobs still held in memory, by outcome.
     pub succeeded: usize,
     pub failed: usize,
     pub cancelled: usize,
     pub retained_jobs: usize,
     pub sessions: usize,
     pub interfaces: BTreeMap<String, InterfaceStats>,
-    /// Keyed by `(namespace, interface, pool)`.
     pub pools: BTreeMap<(String, String, String), PoolStats>,
     pub journal: Option<JournalStats>,
-    /// Bytes held against `max_pending_bytes`.
     pub input_bytes: u64,
-    /// Bytes held against `max_result_bytes`.
     pub result_bytes: u64,
-    /// Bytes held against `max_event_bytes`.
     pub event_bytes: u64,
-    /// Monotonic runtime counters since this Runtime started.
     pub jobs_submitted_total: u64,
     pub jobs_succeeded_total: u64,
     pub jobs_failed_total: u64,
@@ -787,42 +690,29 @@ impl RuntimeStats {
         self.jobs_cancelled_total += other.jobs_cancelled_total;
         self.attempts_started_total += other.attempts_started_total;
         match (self.journal.as_mut(), &other.journal) {
-            (Some(left), Some(right)) => left.merge(right),
-            (None, Some(right)) => self.journal = Some(right.clone()),
+            (Some(l), Some(r)) => l.merge(r),
+            (None, Some(r)) => self.journal = Some(r.clone()),
             _ => {}
         }
-        for (name, stats) in &other.interfaces {
-            self.interfaces
-                .entry(name.clone())
-                .or_default()
-                .merge(stats);
+        for (k, v) in &other.interfaces {
+            self.interfaces.entry(k.clone()).or_default().merge(v);
         }
-        for (key, stats) in &other.pools {
-            self.pools.entry(key.clone()).or_default().merge(stats);
+        for (k, v) in &other.pools {
+            self.pools.entry(k.clone()).or_default().merge(v);
         }
     }
 }
 
-/// Size limits. Every inline budget stays below the 64 MiB gRPC message limit
-/// with room for metadata and framing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Limits {
     pub max_control_message_bytes: u32,
     pub max_chunk_bytes: u32,
     pub attempt_window_bytes: u32,
-    /// Inputs plus params up to this size travel inside `Assign`.
     pub assign_inline_limit: u32,
     pub max_inline_object_bytes: u64,
-    /// Inputs plus params, or all outputs, of one job.
     pub max_inline_total_bytes: u64,
-    /// Keys plus values of job metadata, attributes and output metadata,
-    /// plus interface names.
     pub max_metadata_bytes: u32,
-    /// Input objects of a job, result objects of an attempt, and interfaces
-    /// of a worker.
     pub max_objects: u32,
-    /// Job ids, session ids, pool names and worker ids (interface names use
-    /// [`MAX_INTERFACE_BYTES`]).
     pub max_identifier_bytes: u32,
 }
 
@@ -846,8 +736,6 @@ impl Default for Limits {
 pub struct PoolTier {
     pub pool: String,
     pub spillover_after: Duration,
-    /// Overrides the runtime reconnect grace window for workers in this pool
-    /// (for example 1s for datacenter/spot vs 15s for mobile/edge links).
     pub reconnect_grace: Option<Duration>,
 }
 
@@ -859,8 +747,6 @@ pub struct InterfacePolicy {
     pub pool_tiers: Vec<PoolTier>,
 }
 
-/// Hot-mutable operational runtime settings that can be updated live via the
-/// Console / management API without restarting the control plane.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LiveRuntimeSettings {
     pub heartbeat_interval: Duration,
@@ -881,65 +767,58 @@ pub struct LiveRuntimeSettings {
 }
 
 impl LiveRuntimeSettings {
-    pub fn from_config(config: &RuntimeConfig) -> Self {
+    pub fn from_config(c: &RuntimeConfig) -> Self {
         Self {
-            heartbeat_interval: config.heartbeat_interval,
-            heartbeat_timeout: config.heartbeat_timeout,
-            reconnect_grace: config.reconnect_grace,
-            default_max_attempts: config.default_max_attempts,
-            default_initial_backoff: config.default_initial_backoff,
-            default_max_backoff: config.default_max_backoff,
-            default_max_queue: config.default_max_queue,
-            default_max_in_flight_per_key: config.default_max_in_flight_per_key,
-            max_pending_jobs: config.max_pending_jobs,
-            consumer_stall_timeout: config.consumer_stall_timeout,
-            cancel_grace: config.cancel_grace,
-            terminal_retention: config.terminal_retention,
-            max_terminal_jobs: config.max_terminal_jobs,
-            max_sessions: config.max_sessions,
-            interfaces: config.interfaces.clone(),
+            heartbeat_interval: c.heartbeat_interval,
+            heartbeat_timeout: c.heartbeat_timeout,
+            reconnect_grace: c.reconnect_grace,
+            default_max_attempts: c.default_max_attempts,
+            default_initial_backoff: c.default_initial_backoff,
+            default_max_backoff: c.default_max_backoff,
+            default_max_queue: c.default_max_queue,
+            default_max_in_flight_per_key: c.default_max_in_flight_per_key,
+            max_pending_jobs: c.max_pending_jobs,
+            consumer_stall_timeout: c.consumer_stall_timeout,
+            cancel_grace: c.cancel_grace,
+            terminal_retention: c.terminal_retention,
+            max_terminal_jobs: c.max_terminal_jobs,
+            max_sessions: c.max_sessions,
+            interfaces: c.interfaces.clone(),
         }
     }
 
-    pub fn validate(&self, max_attempts_limit: u32) -> Result<(), crate::error::RuntimeError> {
-        use crate::error::RuntimeError;
-        fn check_range<T: PartialOrd + std::fmt::Display>(
+    pub fn validate(&self, max_attempts_limit: u32) -> Result<(), RuntimeError> {
+        fn range<T: PartialOrd + std::fmt::Display>(
             name: impl std::fmt::Display,
-            value: T,
+            v: T,
             min: T,
             max: T,
         ) -> Result<(), RuntimeError> {
-            if value < min || value > max {
-                return Err(RuntimeError::invalid(format!(
-                    "{name} must be between {min} and {max}"
-                )));
-            }
-            Ok(())
+            (v >= min && v <= max).then_some(()).ok_or_else(|| {
+                RuntimeError::invalid(format!("{name} must be between {min} and {max}"))
+            })
         }
-        fn check_duration(
+        fn dur(
             name: impl std::fmt::Display,
-            value: Duration,
+            v: Duration,
             min: Duration,
             max: Duration,
         ) -> Result<(), RuntimeError> {
-            if value < min || value > max {
-                return Err(RuntimeError::invalid(format!(
+            (v >= min && v <= max).then_some(()).ok_or_else(|| {
+                RuntimeError::invalid(format!(
                     "{name} must be between {} and {}",
                     min.as_millis(),
                     max.as_millis()
-                )));
-            }
-            Ok(())
+                ))
+            })
         }
-
-        let attempts_cap = max_attempts_limit.max(1);
-        check_range(
+        range(
             "default_max_attempts",
             self.default_max_attempts,
             1,
-            attempts_cap,
+            max_attempts_limit.max(1),
         )?;
-        check_duration(
+        dur(
             "heartbeat_interval_ms",
             self.heartbeat_interval,
             Duration::from_millis(500),
@@ -952,15 +831,15 @@ impl LiveRuntimeSettings {
                 "heartbeat_timeout_ms must be greater than heartbeat_interval_ms and at most 900000",
             ));
         }
-        if let Some(grace) = self.reconnect_grace {
-            check_duration(
+        if let Some(g) = self.reconnect_grace {
+            dur(
                 "reconnect_grace_ms",
-                grace,
+                g,
                 Duration::from_millis(100),
                 Duration::from_secs(900),
             )?;
         }
-        check_duration(
+        dur(
             "default_initial_backoff_ms",
             self.default_initial_backoff,
             Duration::from_millis(10),
@@ -973,34 +852,31 @@ impl LiveRuntimeSettings {
                 "default_max_backoff_ms must be >= default_initial_backoff_ms and at most 600000",
             ));
         }
-        check_range("default_max_queue", self.default_max_queue, 1, 1_000_000)?;
-        if let Some(cap) = self.default_max_in_flight_per_key {
-            check_range("default_max_in_flight_per_key", cap, 1, 1_000_000)?;
+        range("default_max_queue", self.default_max_queue, 1, 1_000_000)?;
+        if let Some(c) = self.default_max_in_flight_per_key {
+            range("default_max_in_flight_per_key", c, 1, 1_000_000)?;
         }
-        check_range("max_pending_jobs", self.max_pending_jobs, 1, 1_000_000)?;
-        if self.max_terminal_jobs > 1_000_000 {
-            return Err(RuntimeError::invalid(
-                "max_terminal_jobs must be at most 1000000",
-            ));
-        }
-        if self.terminal_retention > Duration::from_secs(365 * 24 * 3600) {
-            return Err(RuntimeError::invalid(
-                "terminal_retention_secs must be at most 31536000",
-            ));
-        }
-        check_duration(
+        range("max_pending_jobs", self.max_pending_jobs, 1, 1_000_000)?;
+        range("max_terminal_jobs", self.max_terminal_jobs, 0, 1_000_000)?;
+        dur(
+            "terminal_retention_secs",
+            self.terminal_retention,
+            Duration::ZERO,
+            Duration::from_secs(365 * 24 * 3600),
+        )?;
+        dur(
             "consumer_stall_timeout_ms",
             self.consumer_stall_timeout,
             Duration::from_secs(1),
             Duration::from_secs(600),
         )?;
-        check_duration(
+        dur(
             "cancel_grace_ms",
             self.cancel_grace,
             Duration::from_secs(1),
             Duration::from_secs(300),
         )?;
-        check_range("max_sessions", self.max_sessions, 1, 100_000)?;
+        range("max_sessions", self.max_sessions, 1, 100_000)?;
         if self.interfaces.len() > 256 {
             return Err(RuntimeError::invalid(
                 "at most 256 interface policy overrides are supported",
@@ -1013,24 +889,25 @@ impl LiveRuntimeSettings {
                 )));
             }
             if let Some(q) = policy.max_queue {
-                check_range(
+                range(
                     format_args!("interface '{iface}' max_queue"),
                     q,
                     1,
                     1_000_000,
                 )?;
             }
-            if let Some(qt) = policy.queue_timeout
-                && (qt.is_zero() || qt > Duration::from_secs(31 * 24 * 3600))
-            {
-                return Err(RuntimeError::invalid(format!(
-                    "interface '{iface}' queue_timeout_ms must be between 1 and 2678400000"
-                )));
+            if let Some(qt) = policy.queue_timeout {
+                dur(
+                    format_args!("interface '{iface}' queue_timeout_ms"),
+                    qt,
+                    Duration::from_millis(1),
+                    Duration::from_secs(31 * 24 * 3600),
+                )?;
             }
-            if let Some(cap) = policy.max_in_flight_per_key {
-                check_range(
+            if let Some(c) = policy.max_in_flight_per_key {
+                range(
                     format_args!("interface '{iface}' max_in_flight_per_key"),
-                    cap,
+                    c,
                     1,
                     1_000_000,
                 )?;
@@ -1040,28 +917,29 @@ impl LiveRuntimeSettings {
                     "interface '{iface}' may define at most 32 pool tiers"
                 )));
             }
-            let mut seen_pools = std::collections::HashSet::new();
+            let mut seen = ahash::AHashSet::new();
             for tier in &policy.pool_tiers {
                 if tier.pool.len() > 256 || tier.pool.bytes().any(|b| b.is_ascii_control()) {
                     return Err(RuntimeError::invalid(format!(
                         "interface '{iface}' pool name is invalid"
                     )));
                 }
-                if !seen_pools.insert(tier.pool.as_str()) {
+                if !seen.insert(tier.pool.as_str()) {
                     return Err(RuntimeError::invalid(format!(
                         "interface '{iface}' has duplicate pool tier '{}'",
                         tier.pool
                     )));
                 }
-                if tier.spillover_after > Duration::from_secs(24 * 3600) {
-                    return Err(RuntimeError::invalid(format!(
-                        "interface '{iface}' spillover_after_ms must be at most 86400000"
-                    )));
-                }
-                if let Some(grace) = tier.reconnect_grace {
-                    check_duration(
+                dur(
+                    format_args!("interface '{iface}' spillover_after_ms"),
+                    tier.spillover_after,
+                    Duration::ZERO,
+                    Duration::from_secs(24 * 3600),
+                )?;
+                if let Some(g) = tier.reconnect_grace {
+                    dur(
                         format_args!("interface '{iface}' tier reconnect_grace_ms"),
-                        grace,
+                        g,
                         Duration::from_millis(100),
                         Duration::from_secs(900),
                     )?;
@@ -1072,10 +950,6 @@ impl LiveRuntimeSettings {
     }
 }
 
-/// Per-namespace-prefix quota override enforced by the Rust control plane.
-/// Matched by longest prefix; omitted per-namespace fields inherit from
-/// [`TenantQuotas`], while `max_total_*` cap the aggregate across all
-/// namespaces starting with `prefix`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct NamespaceQuotaOverride {
     pub prefix: String,
@@ -1086,7 +960,6 @@ pub struct NamespaceQuotaOverride {
     pub max_total_pending_jobs: Option<usize>,
 }
 
-/// Effective tenant quotas resolved for a single namespace.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ResolvedNamespaceQuotas<'a> {
     pub matched_prefix: Option<&'a str>,
@@ -1106,43 +979,25 @@ pub struct TenantQuotas {
 }
 
 impl TenantQuotas {
-    /// Resolves effective quotas for `namespace` using longest-prefix match.
-    /// When `prefix_overrides` is empty, returns the base defaults directly
-    /// with no extra lookup.
     pub fn resolve_for(&self, namespace: &str) -> ResolvedNamespaceQuotas<'_> {
-        let matched = if self.prefix_overrides.is_empty() {
-            None
-        } else {
-            self.prefix_overrides
-                .iter()
-                .filter(|entry| {
-                    !entry.prefix.is_empty() && namespace.starts_with(entry.prefix.as_str())
-                })
-                .max_by_key(|entry| entry.prefix.len())
-        };
-        match matched {
-            Some(entry) => ResolvedNamespaceQuotas {
-                matched_prefix: Some(entry.prefix.as_str()),
-                max_sessions_per_namespace: entry
-                    .max_sessions_per_namespace
-                    .or(self.max_sessions_per_namespace),
-                max_pending_jobs_per_namespace: entry
-                    .max_pending_jobs_per_namespace
-                    .or(self.max_pending_jobs_per_namespace),
-                max_interfaces_per_namespace: entry
-                    .max_interfaces_per_namespace
-                    .or(self.max_interfaces_per_namespace),
-                max_total_sessions: entry.max_total_sessions,
-                max_total_pending_jobs: entry.max_total_pending_jobs,
-            },
-            None => ResolvedNamespaceQuotas {
-                matched_prefix: None,
-                max_sessions_per_namespace: self.max_sessions_per_namespace,
-                max_pending_jobs_per_namespace: self.max_pending_jobs_per_namespace,
-                max_interfaces_per_namespace: self.max_interfaces_per_namespace,
-                max_total_sessions: None,
-                max_total_pending_jobs: None,
-            },
+        let matched = self
+            .prefix_overrides
+            .iter()
+            .filter(|e| !e.prefix.is_empty() && namespace.starts_with(e.prefix.as_str()))
+            .max_by_key(|e| e.prefix.len());
+        ResolvedNamespaceQuotas {
+            matched_prefix: matched.map(|e| e.prefix.as_str()),
+            max_sessions_per_namespace: matched
+                .and_then(|e| e.max_sessions_per_namespace)
+                .or(self.max_sessions_per_namespace),
+            max_pending_jobs_per_namespace: matched
+                .and_then(|e| e.max_pending_jobs_per_namespace)
+                .or(self.max_pending_jobs_per_namespace),
+            max_interfaces_per_namespace: matched
+                .and_then(|e| e.max_interfaces_per_namespace)
+                .or(self.max_interfaces_per_namespace),
+            max_total_sessions: matched.and_then(|e| e.max_total_sessions),
+            max_total_pending_jobs: matched.and_then(|e| e.max_total_pending_jobs),
         }
     }
 }
@@ -1150,55 +1005,28 @@ impl TenantQuotas {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RuntimeConfig {
     pub heartbeat_interval: Duration,
-    /// A worker session silent this long is closed; its leases survive for
-    /// `reconnect_grace` (or `heartbeat_timeout` when unset) before their
-    /// attempts are lost.
     pub heartbeat_timeout: Duration,
-    /// Optional default reconnect grace for disconnected sessions; falls back
-    /// to `heartbeat_timeout` when `None`, and can be overridden per pool.
     pub reconnect_grace: Option<Duration>,
     pub default_max_attempts: u32,
-    /// Upper bound for a job's own `ExecutionPolicy::max_attempts`. It also
-    /// bounds the lifecycle events that may exceed `max_event_bytes`:
-    /// `(max_pending_jobs + max_terminal_jobs) × (2 × max_attempts_limit + 1)
-    /// × 96 B`, about 433 MB with the defaults.
     pub max_attempts_limit: u32,
     pub default_initial_backoff: Duration,
     pub default_max_backoff: Duration,
     pub priority_levels: u32,
     pub default_max_queue: usize,
     pub default_max_in_flight_per_key: Option<usize>,
-    /// Unfinished jobs across all interfaces, including those being accepted.
     pub max_pending_jobs: usize,
-    /// Input bytes (static inputs, params and streaming input) of unfinished
-    /// jobs, from acceptance until the job ends.
     pub max_pending_bytes: u64,
     pub interfaces: BTreeMap<String, InterfacePolicy>,
-    /// A streamed consumer that stops reading this long fails the job.
     pub consumer_stall_timeout: Duration,
-    /// How long a cancelled lease keeps its reservation without an ack.
     pub cancel_grace: Duration,
-    /// Terminal jobs stay in memory this long (durable ones remain in the
-    /// journal afterwards).
     pub terminal_retention: Duration,
     pub max_terminal_jobs: usize,
     pub event_log_max_events: usize,
-    /// Per job. A streamed `Invoke` consumer that falls this far behind
-    /// back-pressures the worker; other logs drop their oldest events.
     pub event_log_max_bytes: usize,
-    /// Event bytes across all jobs, enforced the same way as the per-job bound.
     pub max_event_bytes: u64,
-    /// Result payload bytes alive anywhere in the control plane, from the
-    /// start of an upload until the last reference is dropped. When an upload
-    /// does not fit, the oldest terminal jobs leave memory once and the upload
-    /// is retried; if it still does not fit it is refused with
-    /// `RESOURCE_EXHAUSTED`.
     pub max_result_bytes: u64,
     pub max_sessions: usize,
-    /// Offline worker registrations are forgotten after this long.
     pub worker_retention: Duration,
-    /// At most this many offline worker registrations are kept; the oldest
-    /// offline ones are forgotten first. Zero disables the registry.
     pub max_offline_workers: usize,
     pub tenant_quotas: TenantQuotas,
     pub limits: Limits,
@@ -1241,20 +1069,13 @@ impl Default for RuntimeConfig {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct JournalConfig {
-    /// When set, use the Cloudflare Durable Object SQLite + R2 journal backend.
     pub cloudflare: Option<CloudflareJournalConfig>,
-    /// When set, use the shared PostgreSQL scheduler instead of SQLite.
     pub postgres: Option<PostgresConfig>,
-    /// SQLite only; ignored when `postgres` or `cloudflare` is set.
     pub path: PathBuf,
-    /// `synchronous=FULL` when true (default), `NORMAL` otherwise.
     pub full_sync: bool,
     pub queue_capacity: usize,
     pub max_batch: usize,
-    /// Terminal durable jobs are deleted after this long.
     pub retention: Duration,
-    /// Caps the database size; writes beyond it roll back and durable
-    /// admission pauses while ephemeral work continues.
     pub max_bytes: Option<u64>,
 }
 
@@ -1287,7 +1108,6 @@ impl JournalConfig {
     }
 }
 
-/// Shared Cloudflare Durable Object SQLite + R2 journal configuration.
 #[derive(Clone, PartialEq, Eq)]
 pub struct CloudflareJournalConfig {
     pub endpoint: String,
@@ -1324,25 +1144,16 @@ impl std::fmt::Debug for CloudflareJournalConfig {
     }
 }
 
-/// Shared PostgreSQL journal and single-leader lease configuration.
 #[derive(Clone, PartialEq, Eq)]
 pub struct PostgresConfig {
     pub url: String,
-    /// Optional read-only PostgreSQL URL for cold reads and diagnostics.
     pub read_url: Option<String>,
     pub schema: String,
-    /// Database-clock scheduler lease duration (default 5s).
     pub lease_duration: Duration,
-    /// Standby lease-polling interval (default 100ms).
     pub poll_interval: Duration,
     pub max_connections: u32,
-    /// Number of virtual shards in the v6 PostgreSQL layout. A value of one
-    /// keeps the legacy single-row lease layout for backwards compatibility.
     pub shard_count: u32,
-    /// Shard owned by this journal instance in the v6 layout.
     pub shard_id: u32,
-    /// Optional advertised control-plane endpoint stored in `scheduler_lease`
-    /// so standbys and operators can identify the active leader.
     pub advertise_endpoint: Option<String>,
 }
 

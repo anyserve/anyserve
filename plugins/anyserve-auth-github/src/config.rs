@@ -138,61 +138,33 @@ impl Config {
     }
 
     pub fn from_args(args: Args) -> Result<Self> {
-        let env_str = |key: &str| std::env::var(key).ok();
         let listen_raw = args
             .listen
-            .or_else(|| env_str("ANYSERVE_AUTH_LISTEN"))
+            .or_else(|| std::env::var("ANYSERVE_AUTH_LISTEN").ok())
             .unwrap_or_else(|| "127.0.0.1:3002".to_string());
         let listen: SocketAddr = listen_raw
             .trim()
             .parse()
             .with_context(|| format!("invalid listen address {listen_raw:?}"))?;
 
-        let public_url = clean_nonempty(
-            args.public_url
-                .or_else(|| env_str("ANYSERVE_AUTH_PUBLIC_URL")),
-        )
-        .unwrap_or_else(|| "http://127.0.0.1:3002".to_string());
-
         let signing_keys = anyserve_core::auth::parse_signing_keys(
             &args
                 .signing_key
-                .or_else(|| env_str(anyserve_core::auth::SIGNING_KEYS_ENV))
+                .or_else(|| std::env::var(anyserve_core::auth::SIGNING_KEYS_ENV).ok())
                 .unwrap_or_default(),
         );
         anyhow::ensure!(
             !signing_keys.is_empty(),
             "ANYSERVE_TOKEN_SIGNING_KEY (--signing-key) must not be empty"
         );
-        let revocation_bearers: Vec<String> = signing_keys
+        let revocation_bearers = signing_keys
             .iter()
             .map(|k| anyserve_core::auth::internal_revocation_bearer(k))
             .collect();
 
-        let github_client_id = clean_nonempty(
-            args.github_client_id
-                .or_else(|| env_str("GITHUB_CLIENT_ID")),
-        )
-        .context("GITHUB_CLIENT_ID (--github-client-id) must not be empty")?;
-        let github_client_secret = clean_nonempty(
-            args.github_client_secret
-                .or_else(|| env_str("GITHUB_CLIENT_SECRET")),
-        )
-        .context("GITHUB_CLIENT_SECRET (--github-client-secret) must not be empty")?;
-
-        let parse_u64_env = |key: &str, default: u64| -> Result<u64> {
-            match env_str(key).filter(|s| !s.trim().is_empty()) {
-                Some(raw) => raw
-                    .trim()
-                    .parse::<u64>()
-                    .with_context(|| format!("parse {key}={raw:?} as unsigned integer")),
-                None => Ok(default),
-            }
-        };
-
         let allowed_users = args
             .allowed_users
-            .or_else(|| env_str("ANYSERVE_AUTH_ALLOWED_USERS"))
+            .or_else(|| std::env::var("ANYSERVE_AUTH_ALLOWED_USERS").ok())
             .unwrap_or_default()
             .split(',')
             .map(|u| u.trim().to_ascii_lowercase())
@@ -201,83 +173,65 @@ impl Config {
 
         Ok(Self {
             listen,
-            public_url,
-            grpc_endpoint: clean_nonempty(
-                args.grpc_endpoint
-                    .or_else(|| env_str("ANYSERVE_AUTH_GRPC_ENDPOINT")),
-            ),
-            ws_endpoint: clean_nonempty(
-                args.ws_endpoint
-                    .or_else(|| env_str("ANYSERVE_AUTH_WS_ENDPOINT")),
-            ),
-            console_url: clean_nonempty(
-                args.console_url
-                    .or_else(|| env_str("ANYSERVE_AUTH_CONSOLE_URL")),
-            ),
+            public_url: env_clean(args.public_url, "ANYSERVE_AUTH_PUBLIC_URL")
+                .unwrap_or_else(|| "http://127.0.0.1:3002".to_string()),
+            grpc_endpoint: env_clean(args.grpc_endpoint, "ANYSERVE_AUTH_GRPC_ENDPOINT"),
+            ws_endpoint: env_clean(args.ws_endpoint, "ANYSERVE_AUTH_WS_ENDPOINT"),
+            console_url: env_clean(args.console_url, "ANYSERVE_AUTH_CONSOLE_URL"),
             signing_keys,
             revocation_bearers,
-            github_client_id,
-            github_client_secret,
+            github_client_id: env_clean(args.github_client_id, "GITHUB_CLIENT_ID")
+                .context("GITHUB_CLIENT_ID (--github-client-id) must not be empty")?,
+            github_client_secret: env_clean(args.github_client_secret, "GITHUB_CLIENT_SECRET")
+                .context("GITHUB_CLIENT_SECRET (--github-client-secret) must not be empty")?,
             db_path: args
                 .db_path
                 .or_else(|| {
-                    env_str("ANYSERVE_AUTH_DB")
+                    std::env::var("ANYSERVE_AUTH_DB")
+                        .ok()
                         .filter(|s| !s.trim().is_empty())
                         .map(PathBuf::from)
                 })
                 .unwrap_or_else(|| PathBuf::from(".anyserve/auth-github.sqlite")),
-            token_ttl_days: match args.token_ttl_days {
-                Some(v) => v,
-                None => parse_u64_env("ANYSERVE_AUTH_TOKEN_TTL_DAYS", 30)?,
-            },
-            max_tokens_per_user: match args.max_tokens_per_user {
-                Some(v) => v,
-                None => parse_u64_env("ANYSERVE_AUTH_MAX_TOKENS_PER_USER", 10)?,
-            }
+            token_ttl_days: env_u64(args.token_ttl_days, "ANYSERVE_AUTH_TOKEN_TTL_DAYS", 30)?,
+            max_tokens_per_user: env_u64(
+                args.max_tokens_per_user,
+                "ANYSERVE_AUTH_MAX_TOKENS_PER_USER",
+                10,
+            )?
             .max(1),
-            min_account_age_days: match args.min_account_age_days {
-                Some(v) => v,
-                None => parse_u64_env("ANYSERVE_AUTH_MIN_ACCOUNT_AGE_DAYS", 0)?,
-            },
+            min_account_age_days: env_u64(
+                args.min_account_age_days,
+                "ANYSERVE_AUTH_MIN_ACCOUNT_AGE_DAYS",
+                0,
+            )?,
             allowed_users,
-            github_oauth_base: clean_nonempty(
-                args.github_oauth_base
-                    .or_else(|| env_str("ANYSERVE_AUTH_GITHUB_OAUTH_BASE")),
-            )
-            .unwrap_or_else(|| "https://github.com".to_string()),
-            github_api_base: clean_nonempty(
-                args.github_api_base
-                    .or_else(|| env_str("ANYSERVE_AUTH_GITHUB_API_BASE")),
-            )
-            .unwrap_or_else(|| "https://api.github.com".to_string()),
-            guest_enabled: match args.guest_enabled {
-                Some(v) => v,
-                None => parse_bool_env("ANYSERVE_AUTH_GUEST_ENABLED", false)?,
-            },
-            guest_ttl_secs: match args.guest_ttl_secs {
-                Some(v) => v,
-                None => parse_u64_env("ANYSERVE_AUTH_GUEST_TTL_SECS", 1_800)?,
-            }
-            .clamp(60, 86_400),
-            guest_rate_limit_per_ip: (match args.guest_rate_limit_per_ip {
-                Some(v) => v as u64,
-                None => parse_u64_env("ANYSERVE_AUTH_GUEST_RATE_LIMIT_PER_IP", 10)?,
-            })
+            github_oauth_base: env_clean(args.github_oauth_base, "ANYSERVE_AUTH_GITHUB_OAUTH_BASE")
+                .unwrap_or_else(|| "https://github.com".to_string()),
+            github_api_base: env_clean(args.github_api_base, "ANYSERVE_AUTH_GITHUB_API_BASE")
+                .unwrap_or_else(|| "https://api.github.com".to_string()),
+            guest_enabled: env_bool(args.guest_enabled, "ANYSERVE_AUTH_GUEST_ENABLED", false)?,
+            guest_ttl_secs: env_u64(args.guest_ttl_secs, "ANYSERVE_AUTH_GUEST_TTL_SECS", 1_800)?
+                .clamp(60, 86_400),
+            guest_rate_limit_per_ip: env_u64(
+                args.guest_rate_limit_per_ip.map(u64::from),
+                "ANYSERVE_AUTH_GUEST_RATE_LIMIT_PER_IP",
+                10,
+            )?
             .clamp(1, 10_000) as u32,
-            guest_rate_limit_global: (match args.guest_rate_limit_global {
-                Some(v) => v as u64,
-                None => parse_u64_env("ANYSERVE_AUTH_GUEST_RATE_LIMIT_GLOBAL", 30)?,
-            })
+            guest_rate_limit_global: env_u64(
+                args.guest_rate_limit_global.map(u64::from),
+                "ANYSERVE_AUTH_GUEST_RATE_LIMIT_GLOBAL",
+                30,
+            )?
             .clamp(1, 100_000) as u32,
-            guest_max_active: (match args.guest_max_active {
-                Some(v) => v as u64,
-                None => parse_u64_env("ANYSERVE_AUTH_GUEST_MAX_ACTIVE", 200)?,
-            })
+            guest_max_active: env_u64(
+                args.guest_max_active.map(u64::from),
+                "ANYSERVE_AUTH_GUEST_MAX_ACTIVE",
+                200,
+            )?
             .clamp(1, 100_000) as u32,
-            trust_proxy: match args.trust_proxy {
-                Some(v) => v,
-                None => parse_bool_env("ANYSERVE_AUTH_TRUST_PROXY", false)?,
-            },
+            trust_proxy: env_bool(args.trust_proxy, "ANYSERVE_AUTH_TRUST_PROXY", false)?,
         })
     }
 
@@ -292,7 +246,30 @@ impl Config {
     }
 }
 
-fn parse_bool_env(key: &str, default: bool) -> Result<bool> {
+fn env_clean(arg: Option<String>, key: &str) -> Option<String> {
+    arg.or_else(|| std::env::var(key).ok()).and_then(|s| {
+        let trimmed = s.trim();
+        (!trimmed.is_empty()).then(|| trimmed.trim_end_matches('/').to_owned())
+    })
+}
+
+fn env_u64(arg: Option<u64>, key: &str, default: u64) -> Result<u64> {
+    if let Some(v) = arg {
+        return Ok(v);
+    }
+    match std::env::var(key).ok().filter(|s| !s.trim().is_empty()) {
+        Some(raw) => raw
+            .trim()
+            .parse::<u64>()
+            .with_context(|| format!("parse {key}={raw:?} as unsigned integer")),
+        None => Ok(default),
+    }
+}
+
+fn env_bool(arg: Option<bool>, key: &str, default: bool) -> Result<bool> {
+    if let Some(v) = arg {
+        return Ok(v);
+    }
     match std::env::var(key).ok().filter(|s| !s.trim().is_empty()) {
         None => Ok(default),
         Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
@@ -301,11 +278,4 @@ fn parse_bool_env(key: &str, default: bool) -> Result<bool> {
             _ => anyhow::bail!("parse {key}={raw:?} as boolean (expected true/false/1/0)"),
         },
     }
-}
-
-fn clean_nonempty(raw: Option<String>) -> Option<String> {
-    raw.and_then(|s| {
-        let trimmed = s.trim();
-        (!trimmed.is_empty()).then(|| trimmed.trim_end_matches('/').to_owned())
-    })
 }

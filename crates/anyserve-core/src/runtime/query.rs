@@ -1,13 +1,104 @@
+//! Job queries, stacked time histograms, and metadata pagination scans.
+
+use std::borrow::Cow;
 use std::cmp::Reverse;
 
-use super::api::{JobHistogram, JobHistogramBucket, JobQuery, JobQueryResult, JobState};
-use super::{DEFAULT_PAGE_SIZE, Runtime, state};
+use super::api::{
+    JobHistogram, JobHistogramBucket, JobPage, JobQuery, JobQueryResult, JobScan, JobState,
+};
+use super::identity::encode_scoped_id;
+use super::{DEFAULT_PAGE_SIZE, Runtime, state, view_from_stored};
 use crate::error::RuntimeError;
 use crate::now_ms;
 
 impl Runtime {
-    /// Queries retained jobs with optional search, worker, and time-window filters,
-    /// exact total count, and an optional stacked time histogram.
+    /// Pages across creation-time indexes without OFFSET walks or payload reads.
+    pub async fn scan_job_metadata(&self, scan: JobScan) -> Result<JobPage, RuntimeError> {
+        self.ensure_active_leader()?;
+        if scan.from_ms >= scan.to_ms
+            || scan.to_ms > i64::MAX as u64
+            || scan.to_ms - scan.from_ms > 31 * 24 * 60 * 60 * 1000
+        {
+            return Err(RuntimeError::invalid(
+                "choose a time range of at most 31 days",
+            ));
+        }
+        let limit = scan.limit.clamp(1, 250);
+        let max_id_len = self.inner.config.limits.max_identifier_bytes as usize
+            + if scan.namespace.is_some() { 0 } else { 70 };
+        let before: Option<(u64, String)> = scan
+            .cursor
+            .as_deref()
+            .map(|value| {
+                if value.len() > 2048 {
+                    return Err(RuntimeError::invalid("invalid metadata cursor"));
+                }
+                let cursor: (u64, String) = serde_json::from_str(value)
+                    .map_err(|_| RuntimeError::invalid("invalid metadata cursor"))?;
+                if cursor.0 < scan.from_ms
+                    || cursor.0 >= scan.to_ms
+                    || cursor.1.is_empty()
+                    || cursor.1.len() > max_id_len
+                {
+                    return Err(RuntimeError::invalid(
+                        "metadata cursor is outside the time range",
+                    ));
+                }
+                Ok(cursor)
+            })
+            .transpose()?;
+        let mut jobs = if scan.archived {
+            let journal = self
+                .inner
+                .journal
+                .as_ref()
+                .ok_or_else(|| RuntimeError::invalid("durable history requires a journal"))?;
+            journal
+                .scan_jobs(
+                    scan.from_ms,
+                    scan.to_ms,
+                    before,
+                    scan.namespace.as_deref(),
+                    limit + 1,
+                )
+                .await
+                .map_err(|e| RuntimeError::unavailable(format!("read history: {e:#}")))?
+                .into_iter()
+                .map(|job| view_from_stored(job, false))
+                .collect::<Vec<_>>()
+        } else {
+            let mut st = self.inner.lock();
+            st.ensure_job_index(now_ms());
+            st.job_index
+                .scan(
+                    scan.namespace.as_deref(),
+                    scan.from_ms,
+                    scan.to_ms,
+                    before,
+                    limit + 1,
+                )
+                .into_iter()
+                .map(|id| st.jobs[id].view(false))
+                .collect()
+        };
+        let has_more = jobs.len() > limit;
+        jobs.truncate(limit);
+        let next_page_token = has_more.then(|| {
+            let job = jobs.last().expect("has_more implies non-empty");
+            let id = if scan.namespace.is_some() {
+                Cow::Borrowed(job.job_id.as_str())
+            } else {
+                Cow::Owned(encode_scoped_id(&job.namespace, &job.job_id))
+            };
+            serde_json::to_string(&(job.created_at_ms, id.as_ref())).expect("cursor json")
+        });
+        Ok(JobPage {
+            jobs,
+            next_page_token,
+        })
+    }
+
+    /// Queries retained jobs with optional search, worker, time-window filters, and histogram.
     pub fn query_jobs(&self, query: JobQuery) -> Result<JobQueryResult, RuntimeError> {
         self.ensure_active_leader()?;
         if let (Some(from), Some(to)) = (query.from_ms, query.to_ms)
@@ -37,8 +128,7 @@ impl Runtime {
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty());
-
-        let has_extra_filters = worker_filter.is_some()
+        let has_extra = worker_filter.is_some()
             || needle.is_some()
             || query.from_ms.is_some()
             || query.to_ms.is_some();
@@ -46,7 +136,7 @@ impl Runtime {
         let mut guard = self.inner.lock();
         guard.ensure_job_index(now_ms());
         let st = &*guard;
-        if !has_extra_filters && query.histogram_buckets == 0 {
+        if !has_extra && query.histogram_buckets == 0 {
             let (ids, total) = st.job_index.page(
                 &query.states,
                 query.namespace.as_deref(),
@@ -54,10 +144,9 @@ impl Runtime {
                 offset,
                 limit,
             );
-            let jobs = ids.into_iter().map(|id| st.jobs[id].view(false)).collect();
             let next_offset = offset.saturating_add(limit);
             return Ok(JobQueryResult {
-                jobs,
+                jobs: ids.into_iter().map(|id| st.jobs[id].view(false)).collect(),
                 total,
                 next_page_token: (next_offset < total).then(|| next_offset.to_string()),
                 histogram: None,
@@ -84,16 +173,16 @@ impl Runtime {
             );
             matched.sort_unstable();
             let total = matched.len();
-            let page_views = matched
+            let views = matched
                 .into_iter()
                 .skip(offset)
                 .take(limit)
                 .map(|(_, id)| st.jobs[id].view(false))
                 .collect();
-            (total, page_views)
+            (total, views)
         } else {
             let mut total = 0usize;
-            let mut page_ids: Vec<&str> = Vec::new();
+            let mut page_ids = Vec::new();
             st.job_index.visit_ordered(
                 &query.states,
                 query.namespace.as_deref(),
@@ -111,26 +200,27 @@ impl Runtime {
                     }
                 },
             );
-            let page_views = page_ids
-                .into_iter()
-                .map(|id| st.jobs[id].view(false))
-                .collect();
-            (total, page_views)
+            (
+                total,
+                page_ids
+                    .into_iter()
+                    .map(|id| st.jobs[id].view(false))
+                    .collect(),
+            )
         };
         drop(guard);
 
-        let histogram = build_histogram(
-            query.from_ms,
-            query.to_ms,
-            query.histogram_buckets,
-            &samples,
-        );
         let next_offset = offset.saturating_add(limit);
         Ok(JobQueryResult {
             jobs: page_views,
             total,
             next_page_token: (next_offset < total).then(|| next_offset.to_string()),
-            histogram,
+            histogram: build_histogram(
+                query.from_ms,
+                query.to_ms,
+                query.histogram_buckets,
+                &samples,
+            ),
         })
     }
 }
@@ -141,50 +231,36 @@ fn matches_job(
     worker_filter: Option<&str>,
     needle_lower: Option<&str>,
 ) -> bool {
-    let state = job.state();
-    if !query.states.is_empty() && !query.states.contains(&state) {
-        return false;
-    }
-    if let Some(iface) = query.interface.as_deref()
-        && job.meta.demand.interface != iface
-    {
-        return false;
-    }
-    if let Some(ns) = query.namespace.as_deref()
-        && job.namespace.as_ref() != ns
-    {
-        return false;
-    }
-    if let Some(from) = query.from_ms
-        && job.created_at_ms < from
-    {
-        return false;
-    }
-    if let Some(to) = query.to_ms
-        && job.created_at_ms >= to
-    {
-        return false;
-    }
-    if let Some(worker) = worker_filter
-        && job.current_worker_id() != Some(worker)
+    if (!query.states.is_empty() && !query.states.contains(&job.state()))
+        || query
+            .interface
+            .as_deref()
+            .is_some_and(|i| job.meta.demand.interface != i)
+        || query
+            .namespace
+            .as_deref()
+            .is_some_and(|ns| job.namespace.as_ref() != ns)
+        || query.from_ms.is_some_and(|f| job.created_at_ms < f)
+        || query.to_ms.is_some_and(|t| job.created_at_ms >= t)
+        || worker_filter.is_some_and(|w| job.current_worker_id() != Some(w))
     {
         return false;
     }
     if let Some(needle) = needle_lower {
-        let hit =
-            contains_ignore_case(&job.raw_id, needle)
-                || contains_ignore_case(&job.meta.demand.interface, needle)
-                || contains_ignore_case(&job.namespace, needle)
-                || job
-                    .current_worker_id()
-                    .is_some_and(|w| contains_ignore_case(w, needle))
-                || job.error.as_ref().is_some_and(|err| {
-                    contains_ignore_case(&err.code, needle)
-                        || contains_ignore_case(&err.message, needle)
-                })
-                || job.meta.metadata.iter().any(|(k, v)| {
-                    contains_ignore_case(k, needle) || contains_ignore_case(v, needle)
-                });
+        let hit = contains_ignore_case(&job.raw_id, needle)
+            || contains_ignore_case(&job.meta.demand.interface, needle)
+            || contains_ignore_case(&job.namespace, needle)
+            || job
+                .current_worker_id()
+                .is_some_and(|w| contains_ignore_case(w, needle))
+            || job.error.as_ref().is_some_and(|e| {
+                contains_ignore_case(&e.code, needle) || contains_ignore_case(&e.message, needle)
+            })
+            || job
+                .meta
+                .metadata
+                .iter()
+                .any(|(k, v)| contains_ignore_case(k, needle) || contains_ignore_case(v, needle));
         if !hit {
             return false;
         }
@@ -194,14 +270,11 @@ fn matches_job(
 
 fn contains_ignore_case(haystack: &str, needle_lower: &str) -> bool {
     if haystack.is_ascii() && needle_lower.is_ascii() {
-        let n = needle_lower.as_bytes();
-        let h = haystack.as_bytes();
-        if n.is_empty() {
-            return true;
-        }
-        return h.len() >= n.len()
-            && h.windows(n.len())
-                .any(|w| w.iter().zip(n).all(|(a, b)| a.to_ascii_lowercase() == *b));
+        let (h, n) = (haystack.as_bytes(), needle_lower.as_bytes());
+        return n.is_empty()
+            || (h.len() >= n.len()
+                && h.windows(n.len())
+                    .any(|w| w.iter().zip(n).all(|(a, b)| a.to_ascii_lowercase() == *b)));
     }
     haystack.to_lowercase().contains(needle_lower)
 }
@@ -222,10 +295,12 @@ fn build_histogram(
     }
     let (start_ms, raw_end_ms) = match (from_ms, to_ms) {
         (Some(f), Some(t)) => (f, t.max(f.saturating_add(1))),
-        (Some(f), None) => {
-            let upper = if samples.is_empty() { now_ms() } else { max_ts };
-            (f, upper.max(f).saturating_add(1))
-        }
+        (Some(f), None) => (
+            f,
+            if samples.is_empty() { now_ms() } else { max_ts }
+                .max(f)
+                .saturating_add(1),
+        ),
         (None, Some(t)) => {
             if samples.is_empty() {
                 return None;
@@ -239,13 +314,13 @@ fn build_histogram(
             (min_ts, max_ts.saturating_add(1))
         }
     };
-    let num_buckets = buckets_requested.clamp(8, 96);
-    let b = num_buckets as u128;
-    let total_span = raw_end_ms.saturating_sub(start_ms).max(num_buckets as u64);
+    let num = buckets_requested.clamp(8, 96);
+    let b = num as u128;
+    let total_span = raw_end_ms.saturating_sub(start_ms).max(num as u64);
     let end_ms = start_ms.saturating_add(total_span);
     let span = u128::from(total_span);
-    let bound = |i: usize| -> u64 { start_ms.saturating_add(((i as u128 * span) / b) as u64) };
-    let mut buckets: Vec<JobHistogramBucket> = (0..num_buckets)
+    let bound = |i: usize| start_ms.saturating_add(((i as u128 * span) / b) as u64);
+    let mut buckets: Vec<JobHistogramBucket> = (0..num)
         .map(|i| JobHistogramBucket {
             start_ms: bound(i),
             end_ms: bound(i + 1),
@@ -256,9 +331,8 @@ fn build_histogram(
         if ts < start_ms || ts >= end_ms {
             continue;
         }
-        let rel = u128::from(ts - start_ms);
-        let idx = ((((rel + 1) * b) - 1) / span) as usize;
-        let bucket = &mut buckets[idx.min(num_buckets - 1)];
+        let idx = ((((u128::from(ts - start_ms) + 1) * b) - 1) / span) as usize;
+        let bucket = &mut buckets[idx.min(num - 1)];
         match state {
             JobState::Queued | JobState::Running => bucket.active += 1,
             JobState::Succeeded => bucket.succeeded += 1,
@@ -269,7 +343,79 @@ fn build_histogram(
     Some(JobHistogram {
         start_ms,
         end_ms,
-        bucket_ms: (total_span / num_buckets as u64).max(1),
+        bucket_ms: (total_span / num as u64).max(1),
         buckets,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::api::{Durability, JobSpec, JournalConfig, RuntimeConfig, SubmitRequest};
+    use super::*;
+
+    #[tokio::test]
+    async fn multi_namespace_metadata_scan_paginates_live_and_archived() {
+        let dir = std::env::temp_dir().join(format!("anyserve-scan-{}", uuid::Uuid::new_v4()));
+        let runtime = Runtime::start(RuntimeConfig {
+            journal: Some(JournalConfig::new(dir.join("journal.sqlite"))),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let from_ms = now_ms().saturating_sub(1000);
+        let mut expected = Vec::new();
+        for ns in ["default", "alpha", "beta"] {
+            for i in 0..2 {
+                let mut spec = JobSpec::default();
+                spec.demand.interface = "demo".into();
+                spec.policy.durability = Some(Durability::Durable);
+                let job = runtime
+                    .submit(SubmitRequest {
+                        namespace: Some(ns.into()),
+                        job_id: Some(format!("job-{i}")),
+                        spec,
+                        ..Default::default()
+                    })
+                    .await
+                    .unwrap()
+                    .job;
+                runtime
+                    .cancel_in(ns, &job.job_id, "done".into())
+                    .await
+                    .unwrap();
+                expected.push((ns.to_string(), job.job_id));
+            }
+        }
+        let to_ms = now_ms() + 1000;
+        expected.sort();
+        for archived in [false, true] {
+            if archived {
+                let mut st = runtime.inner.lock();
+                runtime.inner.evict_terminal_locked(&mut st, u64::MAX);
+            }
+            let (mut cursor, mut got) = (None, Vec::new());
+            loop {
+                let page = runtime
+                    .scan_job_metadata(JobScan {
+                        archived,
+                        from_ms,
+                        to_ms,
+                        limit: 2,
+                        cursor,
+                        namespace: None,
+                    })
+                    .await
+                    .unwrap();
+                got.extend(page.jobs.into_iter().map(|j| (j.namespace, j.job_id)));
+                cursor = page.next_page_token;
+                if cursor.is_none() {
+                    break;
+                }
+            }
+            got.sort();
+            assert_eq!(got, expected);
+        }
+        runtime.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

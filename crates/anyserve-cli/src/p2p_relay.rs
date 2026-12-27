@@ -1,10 +1,4 @@
-//! Embedded, authenticated `iroh-relay` server mounted inside `anyserve serve`
-//! (under `/p2p/relay`, `/p2p/ping`, `/p2p/generate_204`) or run standalone via
-//! `anyserve p2p relay`.
-//!
-//! Authentication plugs directly into AnyServe's [`AuthPolicy`] (accepting any
-//! valid client/worker bearer token or an optional dedicated `[p2p].relay_auth_token`)
-//! and enforces a bounded concurrent client limit (`max_clients`).
+//! Embedded authenticated `iroh-relay` mounted under `/p2p/` or run standalone via `anyserve p2p relay`.
 
 use std::net::SocketAddr;
 use std::pin::Pin;
@@ -40,9 +34,7 @@ use tracing::{debug, info, trace, warn};
 const KEY_CACHE_CAPACITY: usize = 4096;
 const NO_CONTENT_CHALLENGE_HEADER: &str = "X-Iroh-Challenge";
 const NO_CONTENT_RESPONSE_HEADER: &str = "X-Iroh-Response";
-pub(crate) const DEFAULT_MAX_RELAY_CLIENTS: usize = 4096;
 
-/// Snapshot of live embedded `iroh-relay` metrics exported on `/metrics`.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct P2pRelayMetricsSnapshot {
     pub(crate) active_clients: usize,
@@ -56,7 +48,6 @@ pub(crate) struct P2pRelayMetricsSnapshot {
     pub(crate) send_packets_dropped: u64,
 }
 
-/// Access control hook for the embedded `iroh-relay` server.
 #[derive(Clone)]
 pub(crate) struct AnyserveRelayAccess {
     auth: Arc<AuthPolicy>,
@@ -80,11 +71,7 @@ impl std::fmt::Debug for AnyserveRelayAccess {
 }
 
 impl AnyserveRelayAccess {
-    pub(crate) fn new(
-        auth: Arc<AuthPolicy>,
-        dedicated_token: Option<String>,
-        max_clients: usize,
-    ) -> Self {
+    fn new(auth: Arc<AuthPolicy>, dedicated_token: Option<String>, max_clients: usize) -> Self {
         Self {
             auth,
             dedicated_token: dedicated_token.filter(|t| !t.trim().is_empty()),
@@ -94,83 +81,55 @@ impl AnyserveRelayAccess {
     }
 
     fn is_token_authorized(&self, candidate: Option<&str>) -> bool {
-        let requires_auth = self.dedicated_token.is_some() || self.auth.is_enabled();
-        if !requires_auth {
+        if self.dedicated_token.is_none() && !self.auth.is_enabled() {
             return true;
         }
         let Some(token) = candidate.map(str::trim).filter(|t| !t.is_empty()) else {
             return false;
         };
-        if let Some(expected) = self.dedicated_token.as_deref()
-            && constant_time_eq(expected, token)
+        if self
+            .dedicated_token
+            .as_deref()
+            .is_some_and(|exp| constant_time_eq(exp, token))
         {
             return true;
         }
         self.auth.is_enabled() && self.auth.principal_for_token(token).is_some()
     }
-
-    fn try_acquire_slot(&self) -> bool {
-        let mut current = self.active_clients.load(Ordering::Relaxed);
-        loop {
-            if current >= self.max_clients {
-                return false;
-            }
-            match self.active_clients.compare_exchange_weak(
-                current,
-                current + 1,
-                Ordering::AcqRel,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => return true,
-                Err(next) => current = next,
-            }
-        }
-    }
-
-    pub(crate) fn active_clients(&self) -> usize {
-        self.active_clients.load(Ordering::Relaxed)
-    }
-
-    pub(crate) fn max_clients(&self) -> usize {
-        self.max_clients
-    }
 }
 
 impl AccessControl for AnyserveRelayAccess {
     async fn on_connect(&self, request: &ClientRequest) -> Access {
-        let token = request.auth_token();
-        if !self.is_token_authorized(token.as_deref()) {
+        if !self.is_token_authorized(request.auth_token().as_deref()) {
             self.auth.record_rejection();
-            debug!(
-                endpoint_id = %request.endpoint_id().fmt_short(),
-                "rejected unauthorized P2P relay client"
-            );
+            debug!(endpoint_id = %request.endpoint_id().fmt_short(), "rejected unauthorized P2P relay client");
             return Access::Deny {
-                reason: Some("unauthorized".to_owned()),
+                reason: Some("unauthorized".into()),
             };
         }
-        if !self.try_acquire_slot() {
+        let acquired = self
+            .active_clients
+            .try_update(Ordering::AcqRel, Ordering::Relaxed, |c| {
+                (c < self.max_clients).then_some(c + 1)
+            })
+            .is_ok();
+        if !acquired {
             warn!(
                 max_clients = self.max_clients,
-                "rejected P2P relay client: max_relay_clients reached"
+                "rejected P2P relay client: capacity exceeded"
             );
             return Access::Deny {
-                reason: Some("relay client capacity exceeded".to_owned()),
+                reason: Some("relay client capacity exceeded".into()),
             };
         }
         Access::Allow
     }
 
-    fn on_disconnect(
-        &self,
-        _endpoint_id: anyserve_client::direct::EndpointId,
-        _connection_id: ConnectionId,
-    ) {
+    fn on_disconnect(&self, _: anyserve_client::direct::EndpointId, _: ConnectionId) {
         self.active_clients.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
-/// Shared state for an embedded `iroh-relay` mounted inside an Axum HTTP server.
 #[derive(Clone, Debug)]
 pub(crate) struct EmbeddedP2pRelay {
     key_cache: KeyCache,
@@ -197,39 +156,35 @@ impl EmbeddedP2pRelay {
         }
     }
 
-    /// Mounts `/p2p/relay`, `/p2p/ping`, and `/p2p/generate_204` for embedding into `anyserve serve`.
-    pub(crate) fn router(self) -> Router {
+    fn routes(self, prefix: &str) -> Router {
         Router::new()
-            .route(&format!("/p2p/{RELAY_RELATIVE_PATH}"), get(relay_handler))
             .route(
-                &format!("/p2p/{RELAY_PROBE_RELATIVE_PATH}"),
+                &format!("{prefix}/{RELAY_RELATIVE_PATH}"),
+                get(relay_handler),
+            )
+            .route(
+                &format!("{prefix}/{RELAY_PROBE_RELATIVE_PATH}"),
                 get(ping_handler),
             )
-            .route("/p2p/generate_204", get(generate_204_handler))
+            .route(&format!("{prefix}/generate_204"), get(generate_204_handler))
             .with_state(self)
     }
 
-    /// Mounts both root (`/relay`, `/ping`, `/generate_204`) and `/p2p/*` paths plus `/healthz`
-    /// for standalone `anyserve p2p relay`.
+    pub(crate) fn router(self) -> Router {
+        self.routes("/p2p")
+    }
+
     pub(crate) fn standalone_router(self) -> Router {
         Router::new()
             .route("/healthz", get(|| async { StatusCode::NO_CONTENT }))
-            .route(&format!("/{RELAY_RELATIVE_PATH}"), get(relay_handler))
-            .route(&format!("/{RELAY_PROBE_RELATIVE_PATH}"), get(ping_handler))
-            .route("/generate_204", get(generate_204_handler))
-            .route(&format!("/p2p/{RELAY_RELATIVE_PATH}"), get(relay_handler))
-            .route(
-                &format!("/p2p/{RELAY_PROBE_RELATIVE_PATH}"),
-                get(ping_handler),
-            )
-            .route("/p2p/generate_204", get(generate_204_handler))
-            .with_state(self)
+            .merge(self.clone().routes(""))
+            .merge(self.routes("/p2p"))
     }
 
     pub(crate) fn metrics_snapshot(&self) -> P2pRelayMetricsSnapshot {
         P2pRelayMetricsSnapshot {
-            active_clients: self.access.active_clients(),
-            max_clients: self.access.max_clients(),
+            active_clients: self.access.active_clients.load(Ordering::Relaxed),
+            max_clients: self.access.max_clients,
             accepts: self.metrics.accepts.get(),
             disconnects: self.metrics.disconnects.get(),
             bytes_sent: self.metrics.bytes_sent.get(),
@@ -245,17 +200,18 @@ async fn relay_handler(
     State(state): State<EmbeddedP2pRelay>,
     request: Request,
 ) -> std::result::Result<Response, StatusCode> {
-    let (mut parts, _body) = request.into_parts();
+    let (mut parts, _) = request.into_parts();
     let ws = WebSocketUpgrade::from_request_parts(&mut parts, &state)
         .await
         .map_err(|_| StatusCode::BAD_REQUEST)?;
-    let client_auth_header = parts.headers.get(CLIENT_AUTH_HEADER).cloned();
-    let ws = ws.protocols([ProtocolVersion::V2.to_str()]);
-    Ok(ws.on_upgrade(move |socket| async move {
-        if let Err(error) = handle_relay_websocket(socket, state, parts, client_auth_header).await {
-            debug!(%error, "embedded P2P relay websocket ended");
-        }
-    }))
+    let client_auth = parts.headers.get(CLIENT_AUTH_HEADER).cloned();
+    Ok(ws
+        .protocols([ProtocolVersion::V2.to_str()])
+        .on_upgrade(move |socket| async move {
+            if let Err(error) = handle_relay_websocket(socket, state, parts, client_auth).await {
+                debug!(%error, "embedded P2P relay websocket ended");
+            }
+        }))
 }
 
 async fn ping_handler() -> impl IntoResponse {
@@ -264,13 +220,14 @@ async fn ping_handler() -> impl IntoResponse {
 
 async fn generate_204_handler(headers: HeaderMap) -> Response {
     let mut response = StatusCode::NO_CONTENT.into_response();
-    if let Some(challenge) = headers.get(NO_CONTENT_CHALLENGE_HEADER)
-        && let Ok(raw) = challenge.to_str()
+    if let Some(raw) = headers
+        .get(NO_CONTENT_CHALLENGE_HEADER)
+        .and_then(|v| v.to_str().ok())
         && !raw.is_empty()
         && raw.len() < 64
         && raw
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
         && let Ok(val) = HeaderValue::from_str(&format!("response {raw}"))
     {
         response
@@ -280,57 +237,41 @@ async fn generate_204_handler(headers: HeaderMap) -> Response {
     response
 }
 
-/// Bridges axum 0.7's [`WebSocket`] to iroh-relay's `BytesStreamSink`.
-struct AxumWebSocketAdapter {
-    inner: Pin<Box<WebSocket>>,
-}
+struct AxumWsAdapter(WebSocket);
 
-impl AxumWebSocketAdapter {
-    fn new(socket: WebSocket) -> Self {
-        Self {
-            inner: Box::pin(socket),
-        }
-    }
-}
-
-impl Stream for AxumWebSocketAdapter {
+impl Stream for AxumWsAdapter {
     type Item = std::result::Result<Bytes, StreamError>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         loop {
-            return match self.inner.as_mut().poll_next(cx) {
+            return match Pin::new(&mut self.0).poll_next(cx) {
                 Poll::Ready(Some(Ok(Message::Binary(data)))) => {
                     Poll::Ready(Some(Ok(Bytes::from(data))))
                 }
-                Poll::Ready(Some(Ok(Message::Close(_)))) => Poll::Ready(None),
+                Poll::Ready(Some(Ok(Message::Close(_)))) | Poll::Ready(None) => Poll::Ready(None),
                 Poll::Ready(Some(Ok(_))) => continue,
-                Poll::Ready(Some(Err(error))) => {
-                    Poll::Ready(Some(Err(StreamError::from_std(error))))
-                }
-                Poll::Ready(None) => Poll::Ready(None),
+                Poll::Ready(Some(Err(e))) => Poll::Ready(Some(Err(StreamError::from_std(e)))),
                 Poll::Pending => Poll::Pending,
             };
         }
     }
 }
 
-impl Sink<Bytes> for AxumWebSocketAdapter {
+impl Sink<Bytes> for AxumWsAdapter {
     type Error = StreamError;
 
     fn poll_ready(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<std::result::Result<(), Self::Error>> {
-        self.inner
-            .as_mut()
+        Pin::new(&mut self.0)
             .poll_ready(cx)
             .map_err(StreamError::from_std)
     }
 
     fn start_send(mut self: Pin<&mut Self>, item: Bytes) -> std::result::Result<(), Self::Error> {
-        self.inner
-            .as_mut()
-            .start_send(Message::Binary(item.to_vec()))
+        Pin::new(&mut self.0)
+            .start_send(Message::Binary(item.into()))
             .map_err(StreamError::from_std)
     }
 
@@ -338,8 +279,7 @@ impl Sink<Bytes> for AxumWebSocketAdapter {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<std::result::Result<(), Self::Error>> {
-        self.inner
-            .as_mut()
+        Pin::new(&mut self.0)
             .poll_flush(cx)
             .map_err(StreamError::from_std)
     }
@@ -348,21 +288,18 @@ impl Sink<Bytes> for AxumWebSocketAdapter {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<std::result::Result<(), Self::Error>> {
-        self.inner
-            .as_mut()
+        Pin::new(&mut self.0)
             .poll_close(cx)
             .map_err(StreamError::from_std)
     }
 }
 
-// Axum WebSocket handlers do not expose raw TLS keying material; iroh-relay
-// automatically falls back to challenge-response Ed25519 peer authentication.
-impl ExportKeyingMaterial for AxumWebSocketAdapter {
+impl ExportKeyingMaterial for AxumWsAdapter {
     fn export_keying_material<T: AsMut<[u8]>>(
         &self,
-        _output: T,
-        _label: &[u8],
-        _context: Option<&[u8]>,
+        _: T,
+        _: &[u8],
+        _: Option<&[u8]>,
     ) -> Option<T> {
         None
     }
@@ -374,53 +311,36 @@ async fn handle_relay_websocket(
     request_parts: axum::http::request::Parts,
     client_auth_header: Option<HeaderValue>,
 ) -> std::result::Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let mut adapter = AxumWebSocketAdapter::new(socket);
-    let authentication = handshake::serverside(&mut adapter, client_auth_header).await?;
-    trace!(?authentication.mechanism, "verified P2P relay handshake");
-
-    let request = ClientRequest::new(
-        authentication.client_key,
-        ProtocolVersion::V2,
-        request_parts,
-    );
-    let guard = authentication
+    let mut adapter = AxumWsAdapter(socket);
+    let auth = handshake::serverside(&mut adapter, client_auth_header).await?;
+    trace!(?auth.mechanism, "verified P2P relay handshake");
+    let request = ClientRequest::new(auth.client_key, ProtocolVersion::V2, request_parts);
+    let guard = auth
         .authorize_with(&request, &state.dyn_access, &mut adapter)
         .await?;
-    trace!(
-        endpoint_id = %request.endpoint_id().fmt_short(),
-        "authorized P2P relay client"
-    );
-
     let stream = RelayedStream::new(adapter, state.key_cache.clone());
-    let config = RelayClientConfig::new(guard, stream, ProtocolVersion::V2);
-    state.clients.register(config, state.metrics.clone());
+    state.clients.register(
+        RelayClientConfig::new(guard, stream, ProtocolVersion::V2),
+        state.metrics.clone(),
+    );
     Ok(())
 }
 
-/// Runs a standalone `iroh-relay` server (`anyserve p2p relay`).
 pub(crate) async fn run_standalone_relay(
     listen: SocketAddr,
     auth_token: Option<String>,
     max_clients: usize,
 ) -> Result<()> {
-    let relay = EmbeddedP2pRelay::new(
-        Arc::new(AuthPolicy::default()),
-        auth_token.clone(),
-        max_clients,
-    );
+    let auth_enabled = auth_token.as_deref().is_some_and(|t| !t.trim().is_empty());
+    let relay = EmbeddedP2pRelay::new(Arc::new(AuthPolicy::default()), auth_token, max_clients);
     let listener = tokio::net::TcpListener::bind(listen)
         .await
         .with_context(|| format!("bind standalone P2P relay on {listen}"))?;
     let local = listener.local_addr().unwrap_or(listen);
-    info!(
-        listen = %local,
-        auth_enabled = auth_token.as_deref().is_some_and(|t| !t.trim().is_empty()),
-        max_clients,
-        "standalone iroh P2P relay ready"
-    );
+    info!(listen = %local, auth_enabled, max_clients, "standalone iroh P2P relay ready");
     eprintln!(
         "AnyServe P2P relay ready\n  Listen:      http://{local}\n  Relay URL:   http://{local}/p2p\n  Auth:        {}\n  Max clients: {max_clients}",
-        if auth_token.as_deref().is_some_and(|t| !t.trim().is_empty()) {
+        if auth_enabled {
             "enabled (bearer token)"
         } else {
             "disabled (anonymous)"

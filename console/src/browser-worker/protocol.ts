@@ -11,44 +11,30 @@ export const SMOLLM_MODEL_ID = "onnx-community/SmolLM2-135M-Instruct-ONNX-MHA";
 const utf8Encoder = new TextEncoder();
 const utf8Decoder = new TextDecoder();
 
-export function encodeUtf8(text: string): Uint8Array {
+export const encodeUtf8 = (text: string): Uint8Array => {
   const bytes = utf8Encoder.encode(text);
   return bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
-}
-
-export function decodeUtf8(bytes: Uint8Array): string {
-  return utf8Decoder.decode(bytes);
-}
+};
+export const decodeUtf8 = (bytes: Uint8Array): string => utf8Decoder.decode(bytes);
 
 export function encodeBase64UrlNoPad(input: string): string {
   const bytes = utf8Encoder.encode(input);
   let binary = "";
-  for (let i = 0; i < bytes.length; i++) {
-    binary += String.fromCharCode(bytes[i]!);
+  for (let i = 0; i < bytes.length; i += 0x8000) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
   }
   return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
 }
 
-/**
- * Builds the `Sec-WebSocket-Protocol` list for `/ws/v2/*`.
- * Never echoes credentials in URL query strings.
- */
+/** Builds `Sec-WebSocket-Protocol` list for `/ws/v2/*` without URL query credentials. */
 export function buildWsSubprotocols(token?: string | null): string[] {
   const trimmed = token?.trim() ?? "";
-  if (!trimmed) {
-    return [WS_SUBPROTOCOL_V2];
-  }
-  return [WS_SUBPROTOCOL_V2, `${WS_BEARER_SUBPROTOCOL_PREFIX}${encodeBase64UrlNoPad(trimmed)}`];
+  return trimmed ? [WS_SUBPROTOCOL_V2, `${WS_BEARER_SUBPROTOCOL_PREFIX}${encodeBase64UrlNoPad(trimmed)}`] : [WS_SUBPROTOCOL_V2];
 }
 
 export function deriveWsBaseUrl(apiBase?: string | null): string {
   const explicit = apiBase?.trim();
-  const base =
-    explicit && explicit.length > 0
-      ? explicit
-      : typeof window !== "undefined" && window.location.origin && window.location.origin !== "null"
-        ? window.location.origin
-        : "http://127.0.0.1:3001";
+  const base = explicit || (typeof window !== "undefined" && window.location.origin && window.location.origin !== "null" ? window.location.origin : "http://127.0.0.1:3001");
   const clean = base.replace(/\/+$/, "");
   if (/^https:\/\//i.test(clean)) return `wss://${clean.slice(8)}`;
   if (/^http:\/\//i.test(clean)) return `ws://${clean.slice(7)}`;
@@ -59,12 +45,8 @@ export function decodeWsPayload<T>(
   raw: ArrayBuffer | Uint8Array,
   decoder: (bytes: Uint8Array) => T,
 ): { kind: "data"; value: T } | { kind: "error"; code: number; message: string } {
-  const bytes = raw instanceof Uint8Array ? raw : new Uint8Array(raw);
-  const frame = pb.decodeWsFrame(bytes);
-  if (frame.kind === "error") {
-    return frame;
-  }
-  return { kind: "data", value: decoder(frame.payload) };
+  const frame = pb.decodeWsFrame(raw instanceof Uint8Array ? raw : new Uint8Array(raw));
+  return frame.kind === "error" ? frame : { kind: "data", value: decoder(frame.payload) };
 }
 
 export function concatBytes(chunks: readonly Uint8Array[]): Uint8Array {
@@ -74,11 +56,15 @@ export function concatBytes(chunks: readonly Uint8Array[]): Uint8Array {
   for (const c of chunks) total += c.byteLength;
   const out = new Uint8Array(total);
   let offset = 0;
-  for (const c of chunks) {
-    out.set(c, offset);
-    offset += c.byteLength;
-  }
+  for (const c of chunks) { out.set(c, offset); offset += c.byteLength; }
   return out;
+}
+
+export function clampBenchParams(chunks?: number | string | null, chunkBytes?: number | string | null) {
+  return {
+    benchChunks: Math.min(2_048, Math.max(0, Number(chunks ?? 0) || 0)),
+    benchChunkBytes: Math.min(65_536, Math.max(1_024, Number(chunkBytes ?? 16_384) || 16_384)),
+  };
 }
 
 export interface StreamingInvokeTimelineEvent {
@@ -134,11 +120,7 @@ export function invokeStreamingJob(options: StreamingInvokeOptions): Promise<Str
   const startedAt = performance.now();
   const timeline: StreamingInvokeTimelineEvent[] = [];
   const pushTimeline = (kind: StreamingInvokeTimelineEvent["kind"], detail: string) => {
-    const ev: StreamingInvokeTimelineEvent = {
-      atMs: Math.max(0, Math.round(performance.now() - startedAt)),
-      kind,
-      detail,
-    };
+    const ev: StreamingInvokeTimelineEvent = { atMs: Math.max(0, Math.round(performance.now() - startedAt)), kind, detail };
     timeline.push(ev);
     options.onTimeline?.(ev);
   };
@@ -146,7 +128,7 @@ export function invokeStreamingJob(options: StreamingInvokeOptions): Promise<Str
   return new Promise<StreamingInvokeResult>((resolve, reject) => {
     let settled = false;
     let jobId: string | null = null;
-    let lastWorkerId: string | null = null;
+    let workerId: string | null = null;
     let attempts = 0;
     let restarted = false;
     let firstAssignedAt: number | null = null;
@@ -156,242 +138,115 @@ export function invokeStreamingJob(options: StreamingInvokeOptions): Promise<Str
     let lastDataAt: number | null = null;
     let relayedPayloadBytes = 0;
     let framesReceived = 0;
-    let combinedText = "";
+    let text = "";
 
-    const wsUrl = `${options.wsBaseUrl.replace(/\/+$/, "")}/ws/v2/client/invoke`;
-    const ws = new WsImpl(wsUrl, buildWsSubprotocols(options.token));
+    const ws = new WsImpl(`${options.wsBaseUrl.replace(/\/+$/, "")}/ws/v2/client/invoke`, buildWsSubprotocols(options.token));
     ws.binaryType = "arraybuffer";
 
-    const finishResolve = (res: StreamingInvokeResult) => {
-      if (settled) return;
-      settled = true;
-      options.signal?.removeEventListener("abort", onAbort);
-      resolve(res);
-    };
+    const buildResult = (state: StreamingInvokeResult["state"], error: string | null, errorCode?: string | null): StreamingInvokeResult => ({
+      jobId, state, text, error, ...(errorCode !== undefined ? { errorCode } : {}), workerId, attempts, restarted, failoverMs, ttftMs,
+      totalMs: Math.max(0, Math.round(performance.now() - startedAt)),
+      transportActual: "relay", fallbackReason: null, iceMs: null, p2pBytes: 0, relayedPayloadBytes,
+      streamDurationMs: firstDataAt !== null && lastDataAt !== null ? Math.max(1, Math.round(lastDataAt - firstDataAt)) : null,
+      framesReceived, timeline,
+    });
 
-    const finishReject = (err: Error) => {
+    const settle = (fn: () => void) => {
       if (settled) return;
       settled = true;
       options.signal?.removeEventListener("abort", onAbort);
-      reject(err);
+      fn();
     };
 
     const onAbort = () => {
-      try {
-        ws.close(1000, "cancelled by caller");
-      } catch {
-        // ignore close errors
-      }
+      try { ws.close(1000, "cancelled by caller"); } catch { /* ignore */ }
       pushTimeline("finished", "cancelled by caller");
-      finishResolve({
-        jobId,
-        state: "cancelled",
-        text: combinedText,
-        error: "cancelled by caller",
-        workerId: lastWorkerId,
-        attempts,
-        restarted,
-        failoverMs,
-        ttftMs,
-        totalMs: Math.max(0, Math.round(performance.now() - startedAt)),
-        transportActual: "relay",
-        fallbackReason: null,
-        iceMs: null,
-        p2pBytes: 0,
-        relayedPayloadBytes,
-        streamDurationMs:
-          firstDataAt !== null && lastDataAt !== null ? Math.max(1, Math.round(lastDataAt - firstDataAt)) : null,
-        framesReceived,
-        timeline,
-      });
+      settle(() => resolve(buildResult("cancelled", "cancelled by caller")));
     };
 
     if (options.signal) {
-      if (options.signal.aborted) {
-        onAbort();
-        return;
-      }
+      if (options.signal.aborted) { onAbort(); return; }
       options.signal.addEventListener("abort", onAbort, { once: true });
     }
 
     ws.onopen = () => {
-      const startFrame = pb.encodeInvokeRequest({
+      ws.send(pb.encodeInvokeRequest({
         msg: {
           case: "start",
           value: {
             spec: {
-              demand: {
-                interface: options.interfaceName,
-                preferredAttributes: options.preferredAttributes ?? {},
-              },
-              inputs: [
-                {
-                  body: { case: "inline", value: encodeUtf8(options.prompt) },
-                  metadata: { content_type: "text/plain; charset=utf-8" },
-                },
-              ],
+              demand: { interface: options.interfaceName, preferredAttributes: options.preferredAttributes ?? {} },
+              inputs: [{ body: { case: "inline", value: encodeUtf8(options.prompt) }, metadata: { content_type: "text/plain; charset=utf-8" } }],
               metadata: {
                 source: "console.playground",
                 ...(options.benchChunks != null ? { "demo.bench_chunks": String(options.benchChunks) } : {}),
-                ...(options.benchChunkBytes != null
-                  ? { "demo.bench_chunk_bytes": String(options.benchChunkBytes) }
-                  : {}),
+                ...(options.benchChunkBytes != null ? { "demo.bench_chunk_bytes": String(options.benchChunkBytes) } : {}),
                 ...(options.metadata ?? {}),
               },
-              policy: {
-                durability: pb.Durability.EPHEMERAL,
-                maxAttempts: options.maxAttempts ?? 2,
-                queueTimeoutMs: 15_000n,
-                executionTimeoutMs: 120_000n,
-              },
+              policy: { durability: pb.Durability.EPHEMERAL, maxAttempts: options.maxAttempts ?? 2, queueTimeoutMs: 15_000n, executionTimeoutMs: 120_000n },
             },
             streamingInput: false,
           },
         },
-      });
-      ws.send(startFrame);
+      }));
     };
 
     ws.onmessage = (ev: MessageEvent) => {
-      if (settled) return;
-      if (!(ev.data instanceof ArrayBuffer) && !(ev.data instanceof Uint8Array)) {
-        return;
-      }
+      if (settled || (!(ev.data instanceof ArrayBuffer) && !(ev.data instanceof Uint8Array))) return;
       let decoded;
-      try {
-        decoded = decodeWsPayload(ev.data, pb.decodeExecutionEvent);
-      } catch (err) {
-        finishReject(err instanceof Error ? err : new Error(String(err)));
-        return;
-      }
+      try { decoded = decodeWsPayload(ev.data, pb.decodeExecutionEvent); }
+      catch (err) { settle(() => reject(err instanceof Error ? err : new Error(String(err)))); return; }
       if (decoded.kind === "error") {
         pushTimeline("error", `gRPC ${decoded.code}: ${decoded.message}`);
-        finishReject(new Error(decoded.message || `invoke failed (code ${decoded.code})`));
+        settle(() => reject(new Error(decoded.message || `invoke failed (code ${decoded.code})`)));
         return;
       }
       const event = decoded.value;
-      if (!jobId && event.jobId) {
-        jobId = event.jobId;
-        options.onJobAccepted?.(jobId);
-      }
+      if (!jobId && event.jobId) { jobId = event.jobId; options.onJobAccepted?.(jobId); }
       const kind = event.event;
       if (!kind) return;
 
-      switch (kind.case) {
-        case "accepted":
-          pushTimeline("accepted", `job ${event.jobId}`);
-          break;
-        case "assigned":
-          attempts += 1;
-          lastWorkerId = kind.value.workerId;
-          if (attempts === 1) {
-            firstAssignedAt = performance.now();
-          } else if (attempts === 2 && firstAssignedAt !== null && failoverMs === null) {
-            failoverMs = Math.max(0, Math.round(performance.now() - firstAssignedAt));
-          }
-          pushTimeline("assigned", `attempt #${attempts} -> ${kind.value.workerId}`);
-          options.onAssigned?.(kind.value.workerId, attempts);
-          break;
-        case "attemptRestarted":
-          restarted = true;
-          pushTimeline(
-            "attempt_restarted",
-            kind.value.reason?.message || "previous attempt failed; retrying on another worker",
-          );
-          break;
-        case "output": {
+      if (kind.case === "accepted") {
+        pushTimeline("accepted", `job ${event.jobId}`);
+      } else if (kind.case === "assigned") {
+        attempts += 1;
+        workerId = kind.value.workerId;
+        if (attempts === 1) firstAssignedAt = performance.now();
+        else if (attempts === 2 && firstAssignedAt !== null && failoverMs === null) failoverMs = Math.max(0, Math.round(performance.now() - firstAssignedAt));
+        pushTimeline("assigned", `attempt #${attempts} -> ${kind.value.workerId}`);
+        options.onAssigned?.(kind.value.workerId, attempts);
+      } else if (kind.case === "attemptRestarted") {
+        restarted = true;
+        pushTimeline("attempt_restarted", kind.value.reason?.message || "previous attempt failed; retrying on another worker");
+      } else if (kind.case === "output") {
+        if (kind.value.progress) {
+          const msg = decodeUtf8(kind.value.data);
+          pushTimeline("progress", msg);
+          options.onProgress?.(msg);
+        } else {
           const now = performance.now();
-          if (kind.value.progress) {
-            const text = decodeUtf8(kind.value.data);
-            pushTimeline("progress", text);
-            options.onProgress?.(text);
-          } else {
-            if (ttftMs === null) {
-              ttftMs = Math.max(0, Math.round(now - startedAt));
-              firstDataAt = now;
-              pushTimeline("output", `first token at +${ttftMs} ms`);
-            }
-            lastDataAt = now;
-            relayedPayloadBytes += kind.value.data.byteLength;
-            framesReceived += 1;
-            if (kind.value.metadata["content_type"] === "application/octet-stream") {
-              options.onBinaryChunk?.(kind.value.data);
-            } else {
-              const text = decodeUtf8(kind.value.data);
-              combinedText += text;
-              options.onChunk?.(text);
-            }
-          }
-          break;
+          if (ttftMs === null) { ttftMs = Math.max(0, Math.round(now - startedAt)); firstDataAt = now; pushTimeline("output", `first token at +${ttftMs} ms`); }
+          lastDataAt = now;
+          relayedPayloadBytes += kind.value.data.byteLength;
+          framesReceived += 1;
+          if (kind.value.metadata["content_type"] === "application/octet-stream") options.onBinaryChunk?.(kind.value.data);
+          else { const chunk = decodeUtf8(kind.value.data); text += chunk; options.onChunk?.(chunk); }
         }
-        case "finished": {
-          const st = kind.value.state;
-          if (!combinedText && kind.value.outputs.length > 0) {
-            const pieces = kind.value.outputs
-              .map((o) => (o.body?.case === "inline" ? decodeUtf8(o.body.value) : ""))
-              .join("");
-            if (pieces) {
-              combinedText = pieces;
-              options.onChunk?.(pieces);
-            }
-          }
-          const state: StreamingInvokeResult["state"] =
-            st === pb.JobState.SUCCEEDED
-              ? "succeeded"
-              : st === pb.JobState.CANCELLED
-                ? "cancelled"
-                : "failed";
-          const errMsg = kind.value.error?.message || null;
-          const errCode = kind.value.error?.code || null;
-          pushTimeline("finished", errMsg ? `${state}: ${errMsg}` : state);
-          try {
-            ws.close(1000, "done");
-          } catch {
-            // ignore
-          }
-          finishResolve({
-            jobId,
-            state,
-            text: combinedText,
-            error: errMsg,
-            errorCode: errCode,
-            workerId: lastWorkerId,
-            attempts,
-            restarted,
-            failoverMs,
-            ttftMs,
-            totalMs: Math.max(0, Math.round(performance.now() - startedAt)),
-            transportActual: "relay",
-            fallbackReason: null,
-            iceMs: null,
-            p2pBytes: 0,
-            relayedPayloadBytes,
-            streamDurationMs:
-              firstDataAt !== null && lastDataAt !== null ? Math.max(1, Math.round(lastDataAt - firstDataAt)) : null,
-            framesReceived,
-            timeline,
-          });
-          break;
+      } else if (kind.case === "finished") {
+        if (!text && kind.value.outputs.length > 0) {
+          const pieces = kind.value.outputs.map((o) => (o.body?.case === "inline" ? decodeUtf8(o.body.value) : "")).join("");
+          if (pieces) { text = pieces; options.onChunk?.(pieces); }
         }
+        const st = kind.value.state;
+        const state: StreamingInvokeResult["state"] = st === pb.JobState.SUCCEEDED ? "succeeded" : st === pb.JobState.CANCELLED ? "cancelled" : "failed";
+        const errMsg = kind.value.error?.message || null;
+        pushTimeline("finished", errMsg ? `${state}: ${errMsg}` : state);
+        try { ws.close(1000, "done"); } catch { /* ignore */ }
+        settle(() => resolve(buildResult(state, errMsg, kind.value.error?.code || null)));
       }
     };
 
-    ws.onerror = () => {
-      if (!settled) {
-        finishReject(new Error("WebSocket connection to /ws/v2/client/invoke failed (check auth token / server status)"));
-      }
-    };
-
-    ws.onclose = (ev: CloseEvent) => {
-      if (!settled) {
-        finishReject(
-          new Error(
-            ev.reason
-              ? `Invoke stream closed (${ev.code}): ${ev.reason}`
-              : `Invoke stream closed before completion (${ev.code})`,
-          ),
-        );
-      }
-    };
+    ws.onerror = () => settle(() => reject(new Error("WebSocket connection to /ws/v2/client/invoke failed (check auth token / server status)")));
+    ws.onclose = (ev: CloseEvent) => settle(() => reject(new Error(ev.reason ? `Invoke stream closed (${ev.code}): ${ev.reason}` : `Invoke stream closed before completion (${ev.code})`)));
   });
 }

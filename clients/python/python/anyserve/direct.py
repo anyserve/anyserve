@@ -1,21 +1,34 @@
 """Configuration and endpoint helpers for the iroh P2P direct data plane."""
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 from os import PathLike
-from typing import Any
+from typing import Any, TypedDict
 
 from ._native import DirectEndpointHandle as DirectEndpoint, DirectTransferError
 
 
-@dataclass(frozen=True)
-class DirectConfig:
-    """Configuration for an ``iroh`` P2P direct data-plane endpoint.
+class DirectEndpointStatus(TypedDict):
+    endpoint_id: str
+    direct_addrs: list[str]
+    relay_urls: list[str]
+    pooled_connections: int
+    staged_inputs: int
+    cached_outputs: int
+    cached_output_bytes: int
+    pending_streams: int
 
-    Fields left as ``None`` defer to the Rust defaults (including
-    ``ANYSERVE_DIRECT_RELAY_URL``, ``ANYSERVE_DIRECT_RELAY_TOKEN``, and
-    ``ANYSERVE_DIRECT_SECRET_KEY_PATH`` environment fallbacks).
-    """
+
+class DirectPingResult(TypedDict):
+    peer_id: str
+    path: str
+    rtt_ms: float
+
+
+@dataclass(frozen=True, slots=True)
+class DirectConfig:
+    """Configuration for an ``iroh`` P2P direct data-plane endpoint."""
 
     relay_url: str | None = None
     relay_urls: list[str] | tuple[str, ...] | None = None
@@ -43,16 +56,11 @@ class DirectConfig:
     fallback_to_relay: bool | None = None
 
     def to_native_dict(self) -> dict[str, Any]:
-        out: dict[str, Any] = {}
-        for name in self.__dataclass_fields__:
-            val = getattr(self, name)
-            if val is None:
-                continue
-            if name in ("relay_urls", "allowed_peers"):
-                out[name] = list(val)
-            else:
-                out[name] = val
-        return out
+        return {
+            k: list(v) if k in ("relay_urls", "allowed_peers") else v
+            for k in self.__dataclass_fields__
+            if (v := getattr(self, k)) is not None
+        }
 
 
 DirectOptionArg = bool | DirectConfig | DirectEndpoint | dict[str, Any] | None
@@ -63,13 +71,7 @@ def normalize_direct_arg(
     *,
     fallback_token: str | None = None,
 ) -> DirectEndpoint | dict[str, Any] | bool | None:
-    """Normalize a user-supplied ``direct=`` argument for the native bindings.
-
-    If a custom self-hosted relay URL is configured (explicitly or via
-    ``ANYSERVE_DIRECT_RELAY_URL``) and no explicit ``relay_auth_token`` is set,
-    ``fallback_token`` is forwarded so self-hosted authenticated ``/p2p/``
-    relays work seamlessly without leaking control-plane tokens to public relays.
-    """
+    """Normalize ``direct=`` and scope fallback auth tokens strictly to custom relays."""
     if direct is None or direct is False:
         return None
     if isinstance(direct, DirectEndpoint):
@@ -83,8 +85,6 @@ def normalize_direct_arg(
     else:
         return direct
 
-    import os
-
     has_custom_relay = bool(
         cfg.get("relay_url")
         or cfg.get("relay_urls")
@@ -94,20 +94,17 @@ def normalize_direct_arg(
         cfg.get("relay_auth_token")
         or os.environ.get("ANYSERVE_DIRECT_RELAY_TOKEN", "").strip()
     )
-    if (
-        has_custom_relay
-        and not cfg.get("disable_relays")
-        and not has_relay_token
-        and fallback_token
-    ):
+    if has_custom_relay and not cfg.get("disable_relays") and not has_relay_token and fallback_token:
         cfg["relay_auth_token"] = fallback_token
-    return cfg if cfg else True
+    return cfg or True
 
 
 __all__ = [
     "DirectConfig",
     "DirectEndpoint",
+    "DirectEndpointStatus",
     "DirectOptionArg",
+    "DirectPingResult",
     "DirectTransferError",
     "normalize_direct_arg",
 ]

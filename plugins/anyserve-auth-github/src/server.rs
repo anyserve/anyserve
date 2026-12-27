@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::config::Config;
-use crate::github::{GitHubClient, check_user_eligibility};
+use crate::github::{GitHubClient, check_user_eligibility, encode_query_component};
 use crate::session::{
     OAUTH_STATE_TTL_SECS, OAuthState, SESSION_TTL_SECS, SessionUser, derive_cookie_key,
     format_cookie, oauth_state_cookie_name, read_cookie, seal_cookie, session_cookie_name,
@@ -45,6 +45,37 @@ pub struct GuestRateLimiter {
     max_active: usize,
     ttl: Duration,
     inner: Mutex<GuestRateLimiterInner>,
+}
+
+fn evict_window(queue: &mut VecDeque<Instant>, now: Instant, window: Duration) {
+    while queue
+        .front()
+        .is_some_and(|t| now.saturating_duration_since(*t) >= window)
+    {
+        queue.pop_front();
+    }
+}
+
+fn check_window(
+    queue: &mut VecDeque<Instant>,
+    now: Instant,
+    window: Duration,
+    limit: usize,
+) -> Result<(), u64> {
+    evict_window(queue, now, window);
+    if queue.len() >= limit {
+        let wait = queue
+            .front()
+            .map(|t| {
+                window
+                    .saturating_sub(now.saturating_duration_since(*t))
+                    .as_secs()
+                    .max(1)
+            })
+            .unwrap_or(1);
+        return Err(wait);
+    }
+    Ok(())
 }
 
 impl GuestRateLimiter {
@@ -76,54 +107,18 @@ impl GuestRateLimiter {
             return Err(wait);
         }
 
-        while guard
-            .global
-            .front()
-            .is_some_and(|t| now.saturating_duration_since(*t) >= GUEST_GLOBAL_WINDOW)
-        {
-            guard.global.pop_front();
-        }
-        if guard.global.len() >= self.global_limit {
-            let wait = guard
-                .global
-                .front()
-                .map(|t| {
-                    GUEST_GLOBAL_WINDOW
-                        .saturating_sub(now.saturating_duration_since(*t))
-                        .as_secs()
-                        .max(1)
-                })
-                .unwrap_or(1);
-            return Err(wait);
-        }
+        check_window(
+            &mut guard.global,
+            now,
+            GUEST_GLOBAL_WINDOW,
+            self.global_limit,
+        )?;
 
         if let Some(bucket) = guard.per_ip.get_mut(key) {
-            while bucket
-                .front()
-                .is_some_and(|t| now.saturating_duration_since(*t) >= GUEST_PER_IP_WINDOW)
-            {
-                bucket.pop_front();
-            }
-            if bucket.len() >= self.per_ip_limit {
-                let wait = bucket
-                    .front()
-                    .map(|t| {
-                        GUEST_PER_IP_WINDOW
-                            .saturating_sub(now.saturating_duration_since(*t))
-                            .as_secs()
-                            .max(1)
-                    })
-                    .unwrap_or(1);
-                return Err(wait);
-            }
+            check_window(bucket, now, GUEST_PER_IP_WINDOW, self.per_ip_limit)?;
         } else if guard.per_ip.len() >= GUEST_MAX_TRACKED_IPS {
             guard.per_ip.retain(|_, q| {
-                while q
-                    .front()
-                    .is_some_and(|t| now.saturating_duration_since(*t) >= GUEST_PER_IP_WINDOW)
-                {
-                    q.pop_front();
-                }
+                evict_window(q, now, GUEST_PER_IP_WINDOW);
                 !q.is_empty()
             });
             if guard.per_ip.len() >= GUEST_MAX_TRACKED_IPS
@@ -254,17 +249,7 @@ fn now_secs() -> u64 {
 }
 
 fn portal_redirect_with_error(msg: &str) -> Response {
-    let encoded: String = msg
-        .bytes()
-        .flat_map(|b| {
-            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
-                vec![b as char]
-            } else {
-                format!("%{b:02X}").chars().collect()
-            }
-        })
-        .collect();
-    Redirect::temporary(&format!("/tokens?error={encoded}")).into_response()
+    Redirect::temporary(&format!("/tokens?error={}", encode_query_component(msg))).into_response()
 }
 
 fn json_error(status: StatusCode, msg: impl Into<String>) -> Response {
@@ -347,6 +332,13 @@ async fn oauth_callback(
 ) -> Response {
     let state_cookie = state.oauth_state_cookie_name();
     let clear_state = format_cookie(state_cookie, "", 0, state.config.cookie_secure());
+    let clear_fail = |msg: &str| {
+        (
+            [(SET_COOKIE, clear_state.clone())],
+            portal_redirect_with_error(msg),
+        )
+            .into_response()
+    };
 
     if let Some(err) = query.error {
         let msg = match err.as_str() {
@@ -355,55 +347,35 @@ async fn oauth_callback(
             "incorrect_client_credentials" => "OAuth client configuration error",
             _ => "GitHub OAuth login failed; please try again",
         };
-        return ([(SET_COOKIE, clear_state)], portal_redirect_with_error(msg)).into_response();
+        return clear_fail(msg);
     }
 
     let Some(expected_cookie) = read_cookie(&headers, state_cookie)
         .and_then(|c| state.unseal_any::<OAuthState>(state_cookie, c))
         .filter(|s| now_secs() < s.exp)
     else {
-        return (
-            [(SET_COOKIE, clear_state)],
-            portal_redirect_with_error("login state expired; please try again"),
-        )
-            .into_response();
+        return clear_fail("login state expired; please try again");
     };
 
     let (Some(code), Some(got_state)) = (query.code, query.state) else {
-        return (
-            [(SET_COOKIE, clear_state)],
-            portal_redirect_with_error("missing OAuth code or state"),
-        )
-            .into_response();
+        return clear_fail("missing OAuth code or state");
     };
     if !constant_time_eq(&expected_cookie.nonce, &got_state) {
-        return (
-            [(SET_COOKIE, clear_state)],
-            portal_redirect_with_error("invalid OAuth state"),
-        )
-            .into_response();
+        return clear_fail("invalid OAuth state");
     }
 
     let access_token = match state.github.exchange_code(&code).await {
         Ok(tok) => tok,
         Err(err) => {
             tracing::warn!(error = %err, "GitHub OAuth code exchange failed");
-            return (
-                [(SET_COOKIE, clear_state)],
-                portal_redirect_with_error("GitHub OAuth login failed; please try again"),
-            )
-                .into_response();
+            return clear_fail("GitHub OAuth login failed; please try again");
         }
     };
     let gh_user = match state.github.fetch_user(&access_token).await {
         Ok(user) => user,
         Err(err) => {
             tracing::warn!(error = %err, "GitHub user profile fetch failed");
-            return (
-                [(SET_COOKIE, clear_state)],
-                portal_redirect_with_error("failed to load GitHub profile; please try again"),
-            )
-                .into_response();
+            return clear_fail("failed to load GitHub profile; please try again");
         }
     };
 
@@ -414,11 +386,7 @@ async fn oauth_callback(
         state.config.min_account_age_days,
         now,
     ) {
-        return (
-            [(SET_COOKIE, clear_state)],
-            portal_redirect_with_error(&reason),
-        )
-            .into_response();
+        return clear_fail(&reason);
     }
 
     let namespace = format!("gh-{}", gh_user.id);
@@ -434,11 +402,7 @@ async fn oauth_callback(
         .await
     {
         tracing::warn!(error = %err, "save GitHub user record");
-        return (
-            [(SET_COOKIE, clear_state)],
-            portal_redirect_with_error("failed to save user record; please try again"),
-        )
-            .into_response();
+        return clear_fail("failed to save user record; please try again");
     }
 
     let session_name = state.session_cookie_name();
@@ -456,11 +420,7 @@ async fn oauth_callback(
         Ok(v) => v,
         Err(err) => {
             tracing::warn!(error = %err, "seal session cookie");
-            return (
-                [(SET_COOKIE, clear_state)],
-                portal_redirect_with_error("failed to create session; please try again"),
-            )
-                .into_response();
+            return clear_fail("failed to create session; please try again");
         }
     };
     let set_session = format_cookie(
@@ -638,30 +598,26 @@ async fn api_guest(State(state): State<AppState>, req: Request) -> Response {
     let namespace = format!("guest-{}", &hex[..12]);
     let sub = format!("guest:{namespace}");
 
-    let client_claims = SignedTokenClaims {
-        jti: format!("jti_gc_{}", Uuid::new_v4().simple()),
-        ns: namespace.clone(),
-        role: "client".to_string(),
-        sub: sub.clone(),
-        iat: now,
-        exp: Some(exp),
-        fp: None,
-    };
-    let worker_claims = SignedTokenClaims {
-        jti: format!("jti_gw_{}", Uuid::new_v4().simple()),
-        ns: namespace.clone(),
-        role: "worker".to_string(),
-        sub,
-        iat: now,
-        exp: Some(exp),
-        fp: None,
-    };
     let key = state.config.primary_signing_key();
-    let client_token = match sign_token(key, &client_claims) {
+    let sign_guest = |jti_prefix: &str, role: &str| {
+        sign_token(
+            key,
+            &SignedTokenClaims {
+                jti: format!("{jti_prefix}_{}", Uuid::new_v4().simple()),
+                ns: namespace.clone(),
+                role: role.to_string(),
+                sub: sub.clone(),
+                iat: now,
+                exp: Some(exp),
+                fp: None,
+            },
+        )
+    };
+    let client_token = match sign_guest("jti_gc", "client") {
         Ok(t) => t,
         Err(err) => return internal_error("sign guest client token", err),
     };
-    let worker_token = match sign_token(key, &worker_claims) {
+    let worker_token = match sign_guest("jti_gw", "worker") {
         Ok(t) => t,
         Err(err) => return internal_error("sign guest worker token", err),
     };
@@ -1577,6 +1533,20 @@ mod tests {
         assert_eq!(store.count_users_and_tokens().await.unwrap(), (0, 0));
     }
 
+    async fn post_guest(
+        client: &reqwest::Client,
+        base: &str,
+        xff_headers: &[&str],
+    ) -> reqwest::Response {
+        let mut req = client
+            .post(format!("{base}/auth/api/guest"))
+            .header("x-requested-with", "fetch");
+        for xff in xff_headers {
+            req = req.header("x-forwarded-for", *xff);
+        }
+        req.send().await.unwrap()
+    }
+
     #[tokio::test]
     async fn guest_rate_limit_ignores_spoofed_xff_when_trust_proxy_disabled() {
         let mock_gh = spawn_mock_github(3, "nobody", "2020-01-01T00:00:00Z").await;
@@ -1586,25 +1556,18 @@ mod tests {
         let client = reqwest::Client::new();
 
         for spoof in ["198.51.100.1", "198.51.100.2"] {
-            let resp = client
-                .post(format!("{base}/auth/api/guest"))
-                .header("x-requested-with", "fetch")
-                .header("x-forwarded-for", spoof)
-                .send()
-                .await
-                .unwrap();
-            assert_eq!(resp.status(), StatusCode::CREATED);
+            assert_eq!(
+                post_guest(&client, &base, &[spoof]).await.status(),
+                StatusCode::CREATED
+            );
         }
-
         // 3rd request spoofing a brand-new X-Forwarded-For STILL hits 429 on real peer 127.0.0.1.
-        let blocked = client
-            .post(format!("{base}/auth/api/guest"))
-            .header("x-requested-with", "fetch")
-            .header("x-forwarded-for", "198.51.100.99")
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(blocked.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            post_guest(&client, &base, &["198.51.100.99"])
+                .await
+                .status(),
+            StatusCode::TOO_MANY_REQUESTS
+        );
     }
 
     #[tokio::test]
@@ -1616,142 +1579,90 @@ mod tests {
 
         // 1. Multi-line X-Forwarded-For: attacker sends forged first line + proxy appends second line.
         for forged in ["10.0.0.1", "10.0.0.2"] {
-            let resp = client
-                .post(format!("{base}/auth/api/guest"))
-                .header("x-requested-with", "fetch")
-                .header("x-forwarded-for", forged)
-                .header("x-forwarded-for", "203.0.113.77, , ")
-                .send()
-                .await
-                .unwrap();
-            assert_eq!(resp.status(), StatusCode::CREATED);
+            assert_eq!(
+                post_guest(&client, &base, &[forged, "203.0.113.77, , "])
+                    .await
+                    .status(),
+                StatusCode::CREATED
+            );
         }
-        // 3rd request with a different forged first line + same rightmost second line MUST be 429.
-        let multi_blocked = client
-            .post(format!("{base}/auth/api/guest"))
-            .header("x-requested-with", "fetch")
-            .header("x-forwarded-for", "10.0.0.3")
-            .header("x-forwarded-for", "203.0.113.77")
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(multi_blocked.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            post_guest(&client, &base, &["10.0.0.3", "203.0.113.77"])
+                .await
+                .status(),
+            StatusCode::TOO_MANY_REQUESTS
+        );
 
         // 2. Whitespace-only XFF falls back cleanly to real socket peer IP (127.0.0.1).
         for _ in 0..2 {
-            let resp = client
-                .post(format!("{base}/auth/api/guest"))
-                .header("x-requested-with", "fetch")
-                .header("x-forwarded-for", "  ,   ")
-                .send()
-                .await
-                .unwrap();
-            assert_eq!(resp.status(), StatusCode::CREATED);
+            assert_eq!(
+                post_guest(&client, &base, &["  ,   "]).await.status(),
+                StatusCode::CREATED
+            );
         }
-        let ws_blocked = client
-            .post(format!("{base}/auth/api/guest"))
-            .header("x-requested-with", "fetch")
-            .header("x-forwarded-for", "   ")
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(ws_blocked.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            post_guest(&client, &base, &["   "]).await.status(),
+            StatusCode::TOO_MANY_REQUESTS
+        );
 
         // 3. IPv6 /64 rotation: distinct host addresses inside the same /64 share one bucket.
         for addr in ["2001:db8:1:1::1", "2001:db8:1:1::2"] {
-            let resp = client
-                .post(format!("{base}/auth/api/guest"))
-                .header("x-requested-with", "fetch")
-                .header("x-forwarded-for", addr)
-                .send()
-                .await
-                .unwrap();
-            assert_eq!(resp.status(), StatusCode::CREATED);
+            assert_eq!(
+                post_guest(&client, &base, &[addr]).await.status(),
+                StatusCode::CREATED
+            );
         }
-        let v6_blocked = client
-            .post(format!("{base}/auth/api/guest"))
-            .header("x-requested-with", "fetch")
-            .header("x-forwarded-for", "2001:db8:1:1::3")
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(v6_blocked.status(), StatusCode::TOO_MANY_REQUESTS);
-        // Different /64 prefix succeeds.
-        let v6_other = client
-            .post(format!("{base}/auth/api/guest"))
-            .header("x-requested-with", "fetch")
-            .header("x-forwarded-for", "2001:db8:1:2::1")
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(v6_other.status(), StatusCode::CREATED);
+        assert_eq!(
+            post_guest(&client, &base, &["2001:db8:1:1::3"])
+                .await
+                .status(),
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        assert_eq!(
+            post_guest(&client, &base, &["2001:db8:1:2::1"])
+                .await
+                .status(),
+            StatusCode::CREATED
+        );
 
         // 4. IPv4-mapped IPv6 normalizes to IPv4 and shares the same bucket.
-        let r_v4 = client
-            .post(format!("{base}/auth/api/guest"))
-            .header("x-requested-with", "fetch")
-            .header("x-forwarded-for", "198.51.100.50")
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(r_v4.status(), StatusCode::CREATED);
-        let r_mapped = client
-            .post(format!("{base}/auth/api/guest"))
-            .header("x-requested-with", "fetch")
-            .header("x-forwarded-for", "::ffff:198.51.100.50")
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(r_mapped.status(), StatusCode::CREATED);
-        let r_mapped_blocked = client
-            .post(format!("{base}/auth/api/guest"))
-            .header("x-requested-with", "fetch")
-            .header("x-forwarded-for", "[::ffff:198.51.100.50]")
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(r_mapped_blocked.status(), StatusCode::TOO_MANY_REQUESTS);
+        for addr in ["198.51.100.50", "::ffff:198.51.100.50"] {
+            assert_eq!(
+                post_guest(&client, &base, &[addr]).await.status(),
+                StatusCode::CREATED
+            );
+        }
+        assert_eq!(
+            post_guest(&client, &base, &["[::ffff:198.51.100.50]"])
+                .await
+                .status(),
+            StatusCode::TOO_MANY_REQUESTS
+        );
 
         // 5. Invalid/non-IP string falls back cleanly to trimmed lowercased raw string.
         for raw_label in ["Unparseable-Proxy-Tag", "  unparseable-proxy-tag  "] {
-            let resp = client
-                .post(format!("{base}/auth/api/guest"))
-                .header("x-requested-with", "fetch")
-                .header("x-forwarded-for", raw_label)
-                .send()
-                .await
-                .unwrap();
-            assert_eq!(resp.status(), StatusCode::CREATED);
+            assert_eq!(
+                post_guest(&client, &base, &[raw_label]).await.status(),
+                StatusCode::CREATED
+            );
         }
-        let invalid_blocked = client
-            .post(format!("{base}/auth/api/guest"))
-            .header("x-requested-with", "fetch")
-            .header("x-forwarded-for", "UNPARSEABLE-PROXY-TAG")
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(invalid_blocked.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            post_guest(&client, &base, &["UNPARSEABLE-PROXY-TAG"])
+                .await
+                .status(),
+            StatusCode::TOO_MANY_REQUESTS
+        );
 
         // 6. Total active-TTL ceiling (`guest_max_active`) caps aggregate guests across distinct IPs.
         let (cap_base, _cap_cfg, _cap_store) =
             spawn_plugin_with_guest(&mock_gh, 0, Vec::new(), true, 10, 30, 3, true).await;
         for ip in ["198.51.100.10", "198.51.100.11", "198.51.100.12"] {
-            let resp = client
-                .post(format!("{cap_base}/auth/api/guest"))
-                .header("x-requested-with", "fetch")
-                .header("x-forwarded-for", ip)
-                .send()
-                .await
-                .unwrap();
-            assert_eq!(resp.status(), StatusCode::CREATED);
+            assert_eq!(
+                post_guest(&client, &cap_base, &[ip]).await.status(),
+                StatusCode::CREATED
+            );
         }
-        let cap_blocked = client
-            .post(format!("{cap_base}/auth/api/guest"))
-            .header("x-requested-with", "fetch")
-            .header("x-forwarded-for", "198.51.100.13")
-            .send()
-            .await
-            .unwrap();
+        let cap_blocked = post_guest(&client, &cap_base, &["198.51.100.13"]).await;
         assert_eq!(cap_blocked.status(), StatusCode::TOO_MANY_REQUESTS);
         assert!(cap_blocked.headers().contains_key(RETRY_AFTER));
     }

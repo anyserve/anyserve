@@ -7,7 +7,7 @@ repository.workspace = true
 
 [features]
 default = ["direct"]
-direct = ["dep:iroh", "dep:sha2", "dep:subtle", "dep:tracing", "dep:url", "dep:uuid"]
+direct = ["dep:iroh", "dep:sha2", "dep:tracing", "dep:url", "dep:uuid"]
 
 [dependencies]
 anyhow.workspace = true
@@ -19,7 +19,6 @@ iroh = { version = "1.5", default-features = false, features = ["tls-ring"], opt
 prost.workspace = true
 reqwest.workspace = true
 sha2 = { version = "0.10", optional = true }
-subtle = { version = "2.6", optional = true }
 tokio-stream.workspace = true
 tokio-tungstenite.workspace = true
 tokio.workspace = true

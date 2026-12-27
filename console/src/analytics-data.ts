@@ -14,11 +14,9 @@ export function utf8ByteLen(str: string): number {
     const c = str.charCodeAt(i);
     if (c < 0x80) continue;
     if (c < 0x800) bytes += 1;
-    else if (c >= 0xd800 && c <= 0xdbff && i + 1 < len && (str.charCodeAt(i + 1) & 0xfc00) === 0xdc00) {
+    else {
       bytes += 2;
-      i += 1;
-    } else {
-      bytes += 2;
+      if (c >= 0xd800 && c <= 0xdbff && i + 1 < len && (str.charCodeAt(i + 1) & 0xfc00) === 0xdc00) i += 1;
     }
   }
   return bytes;
@@ -37,16 +35,13 @@ export function estimateJobJsonBytes(job: AnalyticsJob): number {
     (job.current_attempt_id ? utf8ByteLen(job.current_attempt_id) : 4) +
     (job.latest_worker_id ? utf8ByteLen(job.latest_worker_id) : 4) +
     (job.last_error ? utf8ByteLen(job.last_error) : 4);
-  const meta = job.metadata;
-  for (const k in meta) {
-    bytes += utf8ByteLen(k) + utf8ByteLen(meta[k]!) + 6;
-  }
+  for (const k in job.metadata) bytes += utf8ByteLen(k) + utf8ByteLen(job.metadata[k]!) + 6;
   return bytes;
 }
 
 /** Fast byte-size estimate of a JSON-serialized result row without `JSON.stringify` + `TextEncoder.encode`. */
 export function estimateRowJsonBytes(row: readonly (string | null)[]): number {
-  let bytes = 3; // "[" + "]" + ","
+  let bytes = 3;
   for (let i = 0; i < row.length; i++) {
     const cell = row[i];
     bytes += cell === null ? 5 : utf8ByteLen(cell) + 3;
@@ -54,11 +49,16 @@ export function estimateRowJsonBytes(row: readonly (string | null)[]): number {
   return bytes;
 }
 
-/**
- * Direct Arrow `Utf8` column builder using pre-sized typed arrays, an inline ASCII fast path
- * (zero per-string `TextEncoder` calls or temporary `Uint8Array`s), and lazy `nullBitmap`
- * allocation only when a null value actually occurs.
- */
+function initNullBitmap(capacity: number, validBeforeIdx: number): Uint8Array {
+  const bm = new Uint8Array((capacity + 7) >>> 3);
+  const fullBytes = validBeforeIdx >>> 3;
+  if (fullBytes > 0) bm.fill(0xff, 0, fullBytes);
+  const remBits = validBeforeIdx & 7;
+  if (remBits > 0) bm[fullBytes] = (1 << remBits) - 1;
+  return bm;
+}
+
+/** Direct Arrow `Utf8` column builder with inline ASCII fast path and lazy `nullBitmap`. */
 class Utf8ColumnBuilder {
   private offsets: Int32Array;
   private bytes: Uint8Array;
@@ -98,24 +98,12 @@ class Utf8ColumnBuilder {
     const idx = this.len;
     this.ensureRowCapacity(idx + 1);
     if (value == null) {
-      if (this.nullBitmap === undefined) {
-        const bm = new Uint8Array((this.offsets.length + 7) >>> 3);
-        const fullBytes = idx >>> 3;
-        if (fullBytes > 0) bm.fill(0xff, 0, fullBytes);
-        const remBits = idx & 7;
-        if (remBits > 0) bm[fullBytes] = (1 << remBits) - 1;
-        this.nullBitmap = bm;
-      }
+      this.nullBitmap ??= initNullBitmap(this.offsets.length, idx);
       this.nullCount += 1;
-      this.len = idx + 1;
-      this.offsets[this.len] = this.bytePos;
+      this.offsets[(this.len = idx + 1)] = this.bytePos;
       return;
     }
-
-    if (this.nullBitmap !== undefined) {
-      this.nullBitmap[idx >>> 3] |= 1 << (idx & 7);
-    }
-
+    if (this.nullBitmap !== undefined) this.nullBitmap[idx >>> 3] |= 1 << (idx & 7);
     const n = value.length;
     if (n > 0) {
       this.ensureByteCapacity(this.bytePos + n);
@@ -127,76 +115,34 @@ class Utf8ColumnBuilder {
         if (c >= 0x80) break;
         buf[p++] = c;
       }
-      if (i === n) {
-        this.bytePos = p;
-      } else {
-        // Non-ASCII fallback: ensure worst-case 3 UTF-8 bytes per remaining UTF-16 unit.
-        const maxRemain = (n - i) * 3;
-        this.ensureByteCapacity(p + maxRemain);
+      if (i === n) this.bytePos = p;
+      else {
+        this.ensureByteCapacity(p + (n - i) * 3);
         this.bytePos = p + utf8Encoder.encodeInto(value.slice(i), this.bytes.subarray(p)).written;
       }
     }
-    this.len = idx + 1;
-    this.offsets[this.len] = this.bytePos;
+    this.offsets[(this.len = idx + 1)] = this.bytePos;
   }
 
   finish() {
     const length = this.len;
-    const offsets =
-      this.offsets.length === length + 1
-        ? this.offsets
-        : this.offsets.subarray(0, length + 1);
-    const data = this.bytes.subarray(0, this.bytePos);
-    const nullBitmap =
-      this.nullBitmap !== undefined
-        ? this.nullBitmap.subarray(0, (length + 7) >>> 3)
-        : undefined;
     return makeVector(
       makeData({
         type: UTF8_TYPE,
         length,
         nullCount: this.nullCount,
-        data,
-        valueOffsets: offsets,
-        nullBitmap,
+        data: this.bytes.subarray(0, this.bytePos),
+        valueOffsets: this.offsets.length === length + 1 ? this.offsets : this.offsets.subarray(0, length + 1),
+        nullBitmap: this.nullBitmap?.subarray(0, (length + 7) >>> 3),
       }),
     );
   }
 }
 
-function buildFloat64Vector(
-  values: Float64Array,
-  nullBitmap: Uint8Array | undefined,
-  nullCount: number,
-) {
-  return makeVector(
-    makeData({
-      type: FLOAT64_TYPE,
-      length: values.length,
-      nullCount,
-      data: values,
-      nullBitmap,
-    }),
-  );
-}
-
-function buildInt32Vector(values: Int32Array) {
-  return makeVector(
-    makeData({
-      type: INT32_TYPE,
-      length: values.length,
-      nullCount: 0,
-      data: values,
-    }),
-  );
-}
-
-function serializeMetadataJson(meta: Record<string, string>): string {
-  for (const _ in meta) {
-    return JSON.stringify(meta);
-  }
+const serializeMetadataJson = (meta: Record<string, string>): string => {
+  for (const _ in meta) return JSON.stringify(meta);
   return "{}";
-}
+};
 
 export const MAX_DATA_BYTES = 32 * 1024 * 1024;
 export const MAX_RESULT_ROWS = 1_000;
@@ -224,41 +170,14 @@ export const ENGINE_SETTINGS = `
 `;
 
 export const QUERY_PRESETS = [
-  { name: "Recent jobs", sql: `SELECT job_id, namespace, state, interface_name, latest_worker_id,
-       duration_ms, attempt_count, created_at_ms
-FROM jobs
-ORDER BY created_at_ms DESC, job_id DESC` },
-  { name: "Failures and retries", sql: `SELECT job_id, namespace, state, interface_name, latest_worker_id,
-       attempt_count, last_error
-FROM jobs
-WHERE state = 'failed' OR attempt_count > 1
-ORDER BY created_at_ms DESC` },
-  { name: "Interface performance", sql: `SELECT interface_name, count(*) AS jobs,
-       count(*) FILTER (WHERE state = 'failed') AS failed,
-       round(avg(duration_ms), 2) AS avg_ms,
-       quantile_cont(duration_ms, 0.95) AS p95_ms,
-       max(duration_ms) AS max_ms
-FROM jobs
-GROUP BY interface_name
-ORDER BY jobs DESC` },
-  { name: "Workers", sql: `SELECT latest_worker_id, state, count(*) AS jobs,
-       round(avg(duration_ms), 2) AS avg_ms
-FROM jobs
-GROUP BY latest_worker_id, state
-ORDER BY jobs DESC` },
-  { name: "Minute buckets", sql: `SELECT floor(created_at_ms / 60000) * 60000 AS minute_ms,
-       state, count(*) AS jobs
-FROM jobs
-GROUP BY minute_ms, state
-ORDER BY minute_ms DESC, state` },
-  { name: "Metadata values", sql: `SELECT key, value, count(*) AS jobs
-FROM job_metadata
-GROUP BY key, value
-ORDER BY jobs DESC` },
+  { name: "Recent jobs", sql: `SELECT job_id, namespace, state, interface_name, latest_worker_id,\n       duration_ms, attempt_count, created_at_ms\nFROM jobs\nORDER BY created_at_ms DESC, job_id DESC` },
+  { name: "Failures and retries", sql: `SELECT job_id, namespace, state, interface_name, latest_worker_id,\n       attempt_count, last_error\nFROM jobs\nWHERE state = 'failed' OR attempt_count > 1\nORDER BY created_at_ms DESC` },
+  { name: "Interface performance", sql: `SELECT interface_name, count(*) AS jobs,\n       count(*) FILTER (WHERE state = 'failed') AS failed,\n       round(avg(duration_ms), 2) AS avg_ms,\n       quantile_cont(duration_ms, 0.95) AS p95_ms,\n       max(duration_ms) AS max_ms\nFROM jobs\nGROUP BY interface_name\nORDER BY jobs DESC` },
+  { name: "Workers", sql: `SELECT latest_worker_id, state, count(*) AS jobs,\n       round(avg(duration_ms), 2) AS avg_ms\nFROM jobs\nGROUP BY latest_worker_id, state\nORDER BY jobs DESC` },
+  { name: "Minute buckets", sql: `SELECT floor(created_at_ms / 60000) * 60000 AS minute_ms,\n       state, count(*) AS jobs\nFROM jobs\nGROUP BY minute_ms, state\nORDER BY minute_ms DESC, state` },
+  { name: "Metadata values", sql: `SELECT key, value, count(*) AS jobs\nFROM job_metadata\nGROUP BY key, value\nORDER BY jobs DESC` },
 ] as const;
 
-// Explicit Arrow types also handle empty or entirely-null columns consistently
-// across batches. Timestamp milliseconds fit exactly in JavaScript numbers.
 export function jobsToArrow(jobs: AnalyticsJob[]): Table {
   const n = jobs.length;
   const jobId = new Utf8ColumnBuilder(n, n * 24);
@@ -271,13 +190,12 @@ export function jobsToArrow(jobs: AnalyticsJob[]): Table {
   const lastError = new Utf8ColumnBuilder(n, Math.max(64, n * 8));
   const metadata = new Utf8ColumnBuilder(n, n * 32);
   const durability = new Utf8ColumnBuilder(n, n * 10);
-
   const createdAt = new Float64Array(n);
   const updatedAt = new Float64Array(n);
   const duration = new Float64Array(n);
-  let durationNullBitmap: Uint8Array | undefined;
-  let durationNullCount = 0;
   const attemptCount = new Int32Array(n);
+  let durNullBm: Uint8Array | undefined;
+  let durNullCount = 0;
 
   for (let i = 0; i < n; i++) {
     const job = jobs[i]!;
@@ -288,21 +206,12 @@ export function jobsToArrow(jobs: AnalyticsJob[]): Table {
     source.append(job.source);
     createdAt[i] = job.created_at_ms;
     updatedAt[i] = job.updated_at_ms;
-    const dur = job.duration_ms;
-    if (dur == null) {
-      if (durationNullBitmap === undefined) {
-        durationNullBitmap = new Uint8Array((n + 7) >>> 3);
-        const fullBytes = i >>> 3;
-        if (fullBytes > 0) durationNullBitmap.fill(0xff, 0, fullBytes);
-        const remBits = i & 7;
-        if (remBits > 0) durationNullBitmap[fullBytes] = (1 << remBits) - 1;
-      }
-      durationNullCount += 1;
+    if (job.duration_ms == null) {
+      durNullBm ??= initNullBitmap(n, i);
+      durNullCount += 1;
     } else {
-      duration[i] = dur;
-      if (durationNullBitmap !== undefined) {
-        durationNullBitmap[i >>> 3] |= 1 << (i & 7);
-      }
+      duration[i] = job.duration_ms;
+      if (durNullBm !== undefined) durNullBm[i >>> 3] |= 1 << (i & 7);
     }
     currentAttemptId.append(job.current_attempt_id);
     latestWorkerId.append(job.latest_worker_id);
@@ -318,60 +227,43 @@ export function jobsToArrow(jobs: AnalyticsJob[]): Table {
     interface_name: interfaceName.finish(),
     namespace: namespace.finish(),
     source: source.finish(),
-    created_at_ms: buildFloat64Vector(createdAt, undefined, 0),
-    updated_at_ms: buildFloat64Vector(updatedAt, undefined, 0),
-    duration_ms: buildFloat64Vector(duration, durationNullBitmap, durationNullCount),
+    created_at_ms: makeVector(makeData({ type: FLOAT64_TYPE, length: n, nullCount: 0, data: createdAt })),
+    updated_at_ms: makeVector(makeData({ type: FLOAT64_TYPE, length: n, nullCount: 0, data: updatedAt })),
+    duration_ms: makeVector(makeData({ type: FLOAT64_TYPE, length: n, nullCount: durNullCount, data: duration, nullBitmap: durNullBm })),
     current_attempt_id: currentAttemptId.finish(),
     latest_worker_id: latestWorkerId.finish(),
-    attempt_count: buildInt32Vector(attemptCount),
+    attempt_count: makeVector(makeData({ type: INT32_TYPE, length: n, nullCount: 0, data: attemptCount })),
     last_error: lastError.finish(),
     metadata: metadata.finish(),
     durability: durability.finish(),
   });
 }
 
-export function jobsToIPC(jobs: AnalyticsJob[]): Uint8Array {
-  return tableToIPC(jobsToArrow(jobs), "stream");
-}
+export const jobsToIPC = (jobs: AnalyticsJob[]): Uint8Array => tableToIPC(jobsToArrow(jobs), "stream");
 
 export function metadataToIPC(jobs: AnalyticsJob[]): Uint8Array | null {
   let rowCount = 0;
-  for (let i = 0; i < jobs.length; i++) {
-    const meta = jobs[i]!.metadata;
-    for (const _ in meta) rowCount += 1;
-  }
+  for (let i = 0; i < jobs.length; i++) for (const _ in jobs[i]!.metadata) rowCount += 1;
   if (rowCount === 0) return null;
 
   const jobId = new Utf8ColumnBuilder(rowCount, rowCount * 24);
   const namespace = new Utf8ColumnBuilder(rowCount, rowCount * 10);
   const keyCol = new Utf8ColumnBuilder(rowCount, rowCount * 12);
   const valueCol = new Utf8ColumnBuilder(rowCount, rowCount * 16);
-
   for (let i = 0; i < jobs.length; i++) {
     const job = jobs[i]!;
-    const meta = job.metadata;
     const ns = job.namespace ?? "default";
-    for (const key in meta) {
+    for (const key in job.metadata) {
       jobId.append(job.job_id);
       namespace.append(ns);
       keyCol.append(key);
-      valueCol.append(meta[key]!);
+      valueCol.append(job.metadata[key]!);
     }
   }
-
-  return tableToIPC(
-    new Table({
-      job_id: jobId.finish(),
-      namespace: namespace.finish(),
-      key: keyCol.finish(),
-      value: valueCol.finish(),
-    }),
-    "stream",
-  );
+  return tableToIPC(new Table({ job_id: jobId.finish(), namespace: namespace.finish(), key: keyCol.finish(), value: valueCol.finish() }), "stream");
 }
 
-// Preparing this derived-table SELECT rejects DDL and multiple statements in
-// DuckDB's parser. Do not concatenate it into query(), which accepts scripts.
+// Preparing this derived-table SELECT rejects DDL and multiple statements in DuckDB's parser.
 export function boundedQuery(sql: string): string {
   const query = sql.trim().replace(/;\s*$/, "");
   if (!query || utf8ByteLen(query) > 32_768) throw new Error("Enter a SELECT query of up to 32 KiB.");
@@ -388,17 +280,15 @@ export interface QueryResult {
 
 export function cellText(value: unknown): string | null {
   if (value == null) return null;
-  if (typeof value === "object") {
-    return JSON.stringify(value, (_, item) => typeof item === "bigint" ? item.toString() : item);
-  }
-  return String(value);
+  return typeof value === "object"
+    ? JSON.stringify(value, (_, item) => (typeof item === "bigint" ? item.toString() : item))
+    : String(value);
 }
 
 export function resultCsv(result: QueryResult): string {
   const quote = (value: string | null) => {
-    // Spreadsheet applications can execute formulas in CSV cells.
-    const text = value != null && /^[=+@\-\t\r]/.test(value) ? `'${value}` : value ?? "";
+    const text = value != null && /^[=+@\-\t\r]/.test(value) ? `'${value}` : (value ?? "");
     return `"${text.replace(/"/g, '""')}"`;
   };
-  return [result.columns, ...result.rows].map(row => row.map(quote).join(",")).join("\r\n");
+  return [result.columns, ...result.rows].map((row) => row.map(quote).join(",")).join("\r\n");
 }

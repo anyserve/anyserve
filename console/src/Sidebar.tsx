@@ -1,78 +1,25 @@
 import { memo } from "react";
 
 import { safeHttpUrl } from "./api";
-import {
-  PROJECT_DOCS_URL,
-  PROJECT_GITHUB_URL,
-  type ConsoleTab,
-  type Theme,
-  type ThemeMode,
-} from "./app-constants";
+import { PROJECT_DOCS_URL, PROJECT_GITHUB_URL, type ConsoleTab, type Theme, type ThemeMode } from "./app-constants";
 import { formatNumber, formatShortTime, formatTimestamp } from "./format";
 import {
-  AnyServeLogo,
-  IconBook,
-  IconDisconnect,
-  IconExplore,
-  IconGitHub,
-  IconInterfaces,
-  IconJobs,
-  IconKey,
-  IconMoon,
-  IconOverview,
-  IconPlayground,
-  IconPools,
-  IconRefresh,
-  IconSettings,
-  IconSun,
-  IconWorkers,
+  AnyServeLogo, IconBook, IconDisconnect, IconExplore, IconGitHub, IconInterfaces, IconJobs,
+  IconKey, IconMoon, IconOverview, IconPlayground, IconPools, IconRefresh, IconSettings, IconSun, IconWorkers,
 } from "./icons";
 import type { OverviewResponse } from "./types";
 
 interface SidebarProps {
-  activeTab: ConsoleTab;
-  onSelectTab: (tab: ConsoleTab) => void;
-  overview: OverviewResponse | null;
-  browserWorkersLive?: number;
-  theme: Theme;
-  themeMode?: ThemeMode;
-  onToggleTheme: () => void;
-  onRefresh?: () => void;
-  authenticated: boolean;
-  authPortalUrl?: string | null;
-  onDisconnect: () => void;
+  activeTab: ConsoleTab; onSelectTab: (tab: ConsoleTab) => void; overview: OverviewResponse | null;
+  browserWorkersLive?: number; theme: Theme; themeMode?: ThemeMode; onToggleTheme: () => void;
+  onRefresh?: () => void; authenticated: boolean; authPortalUrl?: string | null; onDisconnect: () => void;
 }
 
-const NAV_GROUPS: Array<{
-  label: string;
-  items: Array<{ tab: ConsoleTab; label: string; Icon: typeof IconOverview }>;
-}> = [
-  {
-    label: "Monitor",
-    items: [
-      { tab: "overview", label: "Overview", Icon: IconOverview },
-      { tab: "jobs", label: "Jobs", Icon: IconJobs },
-    ],
-  },
-  {
-    label: "Routing & Fleet",
-    items: [
-      { tab: "interfaces", label: "Interfaces", Icon: IconInterfaces },
-      { tab: "pools", label: "Pools", Icon: IconPools },
-      { tab: "workers", label: "Workers", Icon: IconWorkers },
-    ],
-  },
-  {
-    label: "Analytics",
-    items: [
-      { tab: "explore", label: "Explore", Icon: IconExplore },
-      { tab: "playground", label: "Playground", Icon: IconPlayground },
-    ],
-  },
-  {
-    label: "System",
-    items: [{ tab: "settings", label: "Settings", Icon: IconSettings }],
-  },
+const NAV_GROUPS: Array<{ label: string; items: Array<{ tab: ConsoleTab; label: string; Icon: typeof IconOverview }> }> = [
+  { label: "Monitor", items: [{ tab: "overview", label: "Overview", Icon: IconOverview }, { tab: "jobs", label: "Jobs", Icon: IconJobs }] },
+  { label: "Routing & Fleet", items: [{ tab: "interfaces", label: "Interfaces", Icon: IconInterfaces }, { tab: "pools", label: "Pools", Icon: IconPools }, { tab: "workers", label: "Workers", Icon: IconWorkers }] },
+  { label: "Analytics", items: [{ tab: "explore", label: "Explore", Icon: IconExplore }, { tab: "playground", label: "Playground", Icon: IconPlayground }] },
+  { label: "System", items: [{ tab: "settings", label: "Settings", Icon: IconSettings }] },
 ];
 
 function badgeForTab(tab: ConsoleTab, overview: OverviewResponse | null, browserWorkersLive = 0): string | null {
@@ -80,23 +27,14 @@ function badgeForTab(tab: ConsoleTab, overview: OverviewResponse | null, browser
   if (!overview) return null;
   if (tab === "jobs") return overview.queue.active > 0 ? formatNumber(overview.queue.active) : null;
   if (tab === "interfaces") return overview.interfaces.length > 0 ? formatNumber(overview.interfaces.length) : null;
-  if (tab === "pools") return overview.pools && overview.pools.length > 0 ? formatNumber(overview.pools.length) : null;
+  if (tab === "pools") return overview.pools?.length ? formatNumber(overview.pools.length) : null;
   if (tab === "workers") return `${overview.workers.healthy}/${overview.workers.total}`;
   return null;
 }
 
 export const Sidebar = memo(function Sidebar({
-  activeTab,
-  onSelectTab,
-  overview,
-  browserWorkersLive = 0,
-  theme,
-  themeMode,
-  onToggleTheme,
-  onRefresh,
-  authenticated,
-  authPortalUrl,
-  onDisconnect,
+  activeTab, onSelectTab, overview, browserWorkersLive = 0, theme, themeMode,
+  onToggleTheme, onRefresh, authenticated, authPortalUrl, onDisconnect,
 }: SidebarProps) {
   const health = overview?.health;
   const tone = !overview ? "offline" : health && !health.live ? "bad" : health && (!health.ready || health.journal.status === "unavailable") ? "warn" : "ok";
@@ -106,9 +44,7 @@ export const Sidebar = memo(function Sidebar({
     <aside className="sidebar" aria-label="Console navigation">
       <div className="sidebar__top">
         <div className="sidebar__brand">
-          <span className="sidebar__logo">
-            <AnyServeLogo />
-          </span>
+          <span className="sidebar__logo"><AnyServeLogo /></span>
           <div className="sidebar__title-group">
             <span className="sidebar__title">AnyServe</span>
             <span className="sidebar__subtitle">Control Plane</span>
@@ -131,13 +67,7 @@ export const Sidebar = memo(function Sidebar({
                 const badge = badgeForTab(tab, overview, browserWorkersLive);
                 const isActive = activeTab === tab;
                 return (
-                  <button
-                    key={tab}
-                    type="button"
-                    className={`sidebar__item${isActive ? " is-active" : ""}`}
-                    aria-current={isActive ? "page" : undefined}
-                    onClick={() => onSelectTab(tab)}
-                  >
+                  <button key={tab} type="button" className={`sidebar__item${isActive ? " is-active" : ""}`} aria-current={isActive ? "page" : undefined} onClick={() => onSelectTab(tab)}>
                     <Icon className="sidebar__icon" />
                     <span className="sidebar__label">{label}</span>
                     {badge ? <span className="sidebar__badge">{badge}</span> : null}
@@ -162,41 +92,18 @@ export const Sidebar = memo(function Sidebar({
         </div>
 
         <div className="sidebar__controls">
-          {safePortalUrl ? (
-            <a className="ctrl-pill ctrl-pill--full" href={safePortalUrl} target="_blank" rel="noopener noreferrer">
-              <IconKey />
-              <span>Manage Tokens</span>
-            </a>
-          ) : null}
-
-          {onRefresh ? (
-            <button type="button" className="ctrl-pill ctrl-pill--icon" title="Refresh" aria-label="Refresh" onClick={onRefresh}>
-              <IconRefresh />
-            </button>
-          ) : null}
-
+          {safePortalUrl ? <a className="ctrl-pill ctrl-pill--full" href={safePortalUrl} target="_blank" rel="noopener noreferrer"><IconKey /><span>Manage Tokens</span></a> : null}
+          {onRefresh ? <button type="button" className="ctrl-pill ctrl-pill--icon" title="Refresh" aria-label="Refresh" onClick={onRefresh}><IconRefresh /></button> : null}
           <button type="button" className="ctrl-pill" title={`Theme: ${themeMode ?? theme}`} aria-label="Switch theme" onClick={onToggleTheme}>
             {theme === "dark" ? <IconSun /> : <IconMoon />}
             <span>{themeMode === "system" ? "Auto" : theme === "dark" ? "Light" : "Dark"}</span>
           </button>
-
-          {authenticated ? (
-            <button type="button" className="ctrl-pill ctrl-pill--danger" title="Disconnect" aria-label="Disconnect" onClick={onDisconnect}>
-              <IconDisconnect />
-              <span>Disconnect</span>
-            </button>
-          ) : null}
+          {authenticated ? <button type="button" className="ctrl-pill ctrl-pill--danger" title="Disconnect" aria-label="Disconnect" onClick={onDisconnect}><IconDisconnect /><span>Disconnect</span></button> : null}
         </div>
 
         <div className="sidebar__project-links" aria-label="Project links">
-          <a href={PROJECT_DOCS_URL} target="_blank" rel="noopener noreferrer" className="sidebar__ext-link">
-            <IconBook />
-            <span>Docs</span>
-          </a>
-          <a href={PROJECT_GITHUB_URL} target="_blank" rel="noopener noreferrer" className="sidebar__ext-link">
-            <IconGitHub />
-            <span>GitHub</span>
-          </a>
+          <a href={PROJECT_DOCS_URL} target="_blank" rel="noopener noreferrer" className="sidebar__ext-link"><IconBook /><span>Docs</span></a>
+          <a href={PROJECT_GITHUB_URL} target="_blank" rel="noopener noreferrer" className="sidebar__ext-link"><IconGitHub /><span>GitHub</span></a>
         </div>
       </div>
     </aside>

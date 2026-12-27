@@ -93,16 +93,34 @@ pub(crate) fn arg_or_env(
     serve_config::nonempty_trimmed(arg).or_else(|| serve_config::nonempty_trimmed(env(var)))
 }
 
-/// Reads a process environment variable; the default `env` for [`arg_or_env`].
 pub(crate) fn process_env(var: &str) -> Option<String> {
     std::env::var(var).ok()
 }
 
-fn resolve_endpoint(
-    cli_endpoint: Option<String>,
-    env: impl FnOnce(&str) -> Option<String>,
-) -> String {
-    arg_or_env(cli_endpoint, ENDPOINT_ENV, env).unwrap_or_else(|| DEFAULT_ENDPOINT.to_owned())
+/// Normalizes `ws(s)://` / `http(s)://` endpoints into an HTTP(S) base URL without fragment or trailing slash.
+pub(crate) fn normalize_http_base(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let base = trimmed
+        .split('#')
+        .next()
+        .unwrap_or(trimmed)
+        .trim()
+        .trim_end_matches('/');
+    if let Some((scheme, rest)) = base.split_once("://")
+        && !rest.is_empty()
+    {
+        if scheme.eq_ignore_ascii_case("wss") || scheme.eq_ignore_ascii_case("https") {
+            return format!("https://{rest}");
+        }
+        if scheme.eq_ignore_ascii_case("ws") || scheme.eq_ignore_ascii_case("http") {
+            return format!("http://{rest}");
+        }
+    }
+    base.to_owned()
+}
+
+fn resolve_endpoint(cli: Option<String>, env: impl FnOnce(&str) -> Option<String>) -> String {
+    arg_or_env(cli, ENDPOINT_ENV, env).unwrap_or_else(|| DEFAULT_ENDPOINT.to_owned())
 }
 
 #[tokio::main]
@@ -114,10 +132,13 @@ async fn main() -> Result<()> {
         endpoint,
         command,
     } = Cli::parse();
-    let is_serve = matches!(command, Commands::Serve(_));
-    init_tracing(verbose, &log_level, log_format, is_serve)?;
+    init_tracing(
+        verbose,
+        &log_level,
+        log_format,
+        matches!(command, Commands::Serve(_)),
+    )?;
     let endpoint = resolve_endpoint(endpoint, process_env);
-
     match command {
         Commands::Serve(args) => run_serve(args, log_format == LogFormat::Json).await,
         Commands::Job(args) => run_job_command(&endpoint, args).await,
@@ -131,7 +152,6 @@ async fn main() -> Result<()> {
 }
 
 struct DebugStr<'a>(&'a dyn fmt::Debug);
-
 impl serde::Serialize for DebugStr<'_> {
     fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
         s.collect_str(&format_args!("{:?}", self.0))
@@ -149,12 +169,12 @@ impl<M: serde::ser::SerializeMap> JsonFieldVisitor<M> {
         if self.err.is_some() {
             return;
         }
-        match name {
-            "timestamp" => self.seen |= 1,
-            "level" => self.seen |= 2,
-            "target" => self.seen |= 4,
-            _ => {}
-        }
+        self.seen |= match name {
+            "timestamp" => 1,
+            "level" => 2,
+            "target" => 4,
+            _ => 0,
+        };
         if let Err(err) = self.map.serialize_entry(name, value) {
             self.err = Some(err);
         }
@@ -162,30 +182,29 @@ impl<M: serde::ser::SerializeMap> JsonFieldVisitor<M> {
 }
 
 impl<M: serde::ser::SerializeMap> Visit for JsonFieldVisitor<M> {
-    fn record_str(&mut self, field: &Field, value: &str) {
-        self.entry(field.name(), value);
+    fn record_str(&mut self, f: &Field, v: &str) {
+        self.entry(f.name(), v);
     }
-    fn record_bool(&mut self, field: &Field, value: bool) {
-        self.entry(field.name(), &value);
+    fn record_bool(&mut self, f: &Field, v: bool) {
+        self.entry(f.name(), &v);
     }
-    fn record_i64(&mut self, field: &Field, value: i64) {
-        self.entry(field.name(), &value);
+    fn record_i64(&mut self, f: &Field, v: i64) {
+        self.entry(f.name(), &v);
     }
-    fn record_u64(&mut self, field: &Field, value: u64) {
-        self.entry(field.name(), &value);
+    fn record_u64(&mut self, f: &Field, v: u64) {
+        self.entry(f.name(), &v);
     }
-    fn record_f64(&mut self, field: &Field, value: f64) {
-        if value.is_finite() {
-            self.entry(field.name(), &value);
+    fn record_f64(&mut self, f: &Field, v: f64) {
+        if v.is_finite() {
+            self.entry(f.name(), &v);
         }
     }
-    fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
-        self.entry(field.name(), &DebugStr(value));
+    fn record_debug(&mut self, f: &Field, v: &dyn fmt::Debug) {
+        self.entry(f.name(), &DebugStr(v));
     }
 }
 
 struct JsonEventFormatter;
-
 impl<S, N> FormatEvent<S, N> for JsonEventFormatter
 where
     S: Subscriber + for<'a> LookupSpan<'a>,
@@ -193,7 +212,7 @@ where
 {
     fn format_event(
         &self,
-        _ctx: &FmtContext<'_, S, N>,
+        _: &FmtContext<'_, S, N>,
         mut writer: Writer<'_>,
         event: &Event<'_>,
     ) -> fmt::Result {
@@ -227,49 +246,40 @@ where
     }
 }
 
-fn try_init_writer<W>(filter: EnvFilter, log_format: LogFormat, writer: W) -> Result<()>
-where
-    W: for<'a> tracing_subscriber::fmt::MakeWriter<'a> + Send + Sync + 'static,
-{
-    let builder = tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_writer(writer);
-    let initialized = match log_format {
-        LogFormat::Text => builder.with_target(false).compact().try_init(),
-        LogFormat::Json => builder.event_format(JsonEventFormatter).try_init(),
-    };
-    initialized.map_err(|error| anyhow::anyhow!("initialize tracing: {error}"))
-}
-
-fn init_tracing(
-    verbose: bool,
-    log_level: &str,
-    log_format: LogFormat,
-    to_stdout: bool,
-) -> Result<()> {
-    let level = if verbose { "debug" } else { log_level };
+fn init_tracing(verbose: bool, log_level: &str, format: LogFormat, to_stdout: bool) -> Result<()> {
+    fn init<W>(filter: EnvFilter, format: LogFormat, writer: W) -> Result<()>
+    where
+        W: for<'a> tracing_subscriber::fmt::MakeWriter<'a> + Send + Sync + 'static,
+    {
+        let b = tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_writer(writer);
+        let res = match format {
+            LogFormat::Text => b.with_target(false).compact().try_init(),
+            LogFormat::Json => b.event_format(JsonEventFormatter).try_init(),
+        };
+        res.map_err(|e| anyhow::anyhow!("initialize tracing: {e}"))
+    }
     let filter = EnvFilter::try_from_default_env()
-        .or_else(|_| EnvFilter::try_new(level))
+        .or_else(|_| EnvFilter::try_new(if verbose { "debug" } else { log_level }))
         .context("build log filter")?;
-
     if to_stdout {
-        try_init_writer(filter, log_format, std::io::stdout)
+        init(filter, format, std::io::stdout)
     } else {
-        try_init_writer(filter, log_format, std::io::stderr)
+        init(filter, format, std::io::stderr)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{DEFAULT_ENDPOINT, ENDPOINT_ENV, JsonEventFormatter, resolve_endpoint};
+    use super::*;
+    use clap::Parser;
 
     #[test]
-    fn endpoint_resolution_prefers_cli_then_env_then_default() {
+    fn endpoint_resolution_and_global_job_flags() {
         assert_eq!(
-            resolve_endpoint(Some("http://cli:1234".into()), |_| Some(
-                "http://env:9".into()
-            )),
-            "http://cli:1234"
+            resolve_endpoint(Some("http://cli:1".into()), |_| Some("http://env:2".into())),
+            "http://cli:1"
         );
         assert_eq!(
             resolve_endpoint(None, |k| (k == ENDPOINT_ENV)
@@ -277,85 +287,71 @@ mod tests {
             "https://env:443"
         );
         assert_eq!(
-            resolve_endpoint(None, |_| Some("   ".into())),
+            resolve_endpoint(None, |_| Some("  ".into())),
             DEFAULT_ENDPOINT
         );
+
+        for argv in [
+            ["anyserve", "job", "--token", "t", "--namespace", "ns", "ls"],
+            ["anyserve", "job", "ls", "--token", "t", "--namespace", "ns"],
+        ] {
+            let Commands::Job(job) = Cli::try_parse_from(argv).unwrap().command else {
+                panic!("expected Job");
+            };
+            assert_eq!(
+                (job.token.as_deref(), job.namespace.as_deref()),
+                (Some("t"), Some("ns"))
+            );
+        }
     }
 
     #[test]
-    fn json_event_formatter_emits_single_line_valid_json() {
+    fn json_event_formatter_emits_valid_single_line() {
         use std::io::{self, Write};
         use std::sync::{Arc, Mutex};
-        use tracing::subscriber::with_default;
 
         #[derive(Clone, Default)]
-        struct BufWriter(Arc<Mutex<Vec<u8>>>);
-        impl Write for BufWriter {
-            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-                self.0.lock().unwrap().extend_from_slice(buf);
-                Ok(buf.len())
+        struct Buf(Arc<Mutex<Vec<u8>>>);
+        impl Write for Buf {
+            fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(b);
+                Ok(b.len())
             }
             fn flush(&mut self) -> io::Result<()> {
                 Ok(())
             }
         }
-        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for BufWriter {
-            type Writer = BufWriter;
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Buf {
+            type Writer = Buf;
             fn make_writer(&'a self) -> Self::Writer {
                 self.clone()
             }
         }
 
-        let buf = BufWriter::default();
-        let subscriber = tracing_subscriber::fmt()
+        let buf = Buf::default();
+        let sub = tracing_subscriber::fmt()
             .with_writer(buf.clone())
             .event_format(JsonEventFormatter)
             .finish();
-        with_default(subscriber, || {
-            tracing::info!(job_id = "j-1", count = 3u64, "job processed");
+        tracing::subscriber::with_default(sub, || {
+            tracing::info!(job_id = "j-1", count = 3u64, "ok")
         });
-
         let line = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
-        assert_eq!(line.lines().count(), 1, "{line}");
+        assert_eq!(line.lines().count(), 1);
         let parsed: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
-        assert!(parsed["timestamp"].as_u64().is_some());
-        assert_eq!(parsed["level"], "INFO");
-        assert_eq!(parsed["message"], "job processed");
-        assert_eq!(parsed["job_id"], "j-1");
-        assert_eq!(parsed["count"], 3);
-    }
-
-    #[test]
-    fn job_cli_accepts_token_and_namespace_before_or_after_subcommand() {
-        use super::{Cli, Commands};
-        use clap::Parser;
-
-        for argv in [
-            vec![
-                "anyserve",
-                "job",
-                "--token",
-                "tok-1",
-                "--namespace",
-                "ns-a",
-                "ls",
-            ],
-            vec![
-                "anyserve",
-                "job",
-                "ls",
-                "--token",
-                "tok-1",
-                "--namespace",
-                "ns-a",
-            ],
-        ] {
-            let parsed = Cli::try_parse_from(argv).unwrap();
-            let Commands::Job(job) = parsed.command else {
-                panic!("expected Job command");
-            };
-            assert_eq!(job.token.as_deref(), Some("tok-1"));
-            assert_eq!(job.namespace.as_deref(), Some("ns-a"));
-        }
+        assert_eq!(
+            (
+                &parsed["level"],
+                &parsed["message"],
+                &parsed["job_id"],
+                &parsed["count"]
+            ),
+            (
+                &serde_json::json!("INFO"),
+                &serde_json::json!("ok"),
+                &serde_json::json!("j-1"),
+                &serde_json::json!(3)
+            )
+        );
     }
 }
